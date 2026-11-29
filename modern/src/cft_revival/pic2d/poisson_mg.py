@@ -488,11 +488,13 @@ class MultigridPoisson2D:
         self.config = config
         self.hierarchy = build_hierarchy(masks, coarsest_max_unknowns=config.mg_coarsest_max_unknowns)
         self.cycles = int(config.mg_cycles)
+        self.batch_cycles: int | None = None if config.mg_batch_cycles is None else int(config.mg_batch_cycles)
         self.pre = int(config.mg_pre_sweeps)
         self.post = int(config.mg_post_sweeps)
         self.omega = float(config.mg_omega)
         self.unknown_count = int(np.count_nonzero(masks.unknown_node))
         self.host_memory_bytes = int(self.hierarchy.coarsest_inverse.nbytes)
+        self.last_cycles_used: int = 0
 
     # -- cycle ---------------------------------------------------------------------------------
     def vcycle(self, x: np.ndarray, b: np.ndarray, depth: int = 0) -> np.ndarray:
@@ -560,16 +562,62 @@ class MultigridPoisson2D:
     def solve(
         self, node_charge_c: np.ndarray, potentials: BoundaryPotentials, *, initial_phi_v: np.ndarray | None = None,
     ) -> PoissonResult2D:
-        phi, history, rhs_norm = self.run_cycles(node_charge_c, potentials, initial_phi_v=initial_phi_v)
-        true_residual = history[-1]
+        if self.batch_cycles is None:
+            phi, history, rhs_norm = self.run_cycles(node_charge_c, potentials, initial_phi_v=initial_phi_v)
+            self.last_cycles_used = self.cycles
+            true_residual = history[-1]
+            tolerance = max(self.config.absolute_tolerance, self.config.relative_tolerance * rhs_norm)
+            converged = isfinite(true_residual) and true_residual <= tolerance and np.isfinite(phi).all()
+            diagnostics = PoissonDiagnostics2D(
+                bool(converged), self.cycles, history[0], true_residual, true_residual, tolerance, rhs_norm
+            )
+            if not converged:
+                raise PIC2DConvergenceError(
+                    f"fixed-cycle multigrid solve failed its residual contract: {diagnostics.to_dict()}"
+                )
+            return PoissonResult2D(phi, diagnostics)
+
+        masks = self.masks
+        rhs = self.right_hand_side(node_charge_c, potentials)
+        rhs_norm = float(np.linalg.norm(rhs))
         tolerance = max(self.config.absolute_tolerance, self.config.relative_tolerance * rhs_norm)
+        unknown = masks.unknown_node
+        boundary = boundary_potential_array(masks, potentials)
+        x = np.zeros(rhs.size, dtype=np.float64)
+        if initial_phi_v is not None:
+            if initial_phi_v.shape != rhs.shape or not np.isfinite(initial_phi_v).all():
+                raise PIC2DValidationError("initial potential has the wrong shape or is nonfinite")
+            x = np.where(unknown, initial_phi_v, 0.0).ravel()
+        b = rhs.ravel()
+
+        def evaluate_phi_and_residual(x_flat: np.ndarray) -> tuple[np.ndarray, float]:
+            phi_candidate = boundary.copy()
+            phi_candidate[unknown] = x_flat.reshape(rhs.shape)[unknown]
+            residual = node_charge_c - apply_operator(masks, phi_candidate)
+            residual[~unknown] = 0.0
+            return phi_candidate, float(np.linalg.norm(residual))
+
+        phi, initial_residual = evaluate_phi_and_residual(x)
+        true_residual = initial_residual
+        cycles_used = 0
+        while cycles_used < self.cycles:
+            step_batch = min(self.batch_cycles, self.cycles - cycles_used)
+            for _ in range(step_batch):
+                x = self.vcycle(x, b)
+            cycles_used += step_batch
+            phi, true_residual = evaluate_phi_and_residual(x)
+            if isfinite(true_residual) and true_residual <= tolerance:
+                break
+
+        self.last_cycles_used = cycles_used
         converged = isfinite(true_residual) and true_residual <= tolerance and np.isfinite(phi).all()
         diagnostics = PoissonDiagnostics2D(
-            bool(converged), self.cycles, history[0], true_residual, true_residual, tolerance, rhs_norm
+            bool(converged), cycles_used, initial_residual, true_residual, true_residual, tolerance, rhs_norm
         )
         if not converged:
             raise PIC2DConvergenceError(
-                f"fixed-cycle multigrid solve failed its residual contract: {diagnostics.to_dict()}"
+                f"batched multigrid solve failed its residual contract after {cycles_used}/{self.cycles} cycles "
+                f"(batch_cycles={self.batch_cycles}): {diagnostics.to_dict()}"
             )
         return PoissonResult2D(phi, diagnostics)
 

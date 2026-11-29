@@ -338,7 +338,8 @@ def test_warp_multigrid_matches_the_numpy_multigrid_and_the_block_thomas_solve(d
     solver, phi_device = _device_solve(masks, MG, device, parts, use_graph=(device != "cpu"))
     true_residual, tolerance = solver.verify()
     assert true_residual <= tolerance and 0.0 < solver.last_worst_ratio <= 1.0
-    assert solver.launches_per_solve == 12 + solver.cycles * ((len(solver.levels) - 1) * 6 + 1) and solver.cycles == 14
+    assert solver.v_cycle_launch_count == 5 + (len(solver.levels) - 2) * 4 + 1
+    assert solver.launches_per_solve == 9 + solver.cycles * solver.v_cycle_launch_count and solver.cycles == 14
     assert solver.host_memory_bytes <= 1024**2 * 8 and solver.device_memory_bytes < 64 * 1024**2
     host = MultigridPoisson2D(masks, MG).solve(source, POTENTIALS).phi_v          # same cycles, zero start
     reference = BlockTridiagonalSolver(masks).solve(source, POTENTIALS).phi_v

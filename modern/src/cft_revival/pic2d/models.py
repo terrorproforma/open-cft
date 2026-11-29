@@ -403,6 +403,8 @@ class PoissonConfig2D:
     mg_post_sweeps: int = 2
     mg_omega: float = 0.8
     mg_coarsest_max_unknowns: int = 1024
+    # Optional bounded residual-controlled V-cycle batching (None = fixed mg_cycles; omitted from to_dict when None)
+    mg_batch_cycles: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "relative_tolerance", _positive("relative_tolerance", self.relative_tolerance))
@@ -416,6 +418,11 @@ class PoissonConfig2D:
         object.__setattr__(self, "mg_pre_sweeps", _integer("mg_pre_sweeps", self.mg_pre_sweeps, 0))
         object.__setattr__(self, "mg_post_sweeps", _integer("mg_post_sweeps", self.mg_post_sweeps, 0))
         object.__setattr__(self, "mg_coarsest_max_unknowns", _integer("mg_coarsest_max_unknowns", self.mg_coarsest_max_unknowns, 1))
+        if self.mg_batch_cycles is not None:
+            batch = _integer("mg_batch_cycles", self.mg_batch_cycles, 1)
+            if batch > self.mg_cycles:
+                raise PIC2DValidationError("mg_batch_cycles must be <= mg_cycles")
+            object.__setattr__(self, "mg_batch_cycles", batch)
         omega = self.mg_omega
         if isinstance(omega, bool) or not isinstance(omega, (int, float)) or not isfinite(omega) or not (0.0 < omega <= 1.0):
             raise PIC2DValidationError("mg_omega must lie in (0, 1]")
@@ -432,13 +439,16 @@ class PoissonConfig2D:
             "preconditioner": self.preconditioner,
         }
         if self.method == "device-mg":
-            record["multigrid"] = {
+            mg: dict[str, object] = {
                 "cycles": self.mg_cycles,
                 "pre_sweeps": self.mg_pre_sweeps,
                 "post_sweeps": self.mg_post_sweeps,
                 "omega": self.mg_omega,
                 "coarsest_max_unknowns": self.mg_coarsest_max_unknowns,
             }
+            if self.mg_batch_cycles is not None:
+                mg["batch_cycles"] = self.mg_batch_cycles
+            record["multigrid"] = mg
         return record
 
 
