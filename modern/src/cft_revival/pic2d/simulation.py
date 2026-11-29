@@ -77,6 +77,7 @@ from .models import (
 from .poisson import Poisson2D, apply_operator, electric_field_nodes, field_energy_j, induced_electrode_charge_c
 from .see import SEEConfig, SEEEmission, emit_secondaries
 from .sensitivity import AnomalousCollisionConfig, apply_anomalous_scattering
+from .xe2_physics import Xe2PlusConfig
 
 BackendName = Literal["cpu", "warp-cpu", "warp-cuda"]
 
@@ -245,6 +246,9 @@ class PIC2DConfig:
     # v2.5.0 (neutrals_spatial_v1 + metastables_v1): test-particle neutrals with a per-cell density read by the MCCs;
     # mutually exclusive with the 0-D ``neutral_inventory`` (which stays the ``inventory-0d`` model, identity unchanged)
     neutrals_spatial: SpatialNeutralConfig | None = None
+    # R6 (multi-species Xe+/Xe2+/Xe3+): opt-in multiply-charged xenon ion production and charge-scaled dynamics.
+    # None or enabled=False leaves every legacy config identity and single-species path untouched.
+    xe2: Xe2PlusConfig | None = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -278,6 +282,8 @@ class PIC2DConfig:
             raise PIC2DValidationError("see must be a SEEConfig")
         if self.coulomb is not None and not isinstance(self.coulomb, CoulombConfig):
             raise PIC2DValidationError("coulomb must be a CoulombConfig")
+        if self.xe2 is not None and not isinstance(self.xe2, Xe2PlusConfig):
+            raise PIC2DValidationError("xe2 must be a Xe2PlusConfig")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -329,7 +335,8 @@ class PIC2DConfig:
           | ({} if self.cathode is None else {"cathode": self.cathode.to_dict()}) \
           | ({} if self.plume_boundary_gate is None else {"plume_boundary_gate": self.plume_boundary_gate.to_dict()}) \
           | ({} if self.moment_sample_interval == 1 else {"moment_sample_interval": self.moment_sample_interval}) \
-          | ({} if self.neutrals_spatial is None else {"neutrals_spatial": self.neutrals_spatial.to_dict()})
+          | ({} if self.neutrals_spatial is None else {"neutrals_spatial": self.neutrals_spatial.to_dict()}) \
+          | ({} if not self.xe2_active else {"xe2": self.xe2.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -359,6 +366,12 @@ class PIC2DConfig:
         """v2.4.0: the Coulomb operator runs (a ``CoulombConfig`` with ``enabled``)."""
 
         return self.coulomb is not None and self.coulomb.enabled
+
+    @property
+    def xe2_active(self) -> bool:
+        """R6: multiply-charged xenon ions (Xe2+ / optional Xe3+) are active."""
+
+        return self.xe2 is not None and self.xe2.enabled
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""

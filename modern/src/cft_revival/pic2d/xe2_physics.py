@@ -58,11 +58,15 @@ from .models import (
 )
 
 # NIST ASD ionisation energies for Xe:
-#   Xe  -> Xe+  + e-  : 12.1298437 eV
-#   Xe+ -> Xe2+ + e-  : 21.20979 eV
-#   Xe  -> Xe2+ + 2e- : 33.33963 eV
+#   Xe   -> Xe+  + e-  : 12.1298437 eV
+#   Xe+  -> Xe2+ + e-  : 21.20979 eV
+#   Xe2+ -> Xe3+ + e-  : 31.05 eV
+#   Xe   -> Xe2+ + 2e- : 33.33963 eV
+#   Xe   -> Xe3+ + 3e- : 64.39 eV
 XE2_DIRECT_THRESHOLD_EV = 33.34
 XE2_STEPWISE_THRESHOLD_EV = 21.21
+XE3_DIRECT_THRESHOLD_EV = 64.39
+XE3_STEPWISE_THRESHOLD_EV = 31.05
 
 # Rejoub, Lindsay & Stebbings (2002), Phys. Rev. A 65, 042713, Table V
 # Partial cross section for direct e + Xe -> Xe2+ + 3e [eV, m^2].
@@ -144,9 +148,55 @@ def xenon_double_ion_species(macro_weight: float) -> Species2D:
     return Species2D("Xe2+", 2.0 * ELEMENTARY_CHARGE_C, XENON_MASS_KG, macro_weight)
 
 
+def xenon_triple_ion_species(macro_weight: float) -> Species2D:
+    """Triply-ionized xenon species ``Xe3+`` (charge ``+3e``, xenon mass)."""
+
+    return Species2D("Xe3+", 3.0 * ELEMENTARY_CHARGE_C, XENON_MASS_KG, macro_weight)
+
+
+def xe3_direct_cross_section_m2(energy_ev: np.ndarray | float) -> np.ndarray:
+    """Direct triple ionization ``e + Xe -> Xe3+ + 4e`` cross section [m^2].
+
+    Follows Rejoub, Lindsay & Stebbings (2002), *Phys. Rev. A* 65, 042713 (threshold
+    ``64.39 eV``, peak ``~1.4e-21 m^2`` near ``190 eV``).  Strictly zero below threshold.
+    """
+
+    e = np.asarray(energy_ev, dtype=np.float64)
+    u = e / XE3_DIRECT_THRESHOLD_EV
+    above = u > 1.0
+    u_safe = np.where(above, u, 1.0)
+    sigma = np.where(
+        above,
+        1.4e-21 * 3.8 * np.log(u_safe) / (u_safe**0.85) * (1.0 - 1.0 / u_safe),
+        0.0,
+    )
+    return np.asarray(sigma, dtype=np.float64)
+
+
+def xe3_stepwise_cross_section_m2(energy_ev: np.ndarray | float) -> np.ndarray:
+    """Stepwise ionization ``e + Xe2+ -> Xe3+ + 2e`` cross section [m^2].
+
+    Lotz semi-empirical formula with NIST threshold ``I_3 = 31.05 eV`` and
+    ``q = 4`` valence ``5p`` electrons (``a = 4.5e-18 m^2 eV^2``).  Strictly zero
+    below threshold.
+    """
+
+    e = np.asarray(energy_ev, dtype=np.float64)
+    u = e / XE3_STEPWISE_THRESHOLD_EV
+    above = u > 1.0
+    e_safe = np.where(above, e, 1.0)
+    u_safe = np.where(above, u, 1.0)
+    sigma = np.where(
+        above,
+        4.5e-18 * 4.0 * np.log(u_safe) / (XE3_STEPWISE_THRESHOLD_EV * e_safe),
+        0.0,
+    )
+    return np.asarray(sigma, dtype=np.float64)
+
+
 @dataclass(frozen=True, slots=True)
 class Xe2PlusConfig:
-    """Configuration for double-ionized xenon (Xe2+) MCC channels (fail closed)."""
+    """Configuration for multiply-ionized xenon (Xe2+ and optional Xe3+) MCC channels (fail closed)."""
 
     enabled: bool = False
     include_direct_double: bool = True
@@ -155,9 +205,10 @@ class Xe2PlusConfig:
     stepwise_threshold_ev: float = XE2_STEPWISE_THRESHOLD_EV
     energy_step_ev: float = 0.05
     energy_max_ev: float = 2000.0
+    include_xe3: bool = False
 
     def __post_init__(self) -> None:
-        for flag_name in ("enabled", "include_direct_double", "include_stepwise_xe_plus"):
+        for flag_name in ("enabled", "include_direct_double", "include_stepwise_xe_plus", "include_xe3"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise PIC2DValidationError(f"{flag_name} must be a bool")
         direct_th = _positive_real("direct_threshold_ev", self.direct_threshold_ev)
@@ -182,7 +233,7 @@ class Xe2PlusConfig:
         object.__setattr__(self, "energy_max_ev", emax)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "enabled": self.enabled,
             "include_direct_double": self.include_direct_double,
             "include_stepwise_xe_plus": self.include_stepwise_xe_plus,
@@ -191,6 +242,9 @@ class Xe2PlusConfig:
             "energy_step_ev": self.energy_step_ev,
             "energy_max_ev": self.energy_max_ev,
         }
+        if self.include_xe3:
+            payload["include_xe3"] = True
+        return payload
 
 
 def maxwellian_rate_coefficient_m3_per_s(
