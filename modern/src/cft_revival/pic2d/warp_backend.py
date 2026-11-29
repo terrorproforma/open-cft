@@ -1250,6 +1250,19 @@ if wp is not None:
             wp.atomic_max(stats, slot_resolved, density)
 
     @wp.kernel
+    def gather_far_field_pair_kernel(
+        indices: wp.array(dtype=wp.int32),
+        count: int,
+        src_a: wp.array(dtype=F64),
+        src_b: wp.array(dtype=F64),
+        dst: wp.array(dtype=F64),
+    ):
+        k = wp.tid()
+        idx = indices[k]
+        dst[k] = src_a[idx]
+        dst[count + k] = src_b[idx]
+
+    @wp.kernel
     def sum_kernel(values: wp.array(dtype=F64), count: int, threads: int, partial: wp.array(dtype=F64)):
         k = wp.tid()
         acc = F64(0.0)
@@ -1792,6 +1805,17 @@ class WarpBackend:
         self.diag_steps = 0
         self.diagnostic_generation = 0     # v2.0.2: incremented by every reset_diagnostics (window bridging)
         self._far_flat = np.flatnonzero(masks.far_field_node.ravel())   # v2.0.2: far-field node rows of the window sums
+        self._far_count = int(self._far_flat.size)
+        if self._far_count:
+            self._far_indices = wp.array(self._far_flat.astype(np.int32), dtype=wp.int32, device=dev)
+            self._far_buf = wp.zeros(2 * self._far_count, dtype=wp.float64, device=dev)
+            self._far_host = wp.zeros(2 * self._far_count, dtype=wp.float64, device="cpu", pinned=dev.is_cuda)
+        else:
+            self._far_indices = None
+            self._far_buf = None
+            self._far_host = None
+        # Reusable 1-element host scalar buffer for single-element count downloads in compaction (4 bytes).
+        self._count_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=dev.is_cuda)
         self.species: dict[str, DeviceSpecies] = {}
         self.scratch_capacity = 0
         self.state_meta: dict[str, Any] = {}
@@ -1835,6 +1859,8 @@ class WarpBackend:
             self.probability = 0.0
             self.neutral_density_ctrl = wp.zeros(1, dtype=wp.float64, device=dev)
         self.sync_count = 0
+        self.sync_wall_s = 0.0
+        self._d2h_bytes = 0
         self.steps_since_sync = 0
         self.injected_since_sync = 0
         self.ions_dirty = True
@@ -1844,6 +1870,25 @@ class WarpBackend:
         # synchronises the device and accumulates wall seconds per phase label.
         self.profile: dict[str, float] | None = None
         self._profile_clock = 0.0
+
+    @property
+    def transfer_bytes_d2h(self) -> int:
+        """Cumulative estimated device-to-host transfer bytes (including spatial neutrals if active)."""
+
+        neutral_bytes = int(self.neutral_model.d2h_bytes) if self.neutral_model is not None else 0
+        return self._d2h_bytes + neutral_bytes
+
+    def _record_d2h_bytes(self, nbytes: int) -> None:
+        self._d2h_bytes += int(nbytes)
+
+    def _read_scalar_i32(self, array: Any, index: int) -> int:
+        """Copy a single int32 element from a device array into the reusable host buffer (4 bytes)."""
+
+        wp.copy(self._count_host, array[index : index + 1])
+        if self.device.is_cuda:
+            wp.synchronize_device(self.device)
+        self._record_d2h_bytes(4)
+        return int(self._count_host.numpy()[0])
 
     def _mark(self, label: str) -> None:
         if self.profile is None:
@@ -1928,7 +1973,8 @@ class WarpBackend:
         n = species.alive
         if n == 0:
             return ParticleArrays.empty()
-        arrays = [np.asarray(a.numpy()[:n], dtype=np.float64).copy() for a in (species.r, species.z, species.vr, species.vt, species.vz)]
+        arrays = [np.asarray(a[:n].numpy(), dtype=np.float64).copy() for a in (species.r, species.z, species.vr, species.vt, species.vz)]
+        self._record_d2h_bytes(5 * n * 8)
         return ParticleArrays(*arrays)
 
     def _set_slots(self, electrons: int, ions: int) -> None:
@@ -1945,7 +1991,7 @@ class WarpBackend:
             return
         self._ensure_scratch(species.capacity)
         wp.utils.array_scan(species.alive_flags[:used], self.offsets[:used], inclusive=True)
-        total = int(self.offsets.numpy()[used - 1])
+        total = self._read_scalar_i32(self.offsets, used - 1)
         self.sync_count += 1
         if total != expected_alive:
             raise PIC2DValidationError(
@@ -2022,6 +2068,7 @@ class WarpBackend:
         self.flush()
         shape = self.masks.grid.node_shape
         self.sync_count += 2
+        self._record_d2h_bytes(2 * self.node_count * 8)
         return self.q_e.numpy().reshape(shape).copy(), self.q_i.numpy().reshape(shape).copy()
 
     def load_state(self, state: SimulationState) -> None:
@@ -2082,10 +2129,15 @@ class WarpBackend:
     def export_state(self) -> SimulationState:
         self.flush()
         shape = self.masks.grid.node_shape
+        electrons = self._download(self.species["e"])
+        ions = self._download(self.species["i"])
+        surface = self.surface.numpy().reshape(shape).copy()
+        phi = self.phi.numpy().reshape(shape).copy()
+        self._record_d2h_bytes(2 * self.node_count * 8)
         return SimulationState(
             self.state_meta["step"], self.state_meta["time_s"],
-            self._download(self.species["e"]), self._download(self.species["i"]),
-            self.surface.numpy().reshape(shape).copy(), self.phi.numpy().reshape(shape).copy(),
+            electrons, ions,
+            surface, phi,
             self.state_meta["injection_carry"], dict(self.state_meta["cumulative"]),
             None, self.neutral_model.download() if self.spatial_on else None,
         )
@@ -2096,10 +2148,13 @@ class WarpBackend:
         self.flush()
         model = self.neutral_model
         n_g, n_m, count_g, count_m = model.atom_sums()
-        cells = {name: array.numpy() for name, array in (
+        cell_items = (
             ("debt_ground", model.debt_g), ("debt_meta", model.debt_iz), ("debt_meta_super", model.debt_super),
             ("pending_feed", model.pending_feed), ("pending_recycle", model.pending_recycle), ("pending_return", model.pending_return),
-            ("pending_meta", model.pending_meta), ("density_per_m3", model.density), ("meta_density_per_m3", model.meta_density))}
+            ("pending_meta", model.pending_meta), ("density_per_m3", model.density), ("meta_density_per_m3", model.meta_density),
+        )
+        cells = {name: array.numpy() for name, array in cell_items}
+        self._record_d2h_bytes(len(cell_items) * model.n_cells * 8)
         self.sync_count += 10
         spatial = self.spatial
         masks = self.masks
@@ -2311,6 +2366,7 @@ class WarpBackend:
                 raise PIC2DValidationError("the host field solve cannot be graph-captured")
             wp.launch(host_source_kernel, dim=self.node_count, inputs=[self.q_e, self.q_i, self.ratio, self.surface, self.source_dev], device=dev)
             source = self.source_dev.numpy().reshape(grid.node_shape)
+            self._record_d2h_bytes(self.node_count * 8)
             result = self.host_poisson.solve(source, config.potentials)  # type: ignore[union-attr]
             iterations = result.diagnostics.iterations
             wp.copy(self.phi, wp.array(result.phi_v.ravel(), dtype=wp.float64, device=dev))
@@ -2500,139 +2556,146 @@ class WarpBackend:
     def _sync(self) -> StepTally:
         """Read the interval statistics once; update the ledger; compact; gate values."""
 
-        config = self.config
-        electrons = self.species["e"]
-        ions = self.species["i"]
-        stats = self.stats.numpy()
-        slots = self.slots.numpy()
-        self.sync_count += 2
-        if self.device_direct is not None and self.steps_since_sync >= self.sync_interval:
-            self.device_direct.verify()
-            self.sync_count += 1
-        if stats[STATS_OVERFLOW] != 0.0:
-            raise PIC2DValidationError("device particle arrays overflowed their reserved capacity")
-        if stats[STATS_INVALID] != 0.0:
-            raise PIC2DStabilityError("a particle crossed more than one cell in a step (Courant violation)")
-        if int(slots[0]) > electrons.bound or int(slots[1]) > ions.bound:
-            raise PIC2DValidationError(
-                f"device slot counts {int(slots[0])}/{int(slots[1])} exceed the host bounds {electrons.bound}/{ions.bound}"
-            )
-        cumulative = self.state_meta["cumulative"]
-        if self.emission_enabled:
-            # v1.4: the injection count and carry are device-side (fixed-shape step)
-            self.injected_since_sync = int(stats[STATS_INJECTED])
-            self.state_meta["injection_carry"] = float(stats[STATS_CARRY])
-        if config.anomalous is not None:
-            cumulative["anomalous"] = cumulative.get("anomalous", 0.0) + float(stats[STATS_ANOMALOUS])
-        add = lambda key, value: cumulative.__setitem__(key, cumulative.get(key, 0.0) + float(value))  # noqa: E731
-        for base, pz_base, label in ((STATS_E_COUNTS, STATS_E_PZ, "electrons"), (STATS_I_COUNTS, STATS_I_PZ, "ions")):
-            cumulative[f"anode_{label}"] += float(stats[base])
-            cumulative[f"exit_{label}"] += float(stats[base + 1])
-            cumulative[f"wall_{label}"] += float(stats[base + 2])
-            # v2.0 momentum ledger (same extra keys as the CPU reference)
-            add(f"pz_anode_{label}", stats[pz_base])
-            add(f"pz_exit_{label}", stats[pz_base + 1])
-            add(f"pz_wall_{label}", stats[pz_base + 2])
-        add("pz_impulse", stats[STATS_PZ_IMPULSE])
-        add("pz_impulse_electric", stats[STATS_PZ_ELECTRIC])
-        if self.mcc is not None or config.anomalous is not None:
-            add("pz_collisions", stats[STATS_PZ_COLLISIONS])
-        if self.mcc is not None:
-            add("pz_born", stats[STATS_PZ_BORN])
-        if self.emission_enabled:
-            add("pz_injected", stats[STATS_PZ_INJECTED])
-        if self.has_plume:
-            add("body_face_electrons", stats[STATS_BODY_FACE_E])
-            add("body_face_ions", stats[STATS_BODY_FACE_I])
+        t_sync_start = time.perf_counter()
+        try:
+            config = self.config
+            electrons = self.species["e"]
+            ions = self.species["i"]
+            stats = self.stats.numpy()
+            slots = self.slots.numpy()
+            self._record_d2h_bytes(STATS_SIZE * 8 + 2 * 4)
+            self.sync_count += 2
+            if self.device_direct is not None and self.steps_since_sync >= self.sync_interval:
+                self.device_direct.verify()
+                self._record_d2h_bytes(8 * 8)
+                self.sync_count += 1
+            if stats[STATS_OVERFLOW] != 0.0:
+                raise PIC2DValidationError("device particle arrays overflowed their reserved capacity")
+            if stats[STATS_INVALID] != 0.0:
+                raise PIC2DStabilityError("a particle crossed more than one cell in a step (Courant violation)")
+            if int(slots[0]) > electrons.bound or int(slots[1]) > ions.bound:
+                raise PIC2DValidationError(
+                    f"device slot counts {int(slots[0])}/{int(slots[1])} exceed the host bounds {electrons.bound}/{ions.bound}"
+                )
+            cumulative = self.state_meta["cumulative"]
+            if self.emission_enabled:
+                # v1.4: the injection count and carry are device-side (fixed-shape step)
+                self.injected_since_sync = int(stats[STATS_INJECTED])
+                self.state_meta["injection_carry"] = float(stats[STATS_CARRY])
+            if config.anomalous is not None:
+                cumulative["anomalous"] = cumulative.get("anomalous", 0.0) + float(stats[STATS_ANOMALOUS])
+            add = lambda key, value: cumulative.__setitem__(key, cumulative.get(key, 0.0) + float(value))  # noqa: E731
+            for base, pz_base, label in ((STATS_E_COUNTS, STATS_E_PZ, "electrons"), (STATS_I_COUNTS, STATS_I_PZ, "ions")):
+                cumulative[f"anode_{label}"] += float(stats[base])
+                cumulative[f"exit_{label}"] += float(stats[base + 1])
+                cumulative[f"wall_{label}"] += float(stats[base + 2])
+                # v2.0 momentum ledger (same extra keys as the CPU reference)
+                add(f"pz_anode_{label}", stats[pz_base])
+                add(f"pz_exit_{label}", stats[pz_base + 1])
+                add(f"pz_wall_{label}", stats[pz_base + 2])
+            add("pz_impulse", stats[STATS_PZ_IMPULSE])
+            add("pz_impulse_electric", stats[STATS_PZ_ELECTRIC])
+            if self.mcc is not None or config.anomalous is not None:
+                add("pz_collisions", stats[STATS_PZ_COLLISIONS])
             if self.mcc is not None:
-                add("ionizations_plume", stats[STATS_ION_PLUME])
-        for offset, key in ((0, "ke_absorbed_anode_j"), (1, "ke_absorbed_exit_j"), (2, "ke_absorbed_wall_j")):
-            cumulative[key] += float(stats[STATS_E_ENERGY + offset] + stats[STATS_I_ENERGY + offset])
-        cumulative["field_work_j"] += float(stats[STATS_WORK])
-        cumulative["ke_injected_j"] += float(stats[STATS_KE_INJECTED])
-        cumulative["ke_born_ions_j"] += float(stats[STATS_KE_BORN])
-        cumulative["injected_electrons"] += float(self.injected_since_sync)
-        n_ion = int(stats[STATS_MCC + 3])
-        if self.mcc is not None:
-            n_exc = float(stats[STATS_MCC + 2])
-            cumulative["elastic"] += float(stats[STATS_MCC + 1])
-            cumulative["excitations"] += n_exc
-            cumulative["ionizations"] += float(n_ion)
-            # v2.0.6: the MCC counts are macro events; the ledger is real energy -> times W (the unscaled sum is kept).
-            # v2.3.0: sum over the excitation levels of count x threshold (one level: the v2.0.6 expression bitwise)
-            thresholds = self.mcc.table.thresholds_ev
-            if self.exc_count == 1:
-                loss_ev = n_exc * thresholds[1]
-            else:
-                levels = [float(stats[STATS_EXC_LEVELS + k]) for k in range(self.exc_count)]
-                if sum(levels) != n_exc:
-                    raise PIC2DValidationError(f"per-level excitation counts {levels} do not sum to the excitation tally {n_exc}")
-                loss_ev = 0.0
-                for k, count in enumerate(levels):
-                    loss_ev += count * thresholds[1 + k]
-                    add(f"excitations_level_{k + 1}", count)
-            per_weight = (loss_ev + n_ion * thresholds[-1]) * EV_J
-            if self.meta_on:
-                # v2.5.0: the stepwise births (inside n_ion) removed E_iz - E_m, not E_iz; the superelastic events returned E_m
-                n_step = float(stats[STATS_STEPWISE])
-                n_super = float(stats[STATS_SUPERELASTIC])
-                meta = self.mcc.metastables
-                per_weight += (n_step * (meta.stepwise_threshold_ev - thresholds[-1]) - n_super * meta.pool_energy_ev) * EV_J
-                add("stepwise_ionizations", n_step)
-                add("superelastic", n_super)
-            cumulative["inelastic_loss_j"] += per_weight * config.macro_weight
-            add(INELASTIC_LOSS_PER_WEIGHT_KEY, per_weight)
-        if self.spatial_on:
-            # v2.5.0: the neutral ledger (atoms, neutral time) + fail-closed checks; compaction and reservation of the neutral arrays
-            neutral_stats = self.neutral_model.read_stats()
-            if neutral_stats["overflow"] != 0.0:
-                raise PIC2DValidationError("device neutral arrays overflowed their reserved capacity")
-            if neutral_stats["march_unresolved"] != 0.0:
-                raise PIC2DStabilityError(f"{neutral_stats['march_unresolved']:.0f} neutrals exceeded the free-flight piece cap in one sub-step")
-            for key in NEUTRAL_SPATIAL_LEDGER_KEYS:
-                add(key, neutral_stats[key])
-        if self.ion_mcc is not None:
-            # v2.3.0: ion-neutral tallies (counts exact; energy / momentum sums are float atomics)
-            for offset, key in enumerate(warp_ion_mcc.ION_STATS_KEYS):
-                add(key, stats[STATS_ION_MCC + offset])
-        n_see = 0
-        if self.see_active:
-            # v2.2.0: SEE ledger (extra keys, as the CPU reference); the emitted electrons enter the particle-count identity
-            n_see = int(stats[STATS_SEE_EMITTED] + stats[STATS_SEE_ION_EMITTED])
-            add("see_impacts", stats[STATS_SEE_IMPACTS])
-            add("see_electrons", stats[STATS_SEE_EMITTED])
-            add("see_ion_induced_electrons", stats[STATS_SEE_ION_EMITTED])
-            add("see_backscattered", stats[STATS_SEE_BACKSCATTERED])
-            add("see_yield_sum", stats[STATS_SEE_YIELD_SUM])
-            add("see_yield_clamped", stats[STATS_SEE_CLAMPED])
-            add("ke_see_emitted_j", stats[STATS_SEE_KE])
-            add("pz_see_emitted", stats[STATS_SEE_PZ])
-        if self.coulomb is not None:
-            # v2.4.0: Coulomb tallies (pair counts exact; s / lnL / energy / momentum sums are float atomics)
-            for key, value in self.coulomb.sync_tallies().items():
-                add(key, value)
-        absorbed_e = int(stats[STATS_E_COUNTS] + stats[STATS_E_COUNTS + 1] + stats[STATS_E_COUNTS + 2])
-        absorbed_i = int(stats[STATS_I_COUNTS] + stats[STATS_I_COUNTS + 1] + stats[STATS_I_COUNTS + 2])
-        expected_e = electrons.alive + n_ion + self.injected_since_sync - absorbed_e + n_see
-        expected_i = ions.alive + n_ion - absorbed_i
-        self._compact(electrons, 0, int(slots[0]), expected_e)
-        self._compact(ions, 1, int(slots[1]), expected_i)
-        self._set_slots(electrons.alive, ions.alive)
-        if self.spatial_on:
-            self.neutral_model.compact()
-            self.sync_count += 3
-        peak_density_raw = float(stats[STATS_PEAK_DENSITY])
-        peak_density = float(stats[STATS_PEAK_DENSITY_RESOLVED])
-        max_speed2 = float(stats[STATS_MAX_SPEED2])
-        self.stats.zero_()
-        self.steps_since_sync = 0
-        self.injected_since_sync = 0
-        self._reserve_capacity()
-        self._begin_interval()
-        omega_scale = sqrt(ELEMENTARY_CHARGE_C**2 / (EPSILON_0_F_PER_M * ELECTRON_MASS_KG)) * config.dt_s
-        self.last_tally = StepTally(self.last_iterations, sqrt(peak_density) * omega_scale, sqrt(max_speed2), electrons.alive, ions.alive, sqrt(peak_density_raw) * omega_scale)
-        self._mark("sync")
-        return self.last_tally
+                add("pz_born", stats[STATS_PZ_BORN])
+            if self.emission_enabled:
+                add("pz_injected", stats[STATS_PZ_INJECTED])
+            if self.has_plume:
+                add("body_face_electrons", stats[STATS_BODY_FACE_E])
+                add("body_face_ions", stats[STATS_BODY_FACE_I])
+                if self.mcc is not None:
+                    add("ionizations_plume", stats[STATS_ION_PLUME])
+            for offset, key in ((0, "ke_absorbed_anode_j"), (1, "ke_absorbed_exit_j"), (2, "ke_absorbed_wall_j")):
+                cumulative[key] += float(stats[STATS_E_ENERGY + offset] + stats[STATS_I_ENERGY + offset])
+            cumulative["field_work_j"] += float(stats[STATS_WORK])
+            cumulative["ke_injected_j"] += float(stats[STATS_KE_INJECTED])
+            cumulative["ke_born_ions_j"] += float(stats[STATS_KE_BORN])
+            cumulative["injected_electrons"] += float(self.injected_since_sync)
+            n_ion = int(stats[STATS_MCC + 3])
+            if self.mcc is not None:
+                n_exc = float(stats[STATS_MCC + 2])
+                cumulative["elastic"] += float(stats[STATS_MCC + 1])
+                cumulative["excitations"] += n_exc
+                cumulative["ionizations"] += float(n_ion)
+                # v2.0.6: the MCC counts are macro events; the ledger is real energy -> times W (the unscaled sum is kept).
+                # v2.3.0: sum over the excitation levels of count x threshold (one level: the v2.0.6 expression bitwise)
+                thresholds = self.mcc.table.thresholds_ev
+                if self.exc_count == 1:
+                    loss_ev = n_exc * thresholds[1]
+                else:
+                    levels = [float(stats[STATS_EXC_LEVELS + k]) for k in range(self.exc_count)]
+                    if sum(levels) != n_exc:
+                        raise PIC2DValidationError(f"per-level excitation counts {levels} do not sum to the excitation tally {n_exc}")
+                    loss_ev = 0.0
+                    for k, count in enumerate(levels):
+                        loss_ev += count * thresholds[1 + k]
+                        add(f"excitations_level_{k + 1}", count)
+                per_weight = (loss_ev + n_ion * thresholds[-1]) * EV_J
+                if self.meta_on:
+                    # v2.5.0: the stepwise births (inside n_ion) removed E_iz - E_m, not E_iz; the superelastic events returned E_m
+                    n_step = float(stats[STATS_STEPWISE])
+                    n_super = float(stats[STATS_SUPERELASTIC])
+                    meta = self.mcc.metastables
+                    per_weight += (n_step * (meta.stepwise_threshold_ev - thresholds[-1]) - n_super * meta.pool_energy_ev) * EV_J
+                    add("stepwise_ionizations", n_step)
+                    add("superelastic", n_super)
+                cumulative["inelastic_loss_j"] += per_weight * config.macro_weight
+                add(INELASTIC_LOSS_PER_WEIGHT_KEY, per_weight)
+            if self.spatial_on:
+                # v2.5.0: the neutral ledger (atoms, neutral time) + fail-closed checks; compaction and reservation of the neutral arrays
+                neutral_stats = self.neutral_model.read_stats()
+                if neutral_stats["overflow"] != 0.0:
+                    raise PIC2DValidationError("device neutral arrays overflowed their reserved capacity")
+                if neutral_stats["march_unresolved"] != 0.0:
+                    raise PIC2DStabilityError(f"{neutral_stats['march_unresolved']:.0f} neutrals exceeded the free-flight piece cap in one sub-step")
+                for key in NEUTRAL_SPATIAL_LEDGER_KEYS:
+                    add(key, neutral_stats[key])
+            if self.ion_mcc is not None:
+                # v2.3.0: ion-neutral tallies (counts exact; energy / momentum sums are float atomics)
+                for offset, key in enumerate(warp_ion_mcc.ION_STATS_KEYS):
+                    add(key, stats[STATS_ION_MCC + offset])
+            n_see = 0
+            if self.see_active:
+                # v2.2.0: SEE ledger (extra keys, as the CPU reference); the emitted electrons enter the particle-count identity
+                n_see = int(stats[STATS_SEE_EMITTED] + stats[STATS_SEE_ION_EMITTED])
+                add("see_impacts", stats[STATS_SEE_IMPACTS])
+                add("see_electrons", stats[STATS_SEE_EMITTED])
+                add("see_ion_induced_electrons", stats[STATS_SEE_ION_EMITTED])
+                add("see_backscattered", stats[STATS_SEE_BACKSCATTERED])
+                add("see_yield_sum", stats[STATS_SEE_YIELD_SUM])
+                add("see_yield_clamped", stats[STATS_SEE_CLAMPED])
+                add("ke_see_emitted_j", stats[STATS_SEE_KE])
+                add("pz_see_emitted", stats[STATS_SEE_PZ])
+            if self.coulomb is not None:
+                # v2.4.0: Coulomb tallies (pair counts exact; s / lnL / energy / momentum sums are float atomics)
+                for key, value in self.coulomb.sync_tallies().items():
+                    add(key, value)
+                self._record_d2h_bytes(int(self.coulomb.stats.size) * 8)
+            absorbed_e = int(stats[STATS_E_COUNTS] + stats[STATS_E_COUNTS + 1] + stats[STATS_E_COUNTS + 2])
+            absorbed_i = int(stats[STATS_I_COUNTS] + stats[STATS_I_COUNTS + 1] + stats[STATS_I_COUNTS + 2])
+            expected_e = electrons.alive + n_ion + self.injected_since_sync - absorbed_e + n_see
+            expected_i = ions.alive + n_ion - absorbed_i
+            self._compact(electrons, 0, int(slots[0]), expected_e)
+            self._compact(ions, 1, int(slots[1]), expected_i)
+            self._set_slots(electrons.alive, ions.alive)
+            if self.spatial_on:
+                self.neutral_model.compact()
+                self.sync_count += 3
+            peak_density_raw = float(stats[STATS_PEAK_DENSITY])
+            peak_density = float(stats[STATS_PEAK_DENSITY_RESOLVED])
+            max_speed2 = float(stats[STATS_MAX_SPEED2])
+            self.stats.zero_()
+            self.steps_since_sync = 0
+            self.injected_since_sync = 0
+            self._reserve_capacity()
+            self._begin_interval()
+            omega_scale = sqrt(ELEMENTARY_CHARGE_C**2 / (EPSILON_0_F_PER_M * ELECTRON_MASS_KG)) * config.dt_s
+            self.last_tally = StepTally(self.last_iterations, sqrt(peak_density) * omega_scale, sqrt(max_speed2), electrons.alive, ions.alive, sqrt(peak_density_raw) * omega_scale)
+            self._mark("sync")
+            return self.last_tally
+        finally:
+            self.sync_wall_s += time.perf_counter() - t_sync_start
 
     def _reserve_capacity(self) -> None:
         """Grow the device arrays so the next sync interval cannot overflow."""
@@ -2683,6 +2746,7 @@ class WarpBackend:
         shape = self.masks.grid.node_shape
         phi = self.phi.numpy().reshape(shape).copy()
         surface = self.surface.numpy().reshape(shape).copy()
+        self._record_d2h_bytes((5 + 2 * self.node_count) * 8)
         self.sync_count += 3
         return {
             "step": self.state_meta["step"], "time_s": self.state_meta["time_s"],
@@ -2709,6 +2773,7 @@ class WarpBackend:
                               grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz, *self.gate_moments], device=self.device)
         shape = grid.node_shape
         moments = [array.numpy().reshape(shape) for array in self.gate_moments]
+        self._record_d2h_bytes(5 * self.node_count * 8)
         self.sync_count += 1
         gate = self.config.peak_debye_gate
         return peak_node_debye(self.masks, self.config, *moments, dense_fraction=gate.dense_fraction if gate is not None else 0.5,
@@ -2724,13 +2789,26 @@ class WarpBackend:
 
     def far_field_window_sums(self) -> tuple[np.ndarray, np.ndarray, int, int]:
         """v2.0.2 plume-boundary gate: far-field rows of the device window sums ``sum_t n_e``, ``sum_t n_i``, the
-        accumulated step count and the reset generation.  Read at the series-record sync (after ``flush``) - two node
-        arrays to the host per record, the same accumulation ``diagnostic_sums`` / the frames use; no per-step sync."""
+        accumulated step count and the reset generation.  Read at the series-record sync (after ``flush``) - only
+        the far-field boundary entries are gathered on device and copied to the host; no per-step sync."""
 
         self.flush()
-        far = self._far_flat
-        self.sync_count += 2
-        return self.d_n_e.numpy()[far].copy(), self.d_n_i.numpy()[far].copy(), int(self.diag_steps), self.diagnostic_generation
+        n = self._far_count
+        if n == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), int(self.diag_steps), self.diagnostic_generation
+        wp.launch(
+            gather_far_field_pair_kernel,
+            dim=n,
+            inputs=[self._far_indices, n, self.d_n_e, self.d_n_i, self._far_buf],
+            device=self.device,
+        )
+        wp.copy(self._far_host, self._far_buf)
+        if self.device.is_cuda:
+            wp.synchronize_device(self.device)
+        self.sync_count += 1
+        self._record_d2h_bytes(2 * n * 8)
+        host = self._far_host.numpy()
+        return host[:n].copy(), host[n:].copy(), int(self.diag_steps), self.diagnostic_generation
 
     def peak_window_sums(self) -> tuple[dict[str, np.ndarray], int, int]:
         """v2.0.3 peak-Debye gate: the electron window sums (``sum_t n_e``, ``sum_t w``, ``sum_t w v_r/v_theta/v_z``,
@@ -2743,12 +2821,14 @@ class WarpBackend:
         shape = self.masks.grid.node_shape
         arrays = (self.d_n_e, self.d_w, self.d_vr, self.d_vt, self.d_vz, self.d_v2)
         self.sync_count += len(arrays)
+        self._record_d2h_bytes(len(arrays) * self.node_count * 8)
         sums = {key: array.numpy().reshape(shape).copy() for key, array in zip(PEAK_WINDOW_SUM_KEYS, arrays)}
         sums["moment_samples"] = np.array([self.moment_samples], dtype=np.int64)
         return sums, int(self.diag_steps), self.diagnostic_generation
 
     def surface_charge_map(self) -> np.ndarray:
         self.flush()
+        self._record_d2h_bytes(self.node_count * 8)
         return self.surface.numpy().reshape(self.masks.grid.node_shape).copy()
 
     def _host_accumulator(self) -> DiagnosticAccumulator:

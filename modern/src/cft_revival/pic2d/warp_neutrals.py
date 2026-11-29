@@ -641,6 +641,9 @@ class WarpNeutralModel:
         self.nstats = wp.zeros(NSTATS_SIZE, dtype=wp.float64, device=dev)
         self.nslots = wp.zeros(1, dtype=wp.int32, device=dev)
         self.atoms_out = wp.zeros(4, dtype=wp.float64, device=dev)
+        # Reusable 1-element host scalar buffer for single-element count downloads in compaction (4 bytes).
+        self._count_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=dev.is_cuda)
+        self.d2h_bytes = 0
         # particle arrays
         self.capacity = 0
         self.alive_count = 0
@@ -720,7 +723,7 @@ class WarpNeutralModel:
             return False
         capacity = max(int(minimum), int(1.5 * self.capacity), 1024)
         old = self.arrays
-        used = int(self.nslots.numpy()[0])
+        used = self._read_scalar_i32(self.nslots, 0)
         self._allocate(capacity)
         if used:
             for src, dst in zip(old, self.arrays, strict=True):
@@ -730,7 +733,7 @@ class WarpNeutralModel:
     def reserve(self, sync_interval: int, ion_bound: int) -> bool:
         """Capacity for the next sync interval: live slots + every spawn the interval can produce (fail-closed overflow otherwise)."""
 
-        used = int(self.nslots.numpy()[0])
+        used = self._read_scalar_i32(self.nslots, 0)
         substeps = sync_interval // self.config.substep_steps
         feed_per_substep = int(np.ceil(self.config.feed_atoms_per_s * self.spatial.substep_dt_s / self.config.macro_weight)) + int(np.count_nonzero(self.spatial.feed_share))
         # recycling / return / metastable spawns are bounded by the plasma; reserve a generous margin and fail closed on overflow
@@ -762,36 +765,49 @@ class WarpNeutralModel:
         self.substeps = int(state.substeps)
         self.nstats.zero_()
 
+    def _read_scalar_i32(self, array: Any, index: int) -> int:
+        """Copy a single int32 element from a device array into the reusable host buffer (4 bytes)."""
+
+        wp.copy(self._count_host, array[index : index + 1])
+        if self.device.is_cuda:
+            wp.synchronize_device(self.device)
+        self.d2h_bytes += 4
+        return int(self._count_host.numpy()[0])
+
     def download(self) -> SpatialNeutralState:
         """Host copy after a sync (compacted); the published fields and carries travel with it."""
 
         n = self.alive_count
         if n:
-            values = [np.asarray(a.numpy()[:n]).copy() for a in self.arrays[:7]]
+            values = [np.asarray(a[:n].numpy()).copy() for a in self.arrays[:7]]
+            self.d2h_bytes += n * (6 * 8 + 4)
             particles = NeutralParticles(*values[:6], values[6].astype(np.int32))
         else:
             particles = NeutralParticles.empty()
-        cell_arrays = [a.numpy().copy() for a in (self.debt_g, self.debt_iz, self.debt_super, self.pending_feed, self.pending_recycle,
-                                                    self.pending_return, self.pending_meta, self.density, self.meta_density,
-                                                    self.drift_r, self.drift_t, self.drift_z, self.thermal)]
+        cell_sources = (self.debt_g, self.debt_iz, self.debt_super, self.pending_feed, self.pending_recycle,
+                        self.pending_return, self.pending_meta, self.density, self.meta_density,
+                        self.drift_r, self.drift_t, self.drift_z, self.thermal)
+        cell_arrays = [a.numpy().copy() for a in cell_sources]
+        self.d2h_bytes += len(cell_sources) * self.n_cells * 8
         return SpatialNeutralState(particles, *cell_arrays, self.neutral_time_s, self.substeps)
 
     def atom_sums(self) -> tuple[float, float, int, int]:
         self.atoms_out.zero_()
-        used = int(self.nslots.numpy()[0])
+        used = self._read_scalar_i32(self.nslots, 0)
         if used:
             wp.launch(neutral_atoms_kernel, dim=padded(used), block_dim=NEUTRAL_BLOCK,
                       inputs=[self.w, self.state, self.alive, self.nslots, self.atoms_out], device=self.device)
         out = self.atoms_out.numpy()
+        self.d2h_bytes += 4 * 8
         return float(out[0]), float(out[1]), int(out[2]), int(out[3])
 
     def compact(self) -> None:
-        used = int(self.nslots.numpy()[0])
+        used = self._read_scalar_i32(self.nslots, 0)
         if used == 0:
             self.alive_count = 0
             return
         wp.utils.array_scan(self.alive[:used], self.scan_offsets[:used], inclusive=True)
-        total = int(self.scan_offsets.numpy()[used - 1])
+        total = self._read_scalar_i32(self.scan_offsets, used - 1)
         wp.utils.array_scan(self.alive[:used], self.scan_offsets[:used], inclusive=False)
         self.tmp[7].zero_()
         wp.launch(neutral_compact_kernel, dim=used, inputs=[self.alive, self.scan_offsets, self.nslots, *self.arrays[:7], *self.tmp[:7], self.tmp[7]],
@@ -871,6 +887,7 @@ class WarpNeutralModel:
         """Host read of the neutral statistics (at the sync); zeroes them."""
 
         values = self.nstats.numpy()
+        self.d2h_bytes += NSTATS_SIZE * 8
         out = {key: float(values[k]) for k, key in enumerate(NEUTRAL_SPATIAL_LEDGER_KEYS)}
         out["overflow"] = float(values[NSTATS_OVERFLOW])
         out["march_unresolved"] = float(values[NSTATS_MARCH_UNRESOLVED])

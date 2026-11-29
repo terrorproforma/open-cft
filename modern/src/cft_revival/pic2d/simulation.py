@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from math import gcd, isfinite, pi, sqrt
+import time
 from typing import Any, Literal, Mapping
 
 import numpy as np
@@ -2316,12 +2317,18 @@ class Simulation:
         if self.spatial_neutrals_on:
             # v2.5.0: the atom-ledger identity of the first interval differences against the initial neutral state
             self._last_neutral_sample = self.backend.neutral_sample()
+        self.last_timing_breakdown: dict[str, Any] | None = None
 
-    @property
-    def state(self) -> SimulationState:
+    def export_state(self) -> SimulationState:
+        """Return a complete host copy of the current dynamical state."""
+
         state = self.backend.export_state()
         state.neutral = None if self.neutral_state is None else self.neutral_state.copy()
         return state
+
+    @property
+    def state(self) -> SimulationState:
+        return self.export_state()
 
     @property
     def neutral_model(self) -> str:
@@ -2362,22 +2369,37 @@ class Simulation:
         if self.spatial_neutrals_on:
             self._last_neutral_sample = self.backend.neutral_sample()
 
-    def run(self, steps: int, *, accumulate_from_step: int | None = None, progress: Any = None) -> SimulationState:
-        """Advance ``steps`` cycles; accumulate diagnostics from ``accumulate_from_step`` on."""
+    def advance(self, steps: int, *, accumulate_from_step: int | None = None, progress: Any = None) -> StepTally | None:
+        """Advance ``steps`` cycles on the backend without exporting full particle arrays to the host.
+
+        Accumulates diagnostics from ``accumulate_from_step`` on, enforces runtime stability gates, and records
+        series entries at ``series_interval_steps`` and at the end of the chunk (identical to :meth:`run`).
+        Call :meth:`export_state` (or read :attr:`state`) when a full host snapshot or checkpoint is needed.
+        """
 
         config = self.config
         start = self.backend.step_index
         target = start + steps
         window_start = target if accumulate_from_step is None else accumulate_from_step
         tally: StepTally | None = None
+        t_total_start = time.perf_counter()
+        backend_sync_start = float(getattr(self.backend, "sync_wall_s", 0.0))
+        d2h_start = int(getattr(self.backend, "transfer_bytes_d2h", 0))
+        sync_count_start = int(getattr(self.backend, "sync_count", 0))
+        step_and_sync_wall_s = 0.0
+        record_wall_s = 0.0
         for step in range(start, target):
             accumulate = step >= window_start
+            t0 = time.perf_counter()
             fresh = self.backend.step(accumulate)
+            step_and_sync_wall_s += time.perf_counter() - t0
             if fresh is not None:
                 tally = fresh
             record = (step + 1) % config.series_interval_steps == 0 or step + 1 == target
             if record:
+                t1 = time.perf_counter()
                 tally = self.backend.flush() or tally
+                step_and_sync_wall_s += time.perf_counter() - t1
             if (
                 tally is not None and (step + 1) % config.runtime_stability_check_steps == 0
                 and tally.max_omega_pe_dt > config.limits.max_omega_pe_dt
@@ -2388,10 +2410,53 @@ class Simulation:
                 )
             if record:
                 assert tally is not None
+                t2 = time.perf_counter()
                 self._record(tally)
                 if progress is not None:
                     progress(self.series[-1])
-        return self.backend.export_state()
+                record_wall_s += time.perf_counter() - t2
+        total_wall_s = time.perf_counter() - t_total_start
+        sync_wall_s = float(getattr(self.backend, "sync_wall_s", 0.0)) - backend_sync_start
+        step_wall_s = max(0.0, step_and_sync_wall_s - sync_wall_s)
+        advance_d2h_bytes = int(getattr(self.backend, "transfer_bytes_d2h", 0)) - d2h_start
+        sync_count = int(getattr(self.backend, "sync_count", 0)) - sync_count_start
+        self.last_timing_breakdown = {
+            "steps": int(steps),
+            "step_wall_s": float(step_wall_s),
+            "sync_wall_s": float(sync_wall_s),
+            "record_wall_s": float(record_wall_s),
+            "export_wall_s": 0.0,
+            "total_wall_s": float(total_wall_s),
+            "advance_d2h_bytes": int(advance_d2h_bytes),
+            "export_d2h_bytes": 0,
+            "total_d2h_bytes": int(advance_d2h_bytes),
+            "sync_count": int(sync_count),
+        }
+        return tally
+
+    def run(self, steps: int, *, accumulate_from_step: int | None = None, progress: Any = None) -> SimulationState:
+        """Advance ``steps`` cycles; accumulate diagnostics from ``accumulate_from_step`` on."""
+
+        t_total_start = time.perf_counter()
+        self.advance(steps, accumulate_from_step=accumulate_from_step, progress=progress)
+        d2h_before = int(getattr(self.backend, "transfer_bytes_d2h", 0))
+        sync_count_before = int(getattr(self.backend, "sync_count", 0))
+        t_export = time.perf_counter()
+        state = self.export_state()
+        export_wall_s = time.perf_counter() - t_export
+        export_d2h_bytes = int(getattr(self.backend, "transfer_bytes_d2h", 0)) - d2h_before
+        export_sync_count = int(getattr(self.backend, "sync_count", 0)) - sync_count_before
+        total_wall_s = time.perf_counter() - t_total_start
+        if self.last_timing_breakdown is not None:
+            self.last_timing_breakdown = {
+                **self.last_timing_breakdown,
+                "export_wall_s": float(export_wall_s),
+                "total_wall_s": float(total_wall_s),
+                "export_d2h_bytes": int(export_d2h_bytes),
+                "total_d2h_bytes": int(self.last_timing_breakdown["advance_d2h_bytes"] + export_d2h_bytes),
+                "sync_count": int(self.last_timing_breakdown["sync_count"] + export_sync_count),
+            }
+        return state
 
     def _record(self, tally: StepTally) -> None:
         sample = self.backend.series_sample()
