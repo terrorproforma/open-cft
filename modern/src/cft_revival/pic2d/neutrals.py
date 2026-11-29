@@ -61,12 +61,13 @@ v1.3 / v1.4 inventories and their checkpoints are byte-identical.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import expm1, isfinite, pi, sqrt
+from math import cos, expm1, isfinite, pi, radians, sin, sqrt
+from numbers import Real
 from typing import Any
 
 import numpy as np
 
-from .models import PIC2DStabilityError, PIC2DValidationError
+from .models import Grid2D, PIC2DStabilityError, PIC2DValidationError
 
 BOLTZMANN_J_PER_K = 1.380649e-23
 XENON_MASS_KG = 2.1801714e-25
@@ -75,6 +76,130 @@ _V13_LEDGER_KEYS = NEUTRAL_LEDGER_KEYS[:4]
 # v2.3.0: the fast-neutral (CEX) exit sink; present in a state's ledger only when the ion MCC is configured
 FAST_NEUTRAL_EXIT_KEY = "fast_neutral_exit"
 NEUTRAL_LEDGER_KEYS_V2 = (*NEUTRAL_LEDGER_KEYS, FAST_NEUTRAL_EXIT_KEY)
+# R6: plume neutraliser propellant source; present in a state's ledger only when neutralizer_gas is enabled
+NEUTRALIZER_FED_KEY = "neutralizer_fed"
+NEUTRAL_LEDGER_KEYS_V3 = (*NEUTRAL_LEDGER_KEYS_V2, NEUTRALIZER_FED_KEY)
+
+
+def _finite_real(name: str, value: object) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise PIC2DValidationError(f"{name} must be a real scalar, not {type(value).__name__}")
+    out = float(value)
+    if not isfinite(out):
+        raise PIC2DValidationError(f"{name} must be finite")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class NeutralizerGasConfig:
+    """External cathode / neutraliser xenon plume source (R6 free-molecular cosine effusion).
+
+    Models the neutraliser's own propellant flow (typically 10-20 % of the anode flow) as an
+    additive free-molecular cosine-law effusion cone rooted at ``(orifice_r_m, orifice_z_m)``
+    in the plume (``orifice_z_m >= z_exit``).  ``plume_axis_angle_deg`` gives the cone axis
+    in the ``(r, z)`` plane measured from ``+z`` toward ``-r``:
+
+    * ``0 deg``: purely axially downstream ``(u_r, u_z) = (0, +1)``;
+    * ``90 deg``: purely radially inward toward the beam axis ``(u_r, u_z) = (-1, 0)``;
+    * ``180 deg``: purely axially upstream ``(u_r, u_z) = (0, -1)``.
+
+    The local density is softened with ``orifice_radius_m`` (``rho_eff^2 = rho^2 + r_0^2``)
+    and capped cleanly at the orifice effusion density ``Q_neut / (pi r_0^2 v_bar / 4)``.
+    """
+
+    enabled: bool = False
+    mass_flow_kg_per_s: float = 0.0
+    orifice_r_m: float = 0.0
+    orifice_z_m: float = 0.0
+    temperature_k: float = 500.0
+    orifice_radius_m: float = 0.001
+    plume_axis_angle_deg: float = 90.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise PIC2DValidationError("neutralizer_gas.enabled must be a bool")
+        mdot = _finite_real("mass_flow_kg_per_s", self.mass_flow_kg_per_s)
+        if self.enabled:
+            if mdot <= 0.0:
+                raise PIC2DValidationError("neutralizer mass_flow_kg_per_s must be positive when enabled")
+        elif mdot < 0.0:
+            raise PIC2DValidationError("neutralizer mass_flow_kg_per_s must be non-negative")
+        orifice_r = _finite_real("orifice_r_m", self.orifice_r_m)
+        if orifice_r < 0.0:
+            raise PIC2DValidationError("neutralizer orifice_r_m must be non-negative")
+        orifice_z = _finite_real("orifice_z_m", self.orifice_z_m)
+        temp = _finite_real("temperature_k", self.temperature_k)
+        if temp <= 0.0:
+            raise PIC2DValidationError("neutralizer temperature_k must be positive")
+        radius = _finite_real("orifice_radius_m", self.orifice_radius_m)
+        if radius <= 0.0:
+            raise PIC2DValidationError("neutralizer orifice_radius_m must be positive")
+        angle = _finite_real("plume_axis_angle_deg", self.plume_axis_angle_deg)
+        if not -180.0 <= angle <= 180.0:
+            raise PIC2DValidationError("neutralizer plume_axis_angle_deg must lie in [-180, 180]")
+        object.__setattr__(self, "mass_flow_kg_per_s", mdot)
+        object.__setattr__(self, "orifice_r_m", orifice_r)
+        object.__setattr__(self, "orifice_z_m", orifice_z)
+        object.__setattr__(self, "temperature_k", temp)
+        object.__setattr__(self, "orifice_radius_m", radius)
+        object.__setattr__(self, "plume_axis_angle_deg", angle)
+
+    def validate_plume_location(self, z_exit_m: float) -> None:
+        """Fail closed if an enabled neutraliser orifice lies upstream of the exit plane ``z_exit_m``."""
+
+        z_exit = _finite_real("z_exit_m", z_exit_m)
+        if self.enabled and self.orifice_z_m < z_exit:
+            raise PIC2DValidationError(
+                f"neutralizer orifice_z_m ({self.orifice_z_m:.6g} m) must lie in the plume region >= z_exit ({z_exit:.6g} m)"
+            )
+
+    def atoms_per_s(self, mass_kg: float = XENON_MASS_KG) -> float:
+        """Neutraliser propellant flow in atoms/s (0 when disabled)."""
+
+        m = _finite_real("mass_kg", mass_kg)
+        if m <= 0.0:
+            raise PIC2DValidationError("mass_kg must be positive")
+        return 0.0 if not self.enabled else self.mass_flow_kg_per_s / m
+
+    def orifice_density_per_m3(self, mass_kg: float = XENON_MASS_KG) -> float:
+        """Orifice effusion cap density ``Q_neut / (pi r_0^2 v_bar / 4)`` [m^-3] (0 when disabled)."""
+
+        if not self.enabled:
+            return 0.0
+        q_neut = self.atoms_per_s(mass_kg)
+        v_bar = mean_thermal_speed_m_per_s(self.temperature_k, mass_kg)
+        return q_neut / (0.25 * pi * self.orifice_radius_m**2 * v_bar)
+
+    def cold_gas_thrust_n(self, mass_kg: float = XENON_MASS_KG) -> float:
+        """Axial cold-gas thrust contribution ``dot_m_neut * v_bar * cos(axis_angle)`` [N]."""
+
+        if not self.enabled:
+            return 0.0
+        v_bar = mean_thermal_speed_m_per_s(self.temperature_k, mass_kg)
+        return self.mass_flow_kg_per_s * v_bar * cos(radians(self.plume_axis_angle_deg))
+
+    def density_m3(
+        self,
+        r_m: np.ndarray | float,
+        z_m: np.ndarray | float,
+        *,
+        z_exit_m: float | None = None,
+        mass_kg: float = XENON_MASS_KG,
+    ) -> np.ndarray:
+        """Evaluate the additive plume neutral density [m^-3] at ``(r_m, z_m)``."""
+
+        return neutralizer_density_m3(self, r_m, z_m, z_exit_m=z_exit_m, mass_kg=mass_kg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mass_flow_kg_per_s": self.mass_flow_kg_per_s,
+            "orifice_r_m": self.orifice_r_m,
+            "orifice_z_m": self.orifice_z_m,
+            "temperature_k": self.temperature_k,
+            "orifice_radius_m": self.orifice_radius_m,
+            "plume_axis_angle_deg": self.plume_axis_angle_deg,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +217,8 @@ class NeutralInventoryConfig:
     # above Q/c, and the inventory starts at this declared density (None = at the ceiling, the
     # v1.3/v1.4 behaviour and identity).
     initial_density_per_m3: float | None = None
+    # R6: optional external neutraliser gas source in the plume; absent from to_dict() when None or disabled
+    neutralizer_gas: NeutralizerGasConfig | None = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.feed_atoms_per_s) or self.feed_atoms_per_s <= 0.0:
@@ -108,6 +235,8 @@ class NeutralInventoryConfig:
             raise PIC2DValidationError("wall_temperature_k must be positive")
         if not self.wall_recycling and self.wall_temperature_k is not None:
             raise PIC2DValidationError("wall_temperature_k is only meaningful with wall_recycling")
+        if self.neutralizer_gas is not None and not isinstance(self.neutralizer_gas, NeutralizerGasConfig):
+            raise PIC2DValidationError("neutralizer_gas must be a NeutralizerGasConfig or None")
 
     def to_dict(self) -> dict[str, Any]:
         # v1.3 identity preserved: the recycling keys appear only when recycling is on
@@ -117,6 +246,8 @@ class NeutralInventoryConfig:
                     "wall_temperature_k": self.wall_temperature_k}
         if self.initial_density_per_m3 is not None:   # identity of ceiling-started configs preserved
             out["initial_density_per_m3"] = self.initial_density_per_m3
+        if self.neutralizer_gas is not None and self.neutralizer_gas.enabled:
+            out["neutralizer_gas"] = self.neutralizer_gas.to_dict()
         return out
 
 
@@ -126,8 +257,16 @@ class NeutralState:
     ledger: dict[str, float]
 
     @classmethod
-    def initial(cls, density_per_m3: float, *, fast_neutral_sink: bool = False) -> "NeutralState":
-        keys = NEUTRAL_LEDGER_KEYS_V2 if fast_neutral_sink else NEUTRAL_LEDGER_KEYS
+    def initial(
+        cls,
+        density_per_m3: float,
+        *,
+        fast_neutral_sink: bool = False,
+        neutralizer_gas: bool = False,
+    ) -> "NeutralState":
+        keys: tuple[str, ...] = NEUTRAL_LEDGER_KEYS_V2 if fast_neutral_sink else NEUTRAL_LEDGER_KEYS
+        if neutralizer_gas:
+            keys = (*keys, NEUTRALIZER_FED_KEY)
         return cls(float(density_per_m3), {key: 0.0 for key in keys})
 
     def copy(self) -> "NeutralState":
@@ -135,12 +274,14 @@ class NeutralState:
 
     @property
     def ledger_keys(self) -> tuple[str, ...]:
-        """v1.4 layout, or the v2.3.0 layout when the fast-neutral sink is carried."""
+        """v1.4 layout, v2.3.0 fast-neutral layout, or R6 neutraliser layout."""
 
+        if NEUTRALIZER_FED_KEY in self.ledger:
+            return NEUTRAL_LEDGER_KEYS_V3
         return NEUTRAL_LEDGER_KEYS_V2 if FAST_NEUTRAL_EXIT_KEY in self.ledger else NEUTRAL_LEDGER_KEYS
 
     def to_array(self) -> np.ndarray:
-        return np.array([self.density_per_m3, *(self.ledger[key] for key in self.ledger_keys)], dtype=np.float64)
+        return np.array([self.density_per_m3, *(self.ledger.get(key, 0.0) for key in self.ledger_keys)], dtype=np.float64)
 
     @classmethod
     def from_array(cls, values: np.ndarray) -> "NeutralState":
@@ -153,6 +294,8 @@ class NeutralState:
             ledger = {key: float(v) for key, v in zip(NEUTRAL_LEDGER_KEYS, values[1:], strict=True)}
         elif values.shape == (1 + len(NEUTRAL_LEDGER_KEYS_V2),):   # v2.3.0 checkpoint: fast-neutral exit sink
             ledger = {key: float(v) for key, v in zip(NEUTRAL_LEDGER_KEYS_V2, values[1:], strict=True)}
+        elif values.shape == (1 + len(NEUTRAL_LEDGER_KEYS_V3),):   # R6 checkpoint: neutraliser plume source
+            ledger = {key: float(v) for key, v in zip(NEUTRAL_LEDGER_KEYS_V3, values[1:], strict=True)}
         else:
             raise PIC2DValidationError("neutral state array has the wrong shape or is nonfinite")
         return cls(float(values[0]), ledger)
@@ -181,6 +324,132 @@ def mass_flow_mg_per_s(atoms_per_s: float, mass_kg: float = XENON_MASS_KG) -> fl
     return atoms_per_s * mass_kg * 1.0e6
 
 
+def neutralizer_density_m3(
+    config: NeutralizerGasConfig | None,
+    r_m: np.ndarray | float,
+    z_m: np.ndarray | float,
+    *,
+    z_exit_m: float | None = None,
+    mass_kg: float = XENON_MASS_KG,
+) -> np.ndarray:
+    """Additive free-molecular cosine-effusion neutral density [m^-3] from the neutraliser orifice.
+
+    Returns an array of zeros when ``config is None`` or ``not config.enabled``.  When enabled:
+
+    * validates ``config.orifice_z_m >= z_exit_m`` whenever ``z_exit_m`` is provided and sets
+      density to zero inside the channel (``z < z_exit_m``);
+    * evaluates free-molecular cosine effusion along the unit cone axis
+      ``(u_r, u_z) = (-sin(angle), cos(angle))`` with softening radius ``orifice_radius_m``
+      (``rho_eff^2 = rho^2 + r_0^2``);
+    * caps the density cleanly at ``n_orifice = Q_neut / (pi r_0^2 v_bar / 4)``.
+    """
+
+    r = np.asarray(r_m, dtype=np.float64)
+    z = np.asarray(z_m, dtype=np.float64)
+    if not np.isfinite(r).all() or not np.isfinite(z).all():
+        raise PIC2DValidationError("r_m and z_m must be finite")
+    if np.any(r < 0.0):
+        raise PIC2DValidationError("r_m must be non-negative")
+    shape = np.broadcast(r, z).shape
+    if config is None or not config.enabled:
+        return np.zeros(shape, dtype=np.float64)
+    if not isinstance(config, NeutralizerGasConfig):
+        raise PIC2DValidationError("config must be a NeutralizerGasConfig or None")
+    if z_exit_m is not None:
+        config.validate_plume_location(z_exit_m)
+    m = _finite_real("mass_kg", mass_kg)
+    if m <= 0.0:
+        raise PIC2DValidationError("mass_kg must be positive")
+    q_neut = config.mass_flow_kg_per_s / m
+    v_bar = mean_thermal_speed_m_per_s(config.temperature_k, m)
+    n_orifice = q_neut / (0.25 * pi * config.orifice_radius_m**2 * v_bar)
+    dr = r - config.orifice_r_m
+    dz = z - config.orifice_z_m
+    rho2 = dr * dr + dz * dz
+    alpha = radians(config.plume_axis_angle_deg)
+    axis_r = -sin(alpha)
+    axis_z = cos(alpha)
+    dot = dr * axis_r + dz * axis_z
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cos_theta = np.where(rho2 > 0.0, dot / np.sqrt(rho2), 1.0)
+    rho_eff2 = rho2 + config.orifice_radius_m**2
+    # Free-molecular cosine effusion: flux Gamma = Q cos(theta) / (pi rho^2),
+    # effusing mean speed v_eff = (3 pi / 8) v_bar -> n = 8 Q cos(theta) / (3 pi^2 v_bar rho_eff^2)
+    n_cone = (8.0 * q_neut * np.maximum(cos_theta, 0.0)) / (3.0 * pi * pi * v_bar * rho_eff2)
+    density = np.minimum(n_orifice, n_cone)
+    if z_exit_m is not None:
+        density = np.where(z >= float(z_exit_m), density, 0.0)
+    return np.asarray(density, dtype=np.float64)
+
+
+def plume_neutral_density_m3(
+    geometry: Grid2D | Any,
+    channel_density_per_m3: float,
+    r_m: np.ndarray | float,
+    z_m: np.ndarray | float,
+    *,
+    neutralizer_gas: NeutralizerGasConfig | None = None,
+    mass_kg: float = XENON_MASS_KG,
+) -> np.ndarray:
+    """Two-zone channel/plume neutral density [m^-3], with optional additive neutraliser gas.
+
+    When ``neutralizer_gas is None`` or ``not neutralizer_gas.enabled``, returns the exact
+    v2.0 channel + anode-aperture cosine-effusion density with zero extra arithmetic (bitwise
+    identical to legacy).  When enabled, adds :func:`neutralizer_density_m3` in the plume
+    region (``z >= z_exit``).
+    """
+
+    n_channel = _finite_real("channel_density_per_m3", channel_density_per_m3)
+    if n_channel < 0.0:
+        raise PIC2DValidationError("channel_density_per_m3 must be non-negative")
+    geom = geometry.geometry if isinstance(geometry, Grid2D) else geometry
+    r = np.asarray(r_m, dtype=np.float64)
+    z = np.asarray(z_m, dtype=np.float64)
+    shape = np.ones(np.broadcast(r, z).shape, dtype=np.float64)
+    if geom.has_plume:
+        dz_exit = z - geom.z_max_m
+        plume = dz_exit >= 0.0
+        rho2 = r**2 + dz_exit**2
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cos_theta = np.where(rho2 > 0.0, dz_exit / np.sqrt(rho2), 1.0)
+            cone = 2.0 * pi * geom.exit_radius_m**2 * cos_theta / (3.0 * pi**2 * np.where(rho2 > 0.0, rho2, np.inf))
+        shape = np.where(plume, np.minimum(0.5, np.maximum(cone, 0.0)), shape)
+    base = n_channel * shape
+    if neutralizer_gas is None or not neutralizer_gas.enabled:
+        return base
+    return base + neutralizer_density_m3(neutralizer_gas, r, z, z_exit_m=geom.z_max_m, mass_kg=mass_kg)
+
+
+def cold_gas_thrust_n(
+    effusion_rate_per_s: float,
+    temperature_k: float,
+    *,
+    neutralizer_gas: NeutralizerGasConfig | None = None,
+    mass_kg: float = XENON_MASS_KG,
+) -> float:
+    """Total cold-gas axial thrust [N]: anode aperture effusion plus optional neutraliser term.
+
+    When ``neutralizer_gas is None`` or disabled, returns
+    ``effusion_rate_per_s * mass_kg * (pi / 4) * v_bar(temperature_k)`` bitwise identically
+    to the legacy formula.  When enabled, adds ``dot_m_neut * v_bar(T_neut) * cos(axis_angle)``.
+    """
+
+    effusion = _finite_real("effusion_rate_per_s", effusion_rate_per_s)
+    if effusion < 0.0:
+        raise PIC2DValidationError("effusion_rate_per_s must be non-negative")
+    temp = _finite_real("temperature_k", temperature_k)
+    if temp <= 0.0:
+        raise PIC2DValidationError("temperature_k must be positive")
+    m = _finite_real("mass_kg", mass_kg)
+    if m <= 0.0:
+        raise PIC2DValidationError("mass_kg must be positive")
+    v_bar = mean_thermal_speed_m_per_s(temp, m)
+    anode_cold_gas = effusion * m * (pi / 4.0) * v_bar
+    if neutralizer_gas is None or not neutralizer_gas.enabled:
+        return anode_cold_gas
+    return anode_cold_gas + neutralizer_gas.cold_gas_thrust_n(m)
+
+
 @dataclass(frozen=True, slots=True)
 class NeutralAdvance:
     """One update: the new state plus the interval terms (all in atoms or atoms/s)."""
@@ -195,6 +464,8 @@ class NeutralAdvance:
     effusion_coefficient_m3_per_s: float = 0.0
     artificial_relaxation_suspended: bool = False
     fast_neutral_exit_rate_per_s: float = 0.0     # v2.3.0 CEX sink (0 when the ion MCC is off)
+    neutralizer_feed_rate_per_s: float = 0.0       # R6 neutraliser plume source (0 when off)
+    neutralizer_cold_gas_thrust_n: float = 0.0     # R6 neutraliser axial cold-gas thrust (0 when off)
 
 
 class NeutralInventory:
@@ -209,6 +480,7 @@ class NeutralInventory:
         temperature_k: float,
         volume_m3: float,
         mass_kg: float = XENON_MASS_KG,
+        z_exit_m: float | None = None,
     ) -> None:
         if not isfinite(ceiling_density_per_m3) or ceiling_density_per_m3 <= 0.0:
             raise PIC2DValidationError("neutral ceiling density must be positive")
@@ -220,6 +492,13 @@ class NeutralInventory:
         self.temperature_k = float(temperature_k)
         self.volume_m3 = float(volume_m3)
         self.mass_kg = float(mass_kg)
+        self.z_exit_m = None if z_exit_m is None else _finite_real("z_exit_m", z_exit_m)
+        if config.neutralizer_gas is not None and config.neutralizer_gas.enabled:
+            if self.z_exit_m is not None:
+                config.neutralizer_gas.validate_plume_location(self.z_exit_m)
+            self.neutralizer_gas: NeutralizerGasConfig | None = config.neutralizer_gas
+        else:
+            self.neutralizer_gas = None
         self.effusion_coefficient = effusion_coefficient_m3_per_s(exit_area_m2, temperature_k, mass_kg)
         self.wall_temperature_k = float(config.wall_temperature_k) if config.wall_temperature_k is not None else self.temperature_k
         self.wall_effusion_coefficient = effusion_coefficient_m3_per_s(exit_area_m2, self.wall_temperature_k, mass_kg)
@@ -265,6 +544,47 @@ class NeutralInventory:
 
     def scale(self, state: NeutralState) -> float:
         return state.density_per_m3 / self.ceiling
+
+    def neutralizer_density_m3(
+        self,
+        r_m: np.ndarray | float,
+        z_m: np.ndarray | float,
+        *,
+        z_exit_m: float | None = None,
+    ) -> np.ndarray:
+        """Additive neutraliser plume density [m^-3] (zero array when disabled)."""
+
+        exit_z = self.z_exit_m if z_exit_m is None else z_exit_m
+        return neutralizer_density_m3(self.neutralizer_gas, r_m, z_m, z_exit_m=exit_z, mass_kg=self.mass_kg)
+
+    def plume_neutral_density_m3(
+        self,
+        geometry: Grid2D | Any,
+        state_or_density: NeutralState | float,
+        r_m: np.ndarray | float,
+        z_m: np.ndarray | float,
+    ) -> np.ndarray:
+        """Full channel + plume neutral density [m^-3], adding neutraliser gas when enabled."""
+
+        n_channel = state_or_density.density_per_m3 if isinstance(state_or_density, NeutralState) else float(state_or_density)
+        return plume_neutral_density_m3(
+            geometry,
+            n_channel,
+            r_m,
+            z_m,
+            neutralizer_gas=self.neutralizer_gas,
+            mass_kg=self.mass_kg,
+        )
+
+    def cold_gas_thrust_n(self, effusion_rate_per_s: float) -> float:
+        """Total cold-gas axial thrust [N] (anode effusion + optional neutraliser projection)."""
+
+        return cold_gas_thrust_n(
+            effusion_rate_per_s,
+            self.temperature_k,
+            neutralizer_gas=self.neutralizer_gas,
+            mass_kg=self.mass_kg,
+        )
 
     def advance(
         self, state: NeutralState, ionization_rate_per_s: float, interval_s: float, recycled_ion_rate_per_s: float = 0.0,
@@ -324,13 +644,20 @@ class NeutralInventory:
         if sink_on:
             fast_exit = f * interval_s
             ledger[FAST_NEUTRAL_EXIT_KEY] = state.ledger.get(FAST_NEUTRAL_EXIT_KEY, 0.0) + fast_exit
+        neut_rate = 0.0
+        neut_thrust = 0.0
+        if self.neutralizer_gas is not None:
+            neut_rate = self.neutralizer_gas.atoms_per_s(self.mass_kg)
+            neut_thrust = self.neutralizer_gas.cold_gas_thrust_n(self.mass_kg)
+            ledger[NEUTRALIZER_FED_KEY] = state.ledger.get(NEUTRALIZER_FED_KEY, 0.0) + neut_rate * interval_s
         residual = (fed + recycled - ionized - effused - artificial - fast_exit) - v * (n1 - n0)
         return NeutralAdvance(
-            NeutralState(n1, ledger), n_star, s, c * n1, 0.0 if tau is None else (v / tau) * (n1 - n_star), residual, rec, c, suspended, f,
+            NeutralState(n1, ledger), n_star, s, c * n1, 0.0 if tau is None else (v / tau) * (n1 - n_star),
+            residual, rec, c, suspended, f, neut_rate, neut_thrust,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             **self.config.to_dict(),
             "ceiling_density_per_m3": self.ceiling,
             "exit_area_m2": self.exit_area_m2,
@@ -353,18 +680,29 @@ class NeutralInventory:
             "update": "exact linear-ODE integration per series interval; ledgers (fed, recycled, ionised, effused, artificial) are exact interval integrals",
             "transient_is_artificial": self.relaxation_on,
         }
+        if self.neutralizer_gas is not None:
+            out["neutralizer_feed_atoms_per_s"] = self.neutralizer_gas.atoms_per_s(self.mass_kg)
+            out["neutralizer_orifice_density_per_m3"] = self.neutralizer_gas.orifice_density_per_m3(self.mass_kg)
+            out["neutralizer_cold_gas_thrust_n"] = self.neutralizer_gas.cold_gas_thrust_n(self.mass_kg)
+        return out
 
 
 __all__ = [
     "FAST_NEUTRAL_EXIT_KEY",
+    "NEUTRALIZER_FED_KEY",
     "NEUTRAL_LEDGER_KEYS",
     "NEUTRAL_LEDGER_KEYS_V2",
+    "NEUTRAL_LEDGER_KEYS_V3",
     "NeutralAdvance",
     "NeutralInventory",
     "NeutralInventoryConfig",
     "NeutralState",
+    "NeutralizerGasConfig",
+    "cold_gas_thrust_n",
     "effusion_coefficient_m3_per_s",
     "feed_for_density",
     "mass_flow_mg_per_s",
     "mean_thermal_speed_m_per_s",
+    "neutralizer_density_m3",
+    "plume_neutral_density_m3",
 ]
