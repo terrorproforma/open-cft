@@ -52,9 +52,9 @@ from cft_revival.pic2d.simulation import (
 
 warp = pytest.importorskip("warp")
 
-from cft_revival.pic2d import warp_poisson_mg as wmg  # noqa: E402
-from cft_revival.pic2d.warp_backend import device_available, resolve_device  # noqa: E402
-from cft_revival.pic2d.warp_poisson_mg import WarpPoissonMG  # noqa: E402
+from cft_revival.pic2d import warp_poisson_mg as wmg
+from cft_revival.pic2d.warp_backend import device_available, resolve_device
+from cft_revival.pic2d.warp_poisson_mg import WarpPoissonMG
 
 CFT_GEOMETRY = ChannelGeometry(2.0e-3, 0.0, 24.0e-3, 18.0e-3, 3.0e-3)
 PLUME_GEOMETRY = ChannelGeometry(

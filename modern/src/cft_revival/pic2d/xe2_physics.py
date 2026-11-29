@@ -27,11 +27,12 @@ Design conventions match :mod:`cft_revival.pic2d.mcc` and :mod:`cft_revival.pic2
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite, pi, sqrt
 from numbers import Real
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Literal
 
 import numpy as np
 
@@ -51,8 +52,8 @@ from .models import (
     EV_J,
     XENON_MASS_KG,
     Grid2D,
-    PIC2DValidationError,
     ParticleArrays,
+    PIC2DValidationError,
     Species2D,
 )
 
@@ -266,14 +267,14 @@ class UniformXe2SigmaTable:
     @classmethod
     def build(
         cls,
-        cross_sections: "XenonDoubleIonCrossSections",
+        cross_sections: XenonDoubleIonCrossSections,
         *,
         energy_step_ev: float = 0.05,
         energy_max_ev: float = 2000.0,
-    ) -> "UniformXe2SigmaTable":
+    ) -> UniformXe2SigmaTable:
         step = _positive_real("energy_step_ev", energy_step_ev)
         emax = _positive_real("energy_max_ev", energy_max_ev)
-        count = int(round(emax / step)) + 1
+        count = round(emax / step) + 1
         if count < 2:
             raise PIC2DValidationError("uniform table must have at least 2 points")
         grid = np.arange(count, dtype=np.float64) * step
@@ -355,7 +356,7 @@ class XenonDoubleIonCrossSections:
             )
 
     @classmethod
-    def default(cls) -> "XenonDoubleIonCrossSections":
+    def default(cls) -> XenonDoubleIonCrossSections:
         """Literature-tabulated Rejoub (2002) direct + Achenbach (1984) stepwise set, hash-pinned."""
 
         direct = CrossSectionProcess(
@@ -389,7 +390,7 @@ class XenonDoubleIonCrossSections:
         provenance: Mapping[str, Any] | None = None,
         *,
         expected_sha256: str | None = None,
-    ) -> "XenonDoubleIonCrossSections":
+    ) -> XenonDoubleIonCrossSections:
         prov = dict(provenance) if provenance is not None else {"status": "custom"}
         digest = canonical_payload_sha256(_xe2_canonical_payload(direct, stepwise, prov))
         declared = digest if expected_sha256 is None else expected_sha256
@@ -978,10 +979,8 @@ def _get_warp_lookup_kernel() -> Any:
         pos = clamped / energy_step_ev
         idx = int(wp.floor(pos))
         max_idx = point_count - 2
-        if idx > max_idx:
-            idx = max_idx
-        if idx < 0:
-            idx = 0
+        idx = min(idx, max_idx)
+        idx = max(idx, 0)
         frac = pos - wp.float64(idx)
         if e < direct_threshold_ev:
             out_direct[tid] = wp.float64(0.0)

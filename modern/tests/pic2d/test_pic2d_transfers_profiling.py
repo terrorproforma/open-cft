@@ -22,30 +22,27 @@ import pytest
 
 warp = pytest.importorskip("warp")
 
-from cft_revival.pic2d import artifacts  # noqa: E402
-from cft_revival.pic2d.cross_sections_xe import CollisionSetConfig  # noqa: E402
-from cft_revival.pic2d.fields import linear_psi_field_map, uniform_field_map  # noqa: E402
-from cft_revival.pic2d.mcc import MCCConfig, XenonCrossSections  # noqa: E402
-from cft_revival.pic2d.mesh import build_mesh_masks  # noqa: E402
-from cft_revival.pic2d.models import (  # noqa: E402
+from cft_revival.pic2d import artifacts
+from cft_revival.pic2d.cross_sections_xe import CollisionSetConfig
+from cft_revival.pic2d.fields import linear_psi_field_map, uniform_field_map
+from cft_revival.pic2d.mcc import MCCConfig, XenonCrossSections
+from cft_revival.pic2d.models import (
     BoundaryPotentials,
     ChannelGeometry,
     Grid2D,
     PIC2DValidationError,
-    ParticleArrays,
     PoissonConfig2D,
     StabilityLimits,
 )
-from cft_revival.pic2d.neutrals import effusion_coefficient_m3_per_s, feed_for_density  # noqa: E402
-from cft_revival.pic2d.neutrals_spatial import (  # noqa: E402
+from cft_revival.pic2d.neutrals import effusion_coefficient_m3_per_s, feed_for_density
+from cft_revival.pic2d.neutrals_spatial import (
     STATE_GROUND,
     STATE_METASTABLE,
     MetastableConfig,
-    NeutralParticles,
     SpatialNeutralConfig,
     SpatialNeutralState,
 )
-from cft_revival.pic2d.simulation import (  # noqa: E402
+from cft_revival.pic2d.simulation import (
     CathodeConfig,
     InjectionConfig,
     PIC2DConfig,
