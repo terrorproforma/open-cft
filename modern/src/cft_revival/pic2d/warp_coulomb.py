@@ -9,13 +9,16 @@ Design (physics contract = ``coulomb.py``, the numpy reference):
   cycle, a cell-sorted PERMUTATION of the alive slots (``sorted[g]`` = slot at sorted position ``g``) and pairs
   through it; the particle arrays are never moved.  With Coulomb off nothing here runs and every configuration
   replays bitwise; with it on, the stage's own draws come from the dedicated seed-table stream (id 6, column 5).
-* DETERMINISTIC COUNTING SORT.  ``cell_kernel`` writes the cell of every alive slot and its provisional position
-  from an integer atomic (the counts are order-independent; the positions are not), an exclusive scan gives the
-  segment starts, ``scatter_kernel`` fills a provisional segment list, and ``rank_kernel`` gives each slot its
-  rank = number of same-cell slots with a smaller slot index - a deterministic order (slot order) whatever the
-  atomic arrival order was - so the graph replays the direct launches bitwise and the same seed replays the
-  same run.  Cost: one read of the segment per particle (occupancy k -> O(sum k^2), ~1-3 ms at 4.5 M particles
-  on the H100 for both species; amortised over ``cycle_steps``).
+* EXACT-ORDER PERMUTATION SORT (default ``ordering_mode="radix"``).  ``coulomb_radix_key_kernel`` writes a unique
+  positive int64 composite key ``cell_id * 2^32 + original_slot`` for every alive slot and ``INT64_MAX`` for
+  inactive/out-of-bounds slots, with ``values[p] = p``.  ``wp.utils.radix_sort_pairs`` sorts the ``2 * capacity``
+  key/value arrays in linear time, producing the exact ``(cell_id, original_slot)`` order; ``coulomb_radix_unpack_kernel``
+  writes ``sorted_slots`` and ``cell_of_sorted``; and ``coulomb_radix_starts_kernel`` reconstructs the cell ``starts``
+  array by binary search over the sorted keys with zero atomics and zero host syncs.  The legacy quadratic counting-sort
+  + within-cell rank path (``coulomb_cell_kernel`` / ``coulomb_scatter_kernel`` / ``coulomb_rank_kernel``,
+  ``ordering_mode="rank"``) is retained as an exact-parity comparator.  Both produce bitwise-identical ``sorted_slots``,
+  ``cell_of_sorted``, and ``starts`` arrays, so the graph replays direct launches bitwise and the same seed replays the
+  same run.
 * ``prepare_kernel`` (one thread per cell, sequential over the segment): the cell moments (count, temperature)
   for the Coulomb logarithm and the field density, the Fisher-Yates shuffle of the segment (random Takizuka-Abe
   partners; keyed on the cell index) and the electron-ion pairing shift of the cell.
@@ -38,7 +41,7 @@ stage is CUDA-graph capturable (``counts.zero_()`` + the scan are the same opera
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -182,6 +185,58 @@ if wp is not None:
         return vec4d(s, dpz, ke_after - ke_before, F64(1.0))
 
     # ------------------------------------------------------------------ cell sort (permutation only)
+    RADIX_SENTINEL = wp.constant(wp.int64(9223372036854775807))
+    RADIX_CELL_STRIDE = wp.constant(wp.int64(4294967296))
+    RADIX_CELL_SHIFT = wp.constant(wp.int64(32))
+
+    @wp.kernel
+    def coulomb_radix_key_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+    ):
+        # Positive int64 composite key = cell_id * 2^32 + original_slot (unique, < INT64_MAX for any int32 cell/slot);
+        # inactive and out-of-bounds slots receive INT64_MAX so they sort strictly after all live entries.
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp.clamp(int(wp.floor(r[p] / dr)), 0, nr - 1)
+                j = wp.clamp(int(wp.floor((z[p] - z_min) / dz)), 0, nz - 1)
+                c = i * nz + j
+                key = wp.int64(c) * RADIX_CELL_STRIDE + wp.int64(p)
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_unpack_kernel(
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+        sorted_slots: wp.array(dtype=wp.int32), cell_of_sorted: wp.array(dtype=wp.int32),
+    ):
+        g = wp.tid()
+        k = keys[g]
+        if k < RADIX_SENTINEL:
+            sorted_slots[g] = values[g]
+            cell_of_sorted[g] = int(k >> RADIX_CELL_SHIFT)
+
+    @wp.kernel
+    def coulomb_radix_starts_kernel(
+        keys: wp.array(dtype=wp.int64), dim: int, starts: wp.array(dtype=wp.int32),
+    ):
+        # One thread per cell boundary c in [0, n_cells]: lower_bound in sorted keys[0:dim] for cell_id >= c.
+        # For c == n_cells, target = n_cells * 2^32 < INT64_MAX lands at the first sentinel, giving starts[n_cells] = n_live.
+        c = wp.tid()
+        target = wp.int64(c) * RADIX_CELL_STRIDE
+        lo = int(0)      # noqa: UP018, RUF046  (Warp: dynamic loop variable)
+        hi = int(dim)
+        while lo < hi:
+            mid = lo + ((hi - lo) >> 1)
+            if keys[mid] < target:
+                lo = mid + 1
+            else:
+                hi = mid
+        starts[c] = lo
+
     @wp.kernel
     def coulomb_cell_kernel(
         r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
@@ -447,13 +502,18 @@ class WarpCoulombStage:
     """
 
     def __init__(self, config: CoulombConfig, grid: Grid2D, masks: MeshMasks, macro_weight: float, device: Any, *,
-                 electron: Species2D, ion: Species2D, seed_streams: int, stream_column: int = COULOMB_STREAM) -> None:
+                 electron: Species2D, ion: Species2D, seed_streams: int, stream_column: int = COULOMB_STREAM,
+                 ordering_mode: Literal["radix", "rank"] | None = None) -> None:
         if wp is None:
             raise PIC2DValidationError("NVIDIA Warp is unavailable")
+        mode = config.ordering_mode if ordering_mode is None else ordering_mode
+        if not isinstance(mode, str) or mode not in ("radix", "rank"):
+            raise PIC2DValidationError("coulomb ordering_mode must be 'radix' or 'rank'")
         self.config = config
+        self.ordering_mode: Literal["radix", "rank"] = mode
         self.grid = grid
         self.masks = masks
-        self.device = device
+        self.device = wp.get_device(device)
         self.macro_weight = float(macro_weight)
         self.electron = electron
         self.ion = ion
@@ -461,11 +521,11 @@ class WarpCoulombStage:
         self.stream_column = int(stream_column)
         self.nr, self.nz = grid.cell_shape
         self.n_cells = self.nr * self.nz
-        dev = device
+        dev = self.device
         self.cell_volume_r = wp.array(cell_volumes_m3(grid), dtype=wp.float64, device=dev)
-        self.counts_e = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev)
+        self.counts_e = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev) if mode == "rank" else None
         self.starts_e = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev)
-        self.counts_i = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev)
+        self.counts_i = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev) if mode == "rank" else None
         self.starts_i = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev)
         self.density_e = wp.zeros(self.n_cells, dtype=wp.float64, device=dev)
         self.temperature_e = wp.zeros(self.n_cells, dtype=wp.float64, device=dev)
@@ -479,8 +539,43 @@ class WarpCoulombStage:
         self.win_ei_s = wp.zeros(self.n_cells, dtype=wp.float64, device=dev)
         self.win_ei_pairs = wp.zeros(self.n_cells, dtype=wp.float64, device=dev)
         self.win_electron_seconds = wp.zeros(self.n_cells, dtype=wp.float64, device=dev)
+        self.cell_e: Any = None
+        self.pos_e: Any = None
+        self.tmp_e: Any = None
+        self.sorted_e: Any = None
+        self.cell_of_sorted_e: Any = None
+        self.cell_i: Any = None
+        self.pos_i: Any = None
+        self.tmp_i: Any = None
+        self.sorted_i: Any = None
+        self.cell_of_sorted_i: Any = None
+        self.sort_keys: Any = None
+        self.sort_values: Any = None
         self.scratch_capacity = 0
         self.launches = 0
+
+    @property
+    def scratch_memory_bytes(self) -> int:
+        """Device memory (bytes) held by capacity-scaled permutation/sort scratch arrays."""
+
+        arrays = (
+            self.sorted_e, self.cell_of_sorted_e, self.sorted_i, self.cell_of_sorted_i,
+            self.sort_keys, self.sort_values,
+            self.cell_e, self.pos_e, self.tmp_e, self.cell_i, self.pos_i, self.tmp_i,
+        )
+        return int(sum(arr.capacity for arr in arrays if arr is not None))
+
+    @property
+    def device_memory_bytes(self) -> int:
+        """Total device memory (bytes) held by all stage arrays (cell arrays + scratch arrays)."""
+
+        fixed = (
+            self.cell_volume_r, self.counts_e, self.starts_e, self.counts_i, self.starts_i,
+            self.density_e, self.temperature_e, self.density_i, self.temperature_i,
+            self.shift_e, self.shift_i, self.stats,
+            self.win_ee_s, self.win_ee_pairs, self.win_ei_s, self.win_ei_pairs, self.win_electron_seconds,
+        )
+        return int(sum(arr.capacity for arr in fixed if arr is not None)) + self.scratch_memory_bytes
 
     # -- scratch --------------------------------------------------------------------------------------------------
     def ensure_scratch(self, capacity: int) -> None:
@@ -489,12 +584,27 @@ class WarpCoulombStage:
         self.scratch_capacity = int(capacity)
         dev = self.device
         make = lambda: wp.zeros(self.scratch_capacity, dtype=wp.int32, device=dev)
-        self.cell_e, self.pos_e, self.tmp_e, self.sorted_e, self.cell_of_sorted_e = (make() for _ in range(5))
-        self.cell_i, self.pos_i, self.tmp_i, self.sorted_i, self.cell_of_sorted_i = (make() for _ in range(5))
+        self.sorted_e, self.cell_of_sorted_e = make(), make()
+        self.sorted_i, self.cell_of_sorted_i = make(), make()
+        if self.ordering_mode == "radix":
+            # Warp 1.14 radix_sort_pairs requires 2 * count storage for double-buffered keys/values.
+            # Electrons and ions are sorted sequentially on the same stream, so they share sort_keys/sort_values.
+            self.sort_keys = wp.zeros(2 * self.scratch_capacity, dtype=wp.int64, device=dev)
+            self.sort_values = wp.zeros(2 * self.scratch_capacity, dtype=wp.int32, device=dev)
+            self.cell_e = self.pos_e = self.tmp_e = None
+            self.cell_i = self.pos_i = self.tmp_i = None
+            # Pre-reserve CUB's per-stream int64 radix-sort temp workspace on CUDA before any graph capture.
+            if dev.is_cuda:
+                with wp.ScopedDevice(dev):
+                    wp.utils.radix_sort_pairs(self.sort_keys, self.sort_values, self.scratch_capacity)
+        else:
+            self.cell_e, self.pos_e, self.tmp_e = make(), make(), make()
+            self.cell_i, self.pos_i, self.tmp_i = make(), make(), make()
+            self.sort_keys = self.sort_values = None
 
     # -- launches -------------------------------------------------------------------------------------------------
-    def _sort(self, species: Any, slot: int, dim: int, counts: Any, starts: Any, cell: Any, pos: Any, tmp: Any, sorted_slots: Any,
-              cell_of_sorted: Any, slots: Any) -> None:
+    def _sort_rank(self, species: Any, slot: int, dim: int, counts: Any, starts: Any, cell: Any, pos: Any, tmp: Any,
+                   sorted_slots: Any, cell_of_sorted: Any, slots: Any) -> None:
         grid = self.grid
         dev = self.device
         counts.zero_()
@@ -504,6 +614,39 @@ class WarpCoulombStage:
         wp.utils.array_scan(counts, starts, inclusive=False)
         wp.launch(coulomb_scatter_kernel, dim=dim, inputs=[cell, pos, starts, tmp], device=dev)
         wp.launch(coulomb_rank_kernel, dim=dim, inputs=[cell, starts, tmp, sorted_slots, cell_of_sorted], device=dev)
+
+    def _sort_radix(self, species: Any, slot: int, dim: int, starts: Any, sorted_slots: Any, cell_of_sorted: Any, slots: Any) -> None:
+        grid = self.grid
+        dev = self.device
+        wp.launch(coulomb_radix_key_kernel, dim=dim,
+                  inputs=[species.r, species.z, species.alive_flags, slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                          self.sort_keys, self.sort_values], device=dev)
+        with wp.ScopedDevice(dev):
+            wp.utils.radix_sort_pairs(self.sort_keys, self.sort_values, dim)
+        wp.launch(coulomb_radix_unpack_kernel, dim=dim,
+                  inputs=[self.sort_keys, self.sort_values, sorted_slots, cell_of_sorted], device=dev)
+        wp.launch(coulomb_radix_starts_kernel, dim=self.n_cells + 1,
+                  inputs=[self.sort_keys, dim, starts], device=dev)
+
+    def sort_species(self, species: Any, slot: int, dim: int, slots: Any) -> tuple[Any, Any, Any]:
+        """Build the cell-sorted slot permutation for species ``slot`` (0 = electrons, 1 = ions) without shuffling.
+
+        Returns ``(sorted_slots, cell_of_sorted, starts)`` device arrays.
+        """
+
+        dim = max(int(dim), 1)
+        self.ensure_scratch(dim)
+        if slot == 0:
+            starts, sorted_slots, cell_of_sorted = self.starts_e, self.sorted_e, self.cell_of_sorted_e
+            counts, cell, pos, tmp = self.counts_e, self.cell_e, self.pos_e, self.tmp_e
+        else:
+            starts, sorted_slots, cell_of_sorted = self.starts_i, self.sorted_i, self.cell_of_sorted_i
+            counts, cell, pos, tmp = self.counts_i, self.cell_i, self.pos_i, self.tmp_i
+        if self.ordering_mode == "radix":
+            self._sort_radix(species, slot, dim, starts, sorted_slots, cell_of_sorted, slots)
+        else:
+            self._sort_rank(species, slot, dim, counts, starts, cell, pos, tmp, sorted_slots, cell_of_sorted, slots)
+        return sorted_slots, cell_of_sorted, starts
 
     def launch(self, electrons: Any, ions: Any, slots: Any, seed_table: Any, step_counter: Any, e_dim: int, i_dim: int, dt_c: float,
                accumulate: bool) -> None:
@@ -520,12 +663,21 @@ class WarpCoulombStage:
         fixed = -1.0 if config.coulomb_log_fixed is None else float(config.coulomb_log_fixed)
         floor = float(config.coulomb_log_floor)
         need_ions = config.electron_ion or config.ion_ion
-        self._sort(electrons, 0, e_dim, self.counts_e, self.starts_e, self.cell_e, self.pos_e, self.tmp_e, self.sorted_e, self.cell_of_sorted_e, slots)
-        if need_ions:
-            self._sort(ions, 1, i_dim, self.counts_i, self.starts_i, self.cell_i, self.pos_i, self.tmp_i, self.sorted_i, self.cell_of_sorted_i, slots)
+        if self.ordering_mode == "radix":
+            self._sort_radix(electrons, 0, e_dim, self.starts_e, self.sorted_e, self.cell_of_sorted_e, slots)
+            if need_ions:
+                self._sort_radix(ions, 1, i_dim, self.starts_i, self.sorted_i, self.cell_of_sorted_i, slots)
+            else:
+                self.starts_i.zero_()
         else:
-            self.counts_i.zero_()
-            self.starts_i.zero_()
+            self._sort_rank(electrons, 0, e_dim, self.counts_e, self.starts_e, self.cell_e, self.pos_e, self.tmp_e,
+                            self.sorted_e, self.cell_of_sorted_e, slots)
+            if need_ions:
+                self._sort_rank(ions, 1, i_dim, self.counts_i, self.starts_i, self.cell_i, self.pos_i, self.tmp_i,
+                                self.sorted_i, self.cell_of_sorted_i, slots)
+            else:
+                self.counts_i.zero_()
+                self.starts_i.zero_()
         # per-cell moments + shuffles (electron keys [0, n_cells), ion keys [n_cells, 2 n_cells))
         wp.launch(coulomb_prepare_kernel, dim=n_cells,
                   inputs=[self.starts_e, self.sorted_e, electrons.vr, electrons.vt, electrons.vz, self.electron.mass_kg, w, self.cell_volume_r, self.nz,
@@ -623,9 +775,19 @@ class WarpCoulombStage:
         return download(e, electrons.count), download(i, ions.count), self.sync_tallies()
 
     def to_dict(self) -> dict[str, Any]:
-        return {"config": self.config.to_dict(), "cells": self.n_cells, "macro_weight": self.macro_weight, "ledger_keys": list(COULOMB_KEYS),
-                "ion_mass_kg": self.ion.mass_kg, "electron_mass_kg": self.electron.mass_kg, "seed_stream_column": self.stream_column,
-                "pairing": "cell-sorted slot permutation (counting sort + deterministic within-cell rank); particles never reordered"}
+        pairing = (
+            "cell-sorted slot permutation (exact-order int64 radix sort); particles never reordered"
+            if self.ordering_mode == "radix"
+            else "cell-sorted slot permutation (counting sort + deterministic within-cell rank); particles never reordered"
+        )
+        return {
+            "config": self.config.to_dict(), "cells": self.n_cells, "macro_weight": self.macro_weight, "ledger_keys": list(COULOMB_KEYS),
+            "ion_mass_kg": self.ion.mass_kg, "electron_mass_kg": self.electron.mass_kg, "seed_stream_column": self.stream_column,
+            "ordering_mode": self.ordering_mode,
+            "scratch_memory_bytes": self.scratch_memory_bytes,
+            "device_memory_bytes": self.device_memory_bytes,
+            "pairing": pairing,
+        }
 
 
 __all__ = ["COULOMB_STREAM", "CS_KEYS", "CS_SIZE", "WarpCoulombStage"]

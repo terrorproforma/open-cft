@@ -55,7 +55,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import atan, isfinite, pi, sqrt
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -119,6 +119,10 @@ class CoulombConfig:
     coulomb_log_floor: float = 2.0
     coulomb_log_fixed: float | None = None
     min_temperature_ev: float = 0.01
+    # Runtime device-ordering selector ("radix" exact-order int64 radix sort, or legacy "rank" quadratic ranking).
+    # Both produce the exact same cell-then-slot permutation and bitwise-identical physics, so this field is
+    # intentionally omitted from to_dict() / config_sha256 to preserve recorded identities and checkpoint compatibility.
+    ordering_mode: Literal["radix", "rank"] = "radix"
 
     def __post_init__(self) -> None:
         for name in ("enabled", "electron_electron", "electron_ion", "ion_ion"):
@@ -136,6 +140,8 @@ class CoulombConfig:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0.0:
                 raise PIC2DValidationError("coulomb.coulomb_log_fixed must be positive when set")
             object.__setattr__(self, "coulomb_log_fixed", float(value))
+        if not isinstance(self.ordering_mode, str) or self.ordering_mode not in ("radix", "rank"):
+            raise PIC2DValidationError("coulomb.ordering_mode must be 'radix' or 'rank'")
         if self.enabled and not (self.electron_electron or self.electron_ion or self.ion_ion):
             raise PIC2DValidationError("an enabled Coulomb operator needs at least one species pair")
 
