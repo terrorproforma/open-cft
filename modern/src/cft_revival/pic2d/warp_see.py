@@ -303,6 +303,7 @@ if wp is not None:
         seed_table: wp.array(dtype=wp.int32), counter: wp.array(dtype=wp.int32),
         scale: F64, wall_accumulator: wp.array(dtype=wp.int64), stats: wp.array(dtype=F64),
         accumulate: int, see_columns: wp.array(dtype=F64), flag_bound: int,
+        in_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         n = 0
@@ -380,15 +381,17 @@ if wp is not None:
                     total += a10
                     total += a01
                     total += a11
+                    w_p = in_weight[p] if weighted != 0 else F64(1.0)
+                    wp_wall = w_p * scale
                     if total > F64(0.0):
                         units = wp.int64(n)
-                        wp.atomic_add(wall_accumulator, m00, wp.int64(wp.rint(a00 / total * scale)) * units)
-                        wp.atomic_add(wall_accumulator, m10, wp.int64(wp.rint(a10 / total * scale)) * units)
-                        wp.atomic_add(wall_accumulator, m01, wp.int64(wp.rint(a01 / total * scale)) * units)
-                        wp.atomic_add(wall_accumulator, m11, wp.int64(wp.rint(a11 / total * scale)) * units)
+                        wp.atomic_add(wall_accumulator, m00, wp.int64(wp.rint(a00 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m10, wp.int64(wp.rint(a10 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m01, wp.int64(wp.rint(a01 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m11, wp.int64(wp.rint(a11 / total * wp_wall)) * units)
                     if accumulate != 0:
                         col = wp.clamp(int((z_new - z_min) / dz), 0, nz - 1)
-                        wp.atomic_add(see_columns, col, F64(n))
+                        wp.atomic_add(see_columns, col, F64(n) * w_p)
         if p < flag_bound:
             count[p] = n
         wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(impact)), offset=STATS_SEE_IMPACTS)
@@ -407,6 +410,7 @@ if wp is not None:
         out_vz: wp.array(dtype=F64), out_alive: wp.array(dtype=wp.int32),
         stats: wp.array(dtype=F64), emitted_slot: int, electron_mass_weight: F64,
         accumulate: int, see_column_energy: wp.array(dtype=F64), flag_bound: int,
+        in_weight: wp.array(dtype=F64), out_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         n = 0
@@ -474,17 +478,20 @@ if wp is not None:
                 if d >= e_capacity:
                     wp.atomic_add(stats, STATS_OVERFLOW, F64(1.0))
                 else:
+                    w_p = in_weight[p] if weighted != 0 else F64(1.0)
                     out_r[d] = r_e
                     out_z[d] = z_e
                     out_vr[d] = v[0]
                     out_vt[d] = v[1]
                     out_vz[d] = v[2]
                     out_alive[d] = 1
-                    k_e = kinetic_energy(v[0], v[1], v[2], electron_mass_weight)
+                    out_weight[d] = w_p
+                    em_w = electron_mass_weight * w_p
+                    k_e = kinetic_energy(v[0], v[1], v[2], em_w)
                     emitted += F64(1.0)
                     back += F64(is_back)
                     ke += k_e
-                    pz += electron_mass_weight * v[2]
+                    pz += em_w * v[2]
                     if accumulate != 0:
                         wp.atomic_add(see_column_energy, col, k_e)
         wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(emitted)), offset=emitted_slot)
@@ -519,7 +526,8 @@ if wp is not None:
                     backend.e_r, backend.e_z, backend.b_r, backend.b_z, grid.dr_m, grid.dz_m, geometry.z_min_m, backend.nr, backend.nz,
                     backend.plasma_cell, backend.plasma_node, sp.charge_c, sp.mass_kg, sp.macro_weight, species_dt, 1 if is_ion else 0,
                     backend.see_params, backend.seed_table, backend.step_counter, FIXED_POINT_SCALE, backend.acc_wall, backend.stats,
-                    1 if accumulate else 0, backend.d_see_e, dim],
+                    1 if accumulate else 0, backend.d_see_e, dim,
+                    species.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0],
             device=dev,
         )
         wp.utils.array_scan(backend.see_count[:dim], backend.see_offsets[:dim], inclusive=False)
@@ -530,7 +538,8 @@ if wp is not None:
                     backend.nr, backend.nz, backend.plasma_cell, sp.charge_c, sp.mass_kg, sp.macro_weight, species_dt, 1 if is_ion else 0,
                     backend.see_params, backend.seed_table, backend.step_counter,
                     electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags,
-                    backend.stats, emitted_slot, ELECTRON_MASS_KG * config.macro_weight, 1 if accumulate else 0, backend.d_see_energy, dim],
+                    backend.stats, emitted_slot, ELECTRON_MASS_KG * config.macro_weight, 1 if accumulate else 0, backend.d_see_energy, dim,
+                    species.weight_mult, electrons.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0],
             device=dev,
         )
         wp.launch(see_commit_kernel, dim=1, inputs=[backend.see_count, backend.see_offsets, backend.slots, dim, electrons.capacity], device=dev)

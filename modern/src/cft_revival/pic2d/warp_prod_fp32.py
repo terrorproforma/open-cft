@@ -332,6 +332,7 @@ if wp is not None:
         next_charge_acc: wp.array(dtype=wp.int64),
         pz_impulse_slot: int,
         pz_electric_slot: int,
+        wcount_slot: int,
     ):
         """Production FP32-compute push with optional fused next-step int64 charge deposit."""
 
@@ -658,12 +659,13 @@ if wp is not None:
                     wp.atomic_add(stats, 2, F64(1.0))
                 else:
                     wp.atomic_add(stats, count_slot + code - 1, F64(1.0))
+                    wp.atomic_add(stats, wcount_slot + code - 1, w_p)
                     wp.atomic_add(stats, energy_slot + code - 1, k_after)
                     wp.atomic_add(stats, pz_slot + code - 1, mass_weight * vz_d)
                     if code == 3 and has_plume != 0 and zp >= z_exit and r_new >= r_exit:
-                        wp.atomic_add(stats, body_slot, F64(1.0))
+                        wp.atomic_add(stats, body_slot, w_p)
                     elif recycle_units > 0 and code != 2:
-                        wp.atomic_add(recycle_cell, i * nz + j, wp.int64(recycle_units))
+                        wp.atomic_add(recycle_cell, i * nz + j, wp.int64(wp.rint(F64(recycle_units) * w_p)))
                     if code == 3:
                         gr = wp.clamp(r_new * inv_dr, F32(0.0), F32(nr) - F32(1.0e-6))
                         gz = wp.clamp((z_new - z_min) * inv_dz, F32(0.0), F32(nz) - F32(1.0e-6))

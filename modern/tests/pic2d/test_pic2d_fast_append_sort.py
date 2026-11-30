@@ -162,6 +162,7 @@ def _make_device_species(
         vz=wp.array(buf_vz, dtype=wp.float64, device=dev),
         alive_flags=wp.array(buf_alive, dtype=wp.int32, device=dev),
         charge_state=wp.array(buf_q, dtype=wp.int32, device=dev),
+        weight_mult=wp.ones(capacity, dtype=wp.float64, device=dev),
     )
 
 
@@ -291,6 +292,9 @@ def test_atomic_spawn_matches_legacy_scan_and_cpu_reference_on_warp_cpu() -> Non
             i_atom.vz,
             i_atom.alive_flags,
             i_atom.charge_state,
+            e_atom.weight_mult,
+            i_atom.weight_mult,
+            0,
             stats_atom,
             STATS_OVERFLOW,
             grid.dr_m,
@@ -368,6 +372,9 @@ def test_atomic_spawn_matches_legacy_scan_and_cpu_reference_on_warp_cpu() -> Non
             acc_i_leg,
             1,
             d_ion_leg,
+            e_leg.weight_mult,
+            i_leg.weight_mult,
+            0,
         ],
         device=dev,
     )
@@ -527,6 +534,9 @@ def test_atomic_spawn_capacity_overflow_fails_closed(overflow_species: str) -> N
             i_sp.vz,
             i_sp.alive_flags,
             i_sp.charge_state,
+            e_sp.weight_mult,
+            i_sp.weight_mult,
+            0,
             stats,
             STATS_OVERFLOW,
             grid.dr_m,

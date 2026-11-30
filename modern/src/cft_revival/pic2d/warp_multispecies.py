@@ -247,6 +247,7 @@ if wp is not None:
         mi_stats: wp.array(dtype=F64), flag_bound: int,
         dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
         ion_accumulator: wp.array(dtype=wp.int64), accumulate: int, ionization_map: wp.array(dtype=F64),
+        e_weight: wp.array(dtype=F64), i_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         n = wp.min(slots[0], flag_bound)
@@ -260,6 +261,7 @@ if wp is not None:
             return
         rp = e_r[p]
         zp = e_z[p]
+        w_p = e_weight[p] if weighted != 0 else F64(1.0)
         # Secondary electron #1
         e_r[de0] = rp
         e_z[de0] = zp
@@ -268,6 +270,7 @@ if wp is not None:
         e_vz[de0] = sec1_vz[p]
         e_alive[de0] = 1
         e_charge[de0] = 1
+        e_weight[de0] = w_p
         # Secondary electron #2
         e_r[de0 + 1] = rp
         e_z[de0 + 1] = zp
@@ -276,6 +279,7 @@ if wp is not None:
         e_vz[de0 + 1] = sec2_vz[p]
         e_alive[de0 + 1] = 1
         e_charge[de0 + 1] = 1
+        e_weight[de0 + 1] = w_p
         # Optional secondary electron #3 (Xe3+)
         if qb >= 3:
             e_r[de0 + 2] = rp
@@ -285,6 +289,7 @@ if wp is not None:
             e_vz[de0 + 2] = sec3_vz[p]
             e_alive[de0 + 2] = 1
             e_charge[de0 + 2] = 1
+            e_weight[de0 + 2] = w_p
         # Born multiply-charged ion (charge_state = qb)
         i_r[di] = rp
         i_z[di] = zp
@@ -293,7 +298,8 @@ if wp is not None:
         i_vz[di] = ion_vz[p]
         i_alive[di] = 1
         i_charge[di] = qb
-        # Deposit +qb * W into frozen ion charge accumulator
+        i_weight[di] = w_p
+        # Deposit +qb * w_p * W into frozen ion charge accumulator
         fr = rp / dr
         fz = (zp - z_min) / dz
         i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
@@ -307,15 +313,16 @@ if wp is not None:
         stride = nz + 1
         base = i * stride + j
         qm = wp.int64(qb)
-        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * scale)) * qm)
-        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * scale)) * qm)
-        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * scale)) * qm)
-        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)) * qm)
+        wp_scale = w_p * scale
+        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * wp_scale)) * qm)
+        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)) * qm)
+        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)) * qm)
+        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)) * qm)
         if accumulate != 0:
-            wp.atomic_add(ionization_map, base, w00)
-            wp.atomic_add(ionization_map, base + stride, w10)
-            wp.atomic_add(ionization_map, base + 1, w01)
-            wp.atomic_add(ionization_map, base + stride + 1, w11)
+            wp.atomic_add(ionization_map, base, w00 * w_p)
+            wp.atomic_add(ionization_map, base + stride, w10 * w_p)
+            wp.atomic_add(ionization_map, base + 1, w01 * w_p)
+            wp.atomic_add(ionization_map, base + stride + 1, w11 * w_p)
 
     @wp.kernel
     def direct_multi_commit_kernel(
@@ -340,6 +347,7 @@ if wp is not None:
         alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32),
         dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
         cell_cnt: wp.array(dtype=F64), cell_ke_ev: wp.array(dtype=F64),
+        e_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         if p >= slots[0] or alive[p] == 0:
@@ -349,8 +357,9 @@ if wp is not None:
         cell = ci * nz + cj
         v2 = vr[p] * vr[p] + vt[p] * vt[p] + vz[p] * vz[p]
         ke_ev = F64(0.5) * F64(9.1093837139e-31) * v2 / F64(1.602176634e-19)
-        wp.atomic_add(cell_cnt, cell, F64(1.0))
-        wp.atomic_add(cell_ke_ev, cell, ke_ev)
+        w_p = e_weight[p] if weighted != 0 else F64(1.0)
+        wp.atomic_add(cell_cnt, cell, w_p)
+        wp.atomic_add(cell_ke_ev, cell, w_p * ke_ev)
 
     @wp.kernel
     def stepwise_promote_kernel(
@@ -368,6 +377,7 @@ if wp is not None:
         step_flag: wp.array(dtype=wp.int32),
         sec_vr: wp.array(dtype=F64), sec_vt: wp.array(dtype=F64), sec_vz: wp.array(dtype=F64),
         e_mass_weight: F64, mi_stats: wp.array(dtype=F64), flag_bound: int,
+        i_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         if p < flag_bound:
@@ -408,7 +418,8 @@ if wp is not None:
         if F64(wp.randf(state)) >= prob:
             return
 
-        # Promote ion q -> q + 1 in place and add +1 * W delta charge to frozen ion accumulator
+        # Promote ion q -> q + 1 in place and add +w_p * W delta charge to frozen ion accumulator
+        w_p = i_weight[p] if weighted != 0 else F64(1.0)
         i_charge[p] = q + 1
         fr = rp / dr
         fz = (zp - z_min) / dz
@@ -422,12 +433,13 @@ if wp is not None:
         w11 = s * t
         stride = nz + 1
         base = i * stride + j
-        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * scale)))
-        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)))
+        wp_scale = w_p * scale
+        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)))
 
-        # Spawn 1 low-energy secondary electron at (rp, zp) to conserve exact charge (+1 - 1 = 0)
+        # Spawn 1 low-energy secondary electron at (rp, zp) to conserve exact charge (+w_p - w_p = 0)
         e_sec = wp.clamp(F64(0.2) * te_ev, F64(0.5), F64(5.0))
         spd = wp.sqrt(F64(2.0) * e_sec * F64(1.602176634e-19) / F64(9.1093837139e-31))
         sv = mi_isotropic(spd, F64(wp.randf(state)), F64(wp.randf(state)))
@@ -441,8 +453,8 @@ if wp is not None:
         else:
             wp.atomic_add(mi_stats, MI_STEPWISE_XE3, F64(1.0))
         wp.atomic_add(mi_stats, MI_E_BORN, F64(1.0))
-        wp.atomic_add(mi_stats, MI_INELASTIC_EV, th)
-        wp.atomic_add(mi_stats, MI_PZ_BORN, e_mass_weight * sv[2])
+        wp.atomic_add(mi_stats, MI_INELASTIC_EV, th * w_p)
+        wp.atomic_add(mi_stats, MI_PZ_BORN, e_mass_weight * w_p * sv[2])
 
     @wp.kernel
     def stepwise_spawn_e_kernel(
@@ -454,6 +466,7 @@ if wp is not None:
         e_vr: wp.array(dtype=F64), e_vt: wp.array(dtype=F64), e_vz: wp.array(dtype=F64),
         e_alive: wp.array(dtype=wp.int32), e_charge: wp.array(dtype=wp.int32),
         mi_stats: wp.array(dtype=F64),
+        i_weight: wp.array(dtype=F64), e_weight: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         n = wp.min(slots[1], flag_bound)
@@ -470,6 +483,7 @@ if wp is not None:
         e_vz[de] = sec_vz[p]
         e_alive[de] = 1
         e_charge[de] = 1
+        e_weight[de] = i_weight[p] if weighted != 0 else F64(1.0)
 
     @wp.kernel
     def stepwise_commit_kernel(
@@ -658,6 +672,7 @@ class WarpMultiSpecies:
                     self.stats, e_dim,
                     grid.dr_m, grid.dz_m, geom.z_min_m, self.nr, self.nz, FIXED_POINT_SCALE,
                     backend.acc_i, 1 if accumulate else 0, backend.d_ion,
+                    electrons.weight_mult, ions.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
                 ],
                 device=dev,
             )
@@ -682,6 +697,7 @@ class WarpMultiSpecies:
                     electrons.alive_flags, backend.slots,
                     grid.dr_m, grid.dz_m, geom.z_min_m, self.nr, self.nz,
                     self.cell_cnt, self.cell_ke_ev,
+                    electrons.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
                 ],
                 device=dev,
             )
@@ -700,6 +716,7 @@ class WarpMultiSpecies:
                     backend.acc_i, self.step_flag,
                     self.step_sec[0], self.step_sec[1], self.step_sec[2],
                     ELECTRON_MASS_KG * self.macro_weight, self.stats, i_dim,
+                    ions.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
                 ],
                 device=dev,
             )
@@ -712,6 +729,7 @@ class WarpMultiSpecies:
                     ions.r, ions.z, self.step_sec[0], self.step_sec[1], self.step_sec[2],
                     electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
                     electrons.alive_flags, electrons.charge_state, self.stats,
+                    ions.weight_mult, electrons.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
                 ],
                 device=dev,
             )

@@ -134,7 +134,10 @@ STATS_SEE_CLAMPED = STATS_SEE_IMPACTS + 7                        # impacts whose
 # v2.5.0 (metastables_v1): electron-impact events on the metastable pool (stepwise births are ALSO in the STATS_MCC ionisation count)
 STATS_STEPWISE = STATS_SEE_CLAMPED + 1
 STATS_SUPERELASTIC = STATS_SEE_CLAMPED + 2
-STATS_SIZE = STATS_SUPERELASTIC + 1
+# Physical weight-summed boundary counts (anode, exit, wall) for exact current/continuity under variable-weight resampling
+STATS_E_WCOUNTS = STATS_SUPERELASTIC + 1
+STATS_I_WCOUNTS = STATS_E_WCOUNTS + 3
+STATS_SIZE = STATS_I_WCOUNTS + 3
 
 
 def padded_dim(count: int, block: int) -> int:
@@ -288,6 +291,7 @@ if wp is not None:
         dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
         weight_sum: wp.array(dtype=F64), vr_sum: wp.array(dtype=F64), vt_sum: wp.array(dtype=F64),
         vz_sum: wp.array(dtype=F64), v2_sum: wp.array(dtype=F64),
+        weight_mult: wp.array(dtype=F64), weighted: int,
     ):
         p = wp.tid()
         if p >= slots[slot] or alive[p] == 0:
@@ -300,19 +304,20 @@ if wp is not None:
         t = fz - F64(j)
         stride = nz + 1
         base = i * stride + j
+        w_p = weight_mult[p] if weighted != 0 else F64(1.0)
         v2 = vr[p] * vr[p] + vt[p] * vt[p] + vz[p] * vz[p]
         for k in range(4):
             di = k % 2
             dj = k // 2
             w = F64(0.0)
             if k == 0:
-                w = (F64(1.0) - s) * (F64(1.0) - t)
+                w = (F64(1.0) - s) * (F64(1.0) - t) * w_p
             elif k == 1:
-                w = s * (F64(1.0) - t)
+                w = s * (F64(1.0) - t) * w_p
             elif k == 2:
-                w = (F64(1.0) - s) * t
+                w = (F64(1.0) - s) * t * w_p
             else:
-                w = s * t
+                w = s * t * w_p
             n = base + di * stride + dj
             wp.atomic_add(weight_sum, n, w)
             wp.atomic_add(vr_sum, n, w * vr[p])
@@ -701,7 +706,7 @@ if wp is not None:
         fold_map: wp.array(dtype=wp.int32), shape_order: int,
         pusher_mode: int, max_sub_omega_ce_dt: F64, max_substeps: int,
         # Impact #6 (variable-weight macro-particles)
-        weight_mult: wp.array(dtype=F64), weighted: int,
+        weight_mult: wp.array(dtype=F64), weighted: int, wcount_slot: int,
     ):
         # stats layout (see WarpBackend.STATS): counts at count_slot+code-1, energies at
         # energy_slot+code-1, momenta at pz_slot+code-1, work at 0, max speed^2 at 1, invalid at 2,
@@ -980,13 +985,14 @@ if wp is not None:
                     wp.atomic_add(stats, 2, F64(1.0))
                 else:
                     wp.atomic_add(stats, count_slot + code - 1, F64(1.0))
+                    wp.atomic_add(stats, wcount_slot + code - 1, w_p)
                     wp.atomic_add(stats, energy_slot + code - 1, k_after)
                     wp.atomic_add(stats, pz_slot + code - 1, mass_weight * vz_new)
                     if code == 3 and has_plume != 0 and zp >= z_exit and r_new >= r_exit:
-                        wp.atomic_add(stats, body_slot, F64(1.0))
+                        wp.atomic_add(stats, body_slot, w_p)
                     elif recycle_units > 0 and code != 2:
                         # v2.5.0: the absorbed ion returns as thermal atoms in its last plasma cell (spawned at the next neutral sub-step)
-                        wp.atomic_add(recycle_cell, i * nz + j, wp.int64(recycle_units))
+                        wp.atomic_add(recycle_cell, i * nz + j, wp.int64(wp.rint(F64(recycle_units) * w_p)))
                     if code == 3:
                         # renormalised bilinear surface deposit on plasma nodes
                         gr = wp.clamp(r_new / dr, F64(0.0), F64(nr) - F64(1.0e-12))
@@ -1120,6 +1126,7 @@ if wp is not None:
         meta_on: int, meta_density_cell: wp.array(dtype=F64), meta_table: wp.array(dtype=F64), meta_points: int, meta_step_ev: F64,
         meta_max_ev: F64, meta_threshold: F64, meta_energy: F64, sink_miz: wp.array(dtype=wp.int64), sink_msuper: wp.array(dtype=wp.int64),
         stepwise_slot: int, superelastic_slot: int,
+        e_weight: wp.array(dtype=F64), weighted: int,
     ):
         # No early returns: the five tallies (candidates, elastic, excitation,
         # ionisation, null) are reduced per block with tile sums.
@@ -1144,6 +1151,7 @@ if wp is not None:
             u0 = F64(wp.randf(state))
             if u0 < probability:
                 candidate = F64(1.0)
+                w_p = e_weight[p] if weighted != 0 else F64(1.0)
                 vx = vr[p]
                 vy = vt[p]
                 vzp = vz[p]
@@ -1225,7 +1233,7 @@ if wp is not None:
                     outcome = 1
                     if meta_on != 0:
                         # the declared share of this level ends in the metastable pool: a ground-atom sink at the event cell
-                        wp.atomic_add(sink_exc, cell, branching_units[level])
+                        wp.atomic_add(sink_exc, cell, wp.int64(wp.rint(F64(branching_units[level]) * w_p)))
                 elif selector < c5:
                     # ionisation from the ground (selector < c3), stepwise ionisation from the pool ([c3, c4)) or
                     # superelastic de-excitation ([c4, c5)); the first two share the birth kinematics
@@ -1236,7 +1244,7 @@ if wp is not None:
                         vt[p] = v[1]
                         vz[p] = v[2]
                         outcome = 6
-                        wp.atomic_add(sink_msuper, cell, wp.int64(sink_unit))
+                        wp.atomic_add(sink_msuper, cell, wp.int64(wp.rint(F64(sink_unit) * w_p)))
                     else:
                         threshold = threshold_ion
                         if selector >= c3:
@@ -1283,19 +1291,19 @@ if wp is not None:
                         outcome = 2
                         if selector >= c3:
                             outcome = 5
-                            wp.atomic_add(sink_miz, cell, wp.int64(sink_unit))
+                            wp.atomic_add(sink_miz, cell, wp.int64(wp.rint(F64(sink_unit) * w_p)))
                         elif spatial != 0:
-                            wp.atomic_add(sink_iz, cell, wp.int64(sink_unit))
+                            wp.atomic_add(sink_iz, cell, wp.int64(wp.rint(F64(sink_unit) * w_p)))
                         if has_plume != 0 and z[p] >= z_exit:
-                            plume_birth = F64(1.0)
+                            plume_birth = w_p
                         # v2.0.5: the same per-particle values the removed energy_sum / momentum_sum kernels
                         # formed from ion_v* / sec_vz after the spawn (summation order differs -> round-off)
-                        ke_born = kinetic_energy(ivr, ivt, ivz, ion_mass_weight)
-                        pz_born = ion_mass_weight * ivz + mass_weight * sv[2]
+                        ke_born = kinetic_energy(ivr, ivt, ivz, ion_mass_weight * w_p)
+                        pz_born = (ion_mass_weight * ivz + mass_weight * sv[2]) * w_p
                 else:
                     outcome = 3
                 if outcome != 3:
-                    dpz = mass_weight * (vz[p] - vzp)
+                    dpz = mass_weight * w_p * (vz[p] - vzp)
         e_flag = F64(0.0)
         x_flag = F64(0.0)
         i_flag = F64(0.0)
@@ -1343,6 +1351,7 @@ if wp is not None:
         # bitwise the former separate born deposit) and, when accumulating, the ionisation-rate window map
         dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
         ion_accumulator: wp.array(dtype=wp.int64), accumulate: int, ionization_map: wp.array(dtype=F64),
+        e_weight: wp.array(dtype=F64), i_weight: wp.array(dtype=F64), weighted: int,
     ):
         # ``slots[0]``/``slots[1]`` are the electron/ion slot counts *before* this
         # step's births; ``spawn_commit_kernel`` advances them afterwards.
@@ -1358,6 +1367,7 @@ if wp is not None:
             return
         rp = r[p]
         zp = z[p]
+        w_p = e_weight[p] if weighted != 0 else F64(1.0)
         e_r[de] = rp
         e_z[de] = zp
         e_vr[de] = sec_vr[p]
@@ -1365,6 +1375,7 @@ if wp is not None:
         e_vz[de] = sec_vz[p]
         e_alive[de] = 1
         e_charge[de] = 1
+        e_weight[de] = w_p
         i_r[di] = rp
         i_z[di] = zp
         i_vr[di] = ion_vr[p]
@@ -1372,6 +1383,7 @@ if wp is not None:
         i_vz[di] = ion_vz[p]
         i_alive[di] = 1
         i_charge[di] = 1
+        i_weight[di] = w_p
         # bilinear deposit of the born ion at the parent's position (identical arithmetic to deposit_fixed_kernel /
         # deposit_unit_kernel over the former born_r / born_z / born_flag arrays)
         fr = rp / dr
@@ -1386,15 +1398,16 @@ if wp is not None:
         w11 = s * t
         stride = nz + 1
         base = i * stride + j
-        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * scale)))
-        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)))
+        wp_scale = w_p * scale
+        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)))
         if accumulate != 0:
-            wp.atomic_add(ionization_map, base, w00)
-            wp.atomic_add(ionization_map, base + stride, w10)
-            wp.atomic_add(ionization_map, base + 1, w01)
-            wp.atomic_add(ionization_map, base + stride + 1, w11)
+            wp.atomic_add(ionization_map, base, w00 * w_p)
+            wp.atomic_add(ionization_map, base + stride, w10 * w_p)
+            wp.atomic_add(ionization_map, base + 1, w01 * w_p)
+            wp.atomic_add(ionization_map, base + stride + 1, w11 * w_p)
 
     @wp.kernel
     def spawn_commit_kernel(
@@ -1443,6 +1456,7 @@ if wp is not None:
         # v2.0: mode 0 = legacy exit-plane half-Maxwellian; mode 1 = cathode annulus (uniform in volume,
         # isotropic Maxwellian): r^2 = r_in2 + u (r_out2 - r_in2), z = z_start + u z_span
         mode: int, r_in2: F64, r_span2: F64, z_start: F64, z_span: F64, pz_slot: int,
+        weight_mult: wp.array(dtype=F64),
     ):
         k = wp.tid()
         if F64(k) >= ctrl[1]:
@@ -1477,6 +1491,7 @@ if wp is not None:
         vz[d] = vzk
         alive[d] = 1
         charge_state[d] = 1
+        weight_mult[d] = F64(1.0)
         wp.atomic_add(stats, slot, kinetic_energy(vrk, vtk, vzk, mass_weight))
         wp.atomic_add(stats, pz_slot, mass_weight * vzk)
 
@@ -1488,6 +1503,7 @@ if wp is not None:
         b_r: wp.array(dtype=F64), b_z: wp.array(dtype=F64), dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
         alpha_dt_e_over_m: F64, stats: wp.array(dtype=F64), tally_slot: int, mass_weight: F64, mode: int,
         alpha_z: wp.array(dtype=F64), use_alpha_z: int, dt_e_over_m: F64,
+        e_weight: wp.array(dtype=F64), weighted: int,
     ):
         # v1.4 sensitivity hook: speed-preserving velocity change with probability 1 - exp(-alpha omega_ce dt) at
         # the particle's |B| (same map as the CPU reference).  mode 0 = isotropic redirect (v1.4, also randomises
@@ -1532,7 +1548,8 @@ if wp is not None:
                     v = isotropic(speed, u1, u2)
                 else:
                     v = rotate_about_field(vr[p], vt[p], vz[p], bx, bz, F64(6.283185307179586) * u1)
-                dpz = mass_weight * (v[2] - vz[p])
+                w_p = e_weight[p] if weighted != 0 else F64(1.0)
+                dpz = mass_weight * w_p * (v[2] - vz[p])
                 vr[p] = v[0]
                 vt[p] = v[1]
                 vz[p] = v[2]
@@ -3002,7 +3019,8 @@ class WarpBackend:
                 wp.launch(deposit_moment_kernel, dim=e_dim,
                           inputs=[electrons.r, electrons.z, electrons.alive_flags, self.slots, 0, electrons.vr, electrons.vt, electrons.vz,
                                   grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                                  self.d_w, self.d_vr, self.d_vt, self.d_vz, self.d_v2], device=dev)
+                                  self.d_w, self.d_vr, self.d_vt, self.d_vz, self.d_v2,
+                                  electrons.weight_mult, 1 if self.weighted_particles else 0], device=dev)
 
         forked = False
         if accumulate:
@@ -3133,6 +3151,7 @@ class WarpBackend:
                         particles.weight_mult, 1 if self.weighted_particles else 0,
                         1 if is_electron else 0, self.acc_e,
                         STATS_PZ_IMPULSE, STATS_PZ_ELECTRIC,
+                        STATS_E_WCOUNTS if is_electron else STATS_I_WCOUNTS,
                     ],
                     device=dev,
                 )
@@ -3158,7 +3177,8 @@ class WarpBackend:
                             self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
                             self.tsc_fold_map, self.shape_order,
                             self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps,
-                            particles.weight_mult, 1 if self.weighted_particles else 0],
+                            particles.weight_mult, 1 if self.weighted_particles else 0,
+                            STATS_E_WCOUNTS if is_electron else STATS_I_WCOUNTS],
                     device=dev,
                 )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
@@ -3210,7 +3230,8 @@ class WarpBackend:
                         self.seed_table, self.step_counter, self.b_r, self.b_z, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
                         config.anomalous.alpha * dt_e_over_m, self.stats, STATS_ANOMALOUS,
                         ELECTRON_MASS_KG * config.macro_weight, 1 if config.anomalous.rotation else 0,
-                        self.anomalous_alpha_z, 1 if self.anomalous_use_z else 0, dt_e_over_m],
+                        self.anomalous_alpha_z, 1 if self.anomalous_use_z else 0, dt_e_over_m,
+                        electrons.weight_mult, 1 if self.weighted_particles else 0],
                 device=dev,
             )
 
@@ -3236,7 +3257,8 @@ class WarpBackend:
                         self.meta_table, self.meta_points, mcc.table.energy_step_ev, mcc.table.energy_max_ev,
                         mcc.metastables.stepwise_threshold_ev if self.meta_on else 0.0, mcc.metastables.pool_energy_ev if self.meta_on else 0.0,
                         model.sink_miz if self.spatial_on else self.dummy_i64, model.sink_msuper if self.spatial_on else self.dummy_i64,
-                        STATS_STEPWISE, STATS_SUPERELASTIC],
+                        STATS_STEPWISE, STATS_SUPERELASTIC,
+                        electrons.weight_mult, 1 if self.weighted_particles else 0],
                 device=dev,
             )
             self._mark("mcc")
@@ -3257,7 +3279,8 @@ class WarpBackend:
                             ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, ions.charge_state,
                             self.stats, STATS_OVERFLOW,
                             grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz, FIXED_POINT_SCALE,
-                            self.acc_i, 1 if accumulate else 0, self.d_ion],
+                            self.acc_i, 1 if accumulate else 0, self.d_ion,
+                            electrons.weight_mult, ions.weight_mult, 1 if self.weighted_particles else 0],
                     device=dev,
                 )
                 wp.launch(spawn_commit_kernel, dim=1, inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity], device=dev)
@@ -3285,7 +3308,7 @@ class WarpBackend:
                       inputs=[self.seed_table, self.step_counter, self.inject_ctrl, self.slots, electrons.capacity, float(r_max),
                               geometry.domain_z_max_m, grid.dz_m, thermal, electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
                               electrons.alive_flags, electrons.charge_state, self.stats, STATS_KE_INJECTED, ELECTRON_MASS_KG * config.macro_weight, STATS_OVERFLOW,
-                              mode, r_in2, r_span2, z_start, z_span, STATS_PZ_INJECTED],
+                              mode, r_in2, r_span2, z_start, z_span, STATS_PZ_INJECTED, electrons.weight_mult],
                       device=dev)
             wp.launch(add_injected_slots_kernel, dim=1, inputs=[self.slots, self.inject_ctrl], device=dev)
             wp.launch(carry_kernel, dim=1, inputs=[self.inject_ctrl, self.stats, STATS_CARRY], device=dev)
@@ -3379,7 +3402,7 @@ class WarpBackend:
             if config.anomalous is not None:
                 cumulative["anomalous"] = cumulative.get("anomalous", 0.0) + float(stats[STATS_ANOMALOUS])
             add = lambda key, value: cumulative.__setitem__(key, cumulative.get(key, 0.0) + float(value))  # noqa: E731
-            for base, pz_base, label in ((STATS_E_COUNTS, STATS_E_PZ, "electrons"), (STATS_I_COUNTS, STATS_I_PZ, "ions")):
+            for base, pz_base, label in ((STATS_E_WCOUNTS, STATS_E_PZ, "electrons"), (STATS_I_WCOUNTS, STATS_I_PZ, "ions")):
                 cumulative[f"anode_{label}"] += float(stats[base])
                 cumulative[f"exit_{label}"] += float(stats[base + 1])
                 cumulative[f"wall_{label}"] += float(stats[base + 2])
@@ -3647,7 +3670,8 @@ class WarpBackend:
         if electrons.alive:
             wp.launch(deposit_moment_kernel, dim=electrons.alive,
                       inputs=[electrons.r, electrons.z, electrons.alive_flags, self.slots, 0, electrons.vr, electrons.vt, electrons.vz,
-                              grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz, *self.gate_moments], device=self.device)
+                              grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz, *self.gate_moments,
+                              electrons.weight_mult, 1 if self.weighted_particles else 0], device=self.device)
         shape = grid.node_shape
         moments = [array.numpy().reshape(shape) for array in self.gate_moments]
         self._record_d2h_bytes(5 * self.node_count * 8)

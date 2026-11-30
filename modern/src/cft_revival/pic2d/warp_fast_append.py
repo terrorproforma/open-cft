@@ -201,6 +201,9 @@ if wp is not None:
         i_vz: wp.array(dtype=F64),
         i_alive: wp.array(dtype=wp.int32),
         i_charge: wp.array(dtype=wp.int32),
+        e_weight: wp.array(dtype=F64),
+        i_weight: wp.array(dtype=F64),
+        weighted: int,
         stats: wp.array(dtype=F64),
         overflow_slot: int,
         dr: F64,
@@ -236,6 +239,7 @@ if wp is not None:
             return
         rp = r[p]
         zp = z[p]
+        w_p = e_weight[p] if weighted != 0 else F64(1.0)
         e_r[de] = rp
         e_z[de] = zp
         e_vr[de] = sec_vr[p]
@@ -243,6 +247,7 @@ if wp is not None:
         e_vz[de] = sec_vz[p]
         e_alive[de] = 1
         e_charge[de] = 1
+        e_weight[de] = w_p
         i_r[di] = rp
         i_z[di] = zp
         i_vr[di] = ion_vr[p]
@@ -250,6 +255,7 @@ if wp is not None:
         i_vz[di] = ion_vz[p]
         i_alive[di] = 1
         i_charge[di] = 1
+        i_weight[di] = w_p
         # Exact int64 fixed-point bilinear deposit of the born ion (order independent,
         # bit-identical to legacy spawn_kernel).
         fr = rp / dr
@@ -264,15 +270,16 @@ if wp is not None:
         w11 = s * t
         stride = nz + 1
         base = i * stride + j
-        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * scale)))
-        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * scale)))
-        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)))
+        wp_scale = w_p * scale
+        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)))
         if accumulate != 0:
-            wp.atomic_add(ionization_map, base, w00)
-            wp.atomic_add(ionization_map, base + stride, w10)
-            wp.atomic_add(ionization_map, base + 1, w01)
-            wp.atomic_add(ionization_map, base + stride + 1, w11)
+            wp.atomic_add(ionization_map, base, w00 * w_p)
+            wp.atomic_add(ionization_map, base + stride, w10 * w_p)
+            wp.atomic_add(ionization_map, base + 1, w01 * w_p)
+            wp.atomic_add(ionization_map, base + stride + 1, w11 * w_p)
 
     # Alias for callers referencing either kernel name.
     atomic_append_births_kernel = atomic_spawn_from_flags_kernel
@@ -331,6 +338,9 @@ if wp is not None:
         out_vz: wp.array(dtype=F64),
         out_alive: wp.array(dtype=wp.int32),
         out_charge: wp.array(dtype=wp.int32),
+        in_weight: wp.array(dtype=F64),
+        out_weight: wp.array(dtype=F64),
+        weighted: int,
         stats: wp.array(dtype=F64),
         emitted_slot: int,
         electron_mass_weight: F64,
@@ -443,23 +453,25 @@ if wp is not None:
                     total += a10
                     total += a01
                     total += a11
+                    w_p = in_weight[p] if weighted != 0 else F64(1.0)
+                    wp_wall = w_p * scale
                     if total > F64(0.0):
                         units = wp.int64(n)
                         wp.atomic_add(
-                            wall_accumulator, m00, wp.int64(wp.rint(a00 / total * scale)) * units
+                            wall_accumulator, m00, wp.int64(wp.rint(a00 / total * wp_wall)) * units
                         )
                         wp.atomic_add(
-                            wall_accumulator, m10, wp.int64(wp.rint(a10 / total * scale)) * units
+                            wall_accumulator, m10, wp.int64(wp.rint(a10 / total * wp_wall)) * units
                         )
                         wp.atomic_add(
-                            wall_accumulator, m01, wp.int64(wp.rint(a01 / total * scale)) * units
+                            wall_accumulator, m01, wp.int64(wp.rint(a01 / total * wp_wall)) * units
                         )
                         wp.atomic_add(
-                            wall_accumulator, m11, wp.int64(wp.rint(a11 / total * scale)) * units
+                            wall_accumulator, m11, wp.int64(wp.rint(a11 / total * wp_wall)) * units
                         )
                     col = wp.clamp(int((z_new - z_min) / dz), 0, nz - 1)
                     if accumulate != 0:
-                        wp.atomic_add(see_columns, col, F64(n))
+                        wp.atomic_add(see_columns, col, F64(n) * w_p)
                     if is_ion != 0:
                         crossing = see_wall_crossing(
                             r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell
@@ -512,11 +524,13 @@ if wp is not None:
                             out_vz[d] = v[2]
                             out_alive[d] = 1
                             out_charge[d] = 1
-                            k_e = kinetic_energy(v[0], v[1], v[2], electron_mass_weight)
+                            out_weight[d] = w_p
+                            em_w = electron_mass_weight * w_p
+                            k_e = kinetic_energy(v[0], v[1], v[2], em_w)
                             emitted += F64(1.0)
                             back += F64(is_back)
                             ke += k_e
-                            pz += electron_mass_weight * v[2]
+                            pz += em_w * v[2]
                             if accumulate != 0:
                                 wp.atomic_add(see_column_energy, col, k_e)
         wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(impact)), offset=STATS_SEE_IMPACTS)
@@ -577,6 +591,7 @@ if wp is not None:
         vt: wp.array(dtype=F64),
         vz: wp.array(dtype=F64),
         charge_state: wp.array(dtype=wp.int32),
+        weight_mult: wp.array(dtype=F64),
         r2: wp.array(dtype=F64),
         z2: wp.array(dtype=F64),
         vr2: wp.array(dtype=F64),
@@ -584,6 +599,7 @@ if wp is not None:
         vz2: wp.array(dtype=F64),
         alive2: wp.array(dtype=wp.int32),
         charge_state2: wp.array(dtype=wp.int32),
+        weight_mult2: wp.array(dtype=F64),
     ):
         """Gather alive particles into compacted, cell-sorted SoA scratch buffers."""
 
@@ -597,9 +613,11 @@ if wp is not None:
             vz2[g] = vz[src]
             alive2[g] = 1
             charge_state2[g] = wp.max(charge_state[src], 1)
+            weight_mult2[g] = weight_mult[src]
         else:
             alive2[g] = 0
             charge_state2[g] = 1
+            weight_mult2[g] = F64(1.0)
 
     @wp.kernel
     def sorted_alive_count_kernel(
@@ -630,6 +648,7 @@ if wp is not None:
         vt2: wp.array(dtype=F64),
         vz2: wp.array(dtype=F64),
         charge_state2: wp.array(dtype=wp.int32),
+        weight_mult2: wp.array(dtype=F64),
         r: wp.array(dtype=F64),
         z: wp.array(dtype=F64),
         vr: wp.array(dtype=F64),
@@ -637,6 +656,7 @@ if wp is not None:
         vz: wp.array(dtype=F64),
         alive: wp.array(dtype=wp.int32),
         charge_state: wp.array(dtype=wp.int32),
+        weight_mult: wp.array(dtype=F64),
     ):
         """Copy compacted cell-sorted scratch back into species SoA buffers (preserving pointers)."""
 
@@ -649,9 +669,11 @@ if wp is not None:
             vz[g] = vz2[g]
             alive[g] = 1
             charge_state[g] = charge_state2[g]
+            weight_mult[g] = weight_mult2[g]
         else:
             alive[g] = 0
             charge_state[g] = 1
+            weight_mult[g] = F64(1.0)
 
     # -- Device scratch manager & high-level launch helpers --------------------
 
@@ -720,6 +742,10 @@ if wp is not None:
                     "launch_atomic_spawn requires fast_atomic_append=True or an explicit birth_counter"
                 )
             counter = backend._fast_append.birth_counter
+        if getattr(electrons, "weight_mult", None) is None:
+            electrons.weight_mult = wp.ones(electrons.capacity, dtype=wp.float64, device=dev)
+        if getattr(ions, "weight_mult", None) is None:
+            ions.weight_mult = wp.ones(ions.capacity, dtype=wp.float64, device=dev)
         wp.launch(
             atomic_spawn_from_flags_kernel,
             dim=e_dim,
@@ -752,6 +778,9 @@ if wp is not None:
                 ions.vz,
                 ions.alive_flags,
                 ions.charge_state,
+                electrons.weight_mult,
+                ions.weight_mult,
+                1 if getattr(backend, "weighted_particles", False) else 0,
                 backend.stats,
                 STATS_OVERFLOW,
                 grid.dr_m,
@@ -803,6 +832,10 @@ if wp is not None:
                     "launch_see_atomic_append requires fast_atomic_append=True or an explicit see_counter"
                 )
             counter = backend._fast_append.see_counter
+        if getattr(species, "weight_mult", None) is None:
+            species.weight_mult = wp.ones(species.capacity, dtype=wp.float64, device=dev)
+        if getattr(electrons, "weight_mult", None) is None:
+            electrons.weight_mult = wp.ones(electrons.capacity, dtype=wp.float64, device=dev)
         wp.launch(
             see_atomic_append_kernel,
             dim=padded_dim(dim, PARTICLE_BLOCK),
@@ -846,6 +879,9 @@ if wp is not None:
                 electrons.vz,
                 electrons.alive_flags,
                 electrons.charge_state,
+                species.weight_mult,
+                electrons.weight_mult,
+                1 if getattr(backend, "weighted_particles", False) else 0,
                 backend.stats,
                 emitted_slot,
                 ELECTRON_MASS_KG * config.macro_weight,
@@ -880,6 +916,7 @@ if wp is not None:
         tmp: list[Any] | tuple[Any, ...] | None = None,
         tmp_alive: Any = None,
         tmp_charge: Any = None,
+        tmp_weight: Any = None,
     ) -> None:
         """Compact and spatially cell-sort one ``DeviceSpecies`` in place by ``i * nz + j``.
 
@@ -892,6 +929,8 @@ if wp is not None:
             return
         if species.charge_state is None:
             species.charge_state = wp.ones(species.capacity, dtype=wp.int32, device=device)
+        if getattr(species, "weight_mult", None) is None:
+            species.weight_mult = wp.ones(species.capacity, dtype=wp.float64, device=device)
         if sort_keys is None or sort_keys.shape[0] < 2 * dim_i:
             sort_keys = wp.zeros(2 * dim_i, dtype=wp.int64, device=device)
         if sort_values is None or sort_values.shape[0] < 2 * dim_i:
@@ -902,6 +941,8 @@ if wp is not None:
             tmp_alive = wp.zeros(dim_i, dtype=wp.int32, device=device)
         if tmp_charge is None:
             tmp_charge = wp.ones(dim_i, dtype=wp.int32, device=device)
+        if tmp_weight is None:
+            tmp_weight = wp.ones(dim_i, dtype=wp.float64, device=device)
 
         wp.launch(
             cell_key_kernel,
@@ -936,6 +977,7 @@ if wp is not None:
                 species.vt,
                 species.vz,
                 species.charge_state,
+                species.weight_mult,
                 tmp[0],
                 tmp[1],
                 tmp[2],
@@ -943,6 +985,7 @@ if wp is not None:
                 tmp[4],
                 tmp_alive,
                 tmp_charge,
+                tmp_weight,
             ],
             device=device,
         )
@@ -964,6 +1007,7 @@ if wp is not None:
                 tmp[3],
                 tmp[4],
                 tmp_charge,
+                tmp_weight,
                 species.r,
                 species.z,
                 species.vr,
@@ -971,6 +1015,7 @@ if wp is not None:
                 species.vz,
                 species.alive_flags,
                 species.charge_state,
+                species.weight_mult,
             ],
             device=device,
         )
@@ -1004,6 +1049,7 @@ if wp is not None:
             tmp=backend.tmp,
             tmp_alive=backend.tmp_alive,
             tmp_charge=backend.tmp_charge,
+            tmp_weight=getattr(backend, "tmp_weight", None),
         )
         fast.sort_launches += 1
 

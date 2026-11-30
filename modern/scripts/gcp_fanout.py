@@ -129,7 +129,7 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
             "--pusher-mode", "exact_angle",
             "--mixed-precision",
             "--resample-interval", "500", "--resample-ppc-min", "4", "--resample-ppc-max", "96",
-            "--fast-atomic-append",
+            "--fast-atomic-append", "--particle-sort-interval", "100",
         ],
     },
     {
@@ -145,7 +145,7 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
             "--pusher-mode", "exact_angle",
             "--mixed-precision",
             "--resample-interval", "500", "--resample-ppc-min", "4", "--resample-ppc-max", "96",
-            "--fast-atomic-append",
+            "--fast-atomic-append", "--particle-sort-interval", "100",
         ],
     },
 ]
