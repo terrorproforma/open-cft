@@ -84,6 +84,38 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
         "target_us": 2.0,
         "extra_args": ["--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json", "--ecsim-c", "0.5", "--ecsim-solver", "mg"],
     },
+    {
+        "id": "ecsim_straight_ecdi_5us",
+        "label": "5us Steady-State ECsim-MG: Straight 1.5mm + Axial alpha_ECDI(z) (dt=6ps)",
+        "design": "brandt2016",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": ["--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json", "--ecsim-c", "0.5", "--ecsim-solver", "mg"],
+    },
+    {
+        "id": "ecsim_diverging_ecdi_5us",
+        "label": "5us Steady-State ECsim-MG: Diverging +8.1deg + Axial alpha_ECDI(z) (dt=6ps)",
+        "design": "brandt2016-divergent",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": ["--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json", "--ecsim-c", "0.5", "--ecsim-solver", "mg"],
+    },
+    {
+        "id": "ecsim_converging_ecdi_5us",
+        "label": "5us Steady-State ECsim-MG: Converging -6.1deg + Axial alpha_ECDI(z) (dt=6ps)",
+        "design": "brandt2016-converging",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": ["--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json", "--ecsim-c", "0.5", "--ecsim-solver", "mg"],
+    },
+    {
+        "id": "ecsim_diverging_bohm_5us",
+        "label": "5us Steady-State ECsim-MG: Diverging +8.1deg + Empirical Bohm alpha (dt=6ps)",
+        "design": "brandt2016-divergent",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": ["--ecsim-c", "0.5", "--ecsim-solver", "mg"],
+    },
 ]
 
 
