@@ -189,6 +189,8 @@ def _build_remote_bootstrap_cmd(
     quoted_args = " ".join(json.dumps(a) for a in runner_args)
     bash_script = (
         "set -euo pipefail; "
+        'export PATH="/usr/local/nvidia/bin:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"; '
+        'export LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH:-}"; '
         "mkdir -p /tmp/opencft_work /tmp/opencft_run /tmp/warp_cache; "
         f"tar -xzf {json.dumps(gcs_bundle)} -C /tmp/opencft_work; "
         "cd /tmp/opencft_work; "
