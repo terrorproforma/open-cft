@@ -61,15 +61,25 @@ def deposit_node_charge(
     i, j, weights = bilinear_weights(grid, particles.r_m, particles.z_m)
     per_particle = species.charge_c * species.macro_weight
     shape = grid.node_shape
+    wm = particles.weight_mult
+    qm = None if particles.charge_state is None else np.maximum(particles.charge_state, 1).astype(np.int64)
     if fixed_point:
         accumulator = np.zeros(shape, dtype=np.int64)
         for di, dj, weight in ((0, 0, weights[0]), (1, 0, weights[1]), (0, 1, weights[2]), (1, 1, weights[3])):
-            counts = np.rint(weight * FIXED_POINT_SCALE).astype(np.int64)
+            w_eff = weight if wm is None else (weight * wm)
+            counts = np.rint(w_eff * FIXED_POINT_SCALE).astype(np.int64)
+            if qm is not None:
+                counts = counts * qm
             np.add.at(accumulator, (i + di, j + dj), counts)
         return accumulator.astype(np.float64) * (per_particle / FIXED_POINT_SCALE)
     charge = np.zeros(shape, dtype=np.float64)
+    scale_arr = 1.0
+    if wm is not None:
+        scale_arr = wm
+    if qm is not None:
+        scale_arr = scale_arr * qm.astype(np.float64)
     for di, dj, weight in ((0, 0, weights[0]), (1, 0, weights[1]), (0, 1, weights[2]), (1, 1, weights[3])):
-        np.add.at(charge, (i + di, j + dj), weight * per_particle)
+        np.add.at(charge, (i + di, j + dj), weight * per_particle * scale_arr)
     return charge
 
 
@@ -256,9 +266,14 @@ def wall_surface_deposit(
         raise PIC2DValidationError("wall impact cell has no plasma node (particle jumped more than one cell)")
     if fixed_point:
         accumulator = np.zeros(grid.node_shape, dtype=np.int64)
-        units = np.rint(np.asarray(charge_c, dtype=np.float64) / quantum_c).astype(np.int64)   # +-1 (absorbed), +-1 + n (SEE)
+        ratio = np.asarray(charge_c, dtype=np.float64) / quantum_c
+        units = np.rint(ratio).astype(np.int64)
+        exact_int = bool(np.all(np.abs(ratio - units) <= 1.0e-12))
         for di, dj, w in masked:
-            counts = np.rint(w / total * FIXED_POINT_SCALE).astype(np.int64) * units
+            if exact_int:
+                counts = np.rint(w / total * FIXED_POINT_SCALE).astype(np.int64) * units
+            else:
+                counts = np.rint((w / total) * ratio * FIXED_POINT_SCALE).astype(np.int64)
             np.add.at(accumulator, (i + di, j + dj), counts)
         return accumulator.astype(np.float64) * (quantum_c / FIXED_POINT_SCALE)
     for di, dj, w in masked:
@@ -278,11 +293,13 @@ class BoundaryTally:
 
 
 def kinetic_energy_j(species: Species2D, particles: ParticleArrays) -> float:
-    """Represented relativistic kinetic energy ``sum W (gamma-1) m c^2`` in joules."""
+    """Represented relativistic kinetic energy ``sum W w_p (gamma-1) m c^2`` in joules."""
 
     c2 = LIGHT_SPEED_M_PER_S**2
     speed2 = particles.speed_squared()
     gamma_minus_one = speed2 / c2 / (1.0 + np.sqrt(1.0 - speed2 / c2))  # stable (gamma - 1)
+    if particles.weight_mult is not None:
+        gamma_minus_one = gamma_minus_one * particles.weight_mult
     return float(np.sum(gamma_minus_one)) * species.mass_kg * c2 * species.macro_weight
 
 

@@ -313,6 +313,7 @@ class ParticleArrays:
     vt_m_per_s: np.ndarray
     vz_m_per_s: np.ndarray
     charge_state: np.ndarray | None = None
+    weight_mult: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         arrays = [
@@ -322,6 +323,8 @@ class ParticleArrays:
         (self.r_m, self.z_m, self.vr_m_per_s, self.vt_m_per_s, self.vz_m_per_s) = arrays
         if self.charge_state is not None:
             self.charge_state = np.ascontiguousarray(np.asarray(self.charge_state, dtype=np.int32))
+        if self.weight_mult is not None:
+            self.weight_mult = np.ascontiguousarray(np.asarray(self.weight_mult, dtype=np.float64))
         self.validate()
 
     def validate(self) -> None:
@@ -339,6 +342,11 @@ class ParticleArrays:
                 raise PIC2DValidationError("charge_state must be a 1-D array matching particle count")
             if self.charge_state.size and np.any(self.charge_state < 1):
                 raise PIC2DValidationError("particle charge_state must be >= 1")
+        if self.weight_mult is not None:
+            if self.weight_mult.ndim != 1 or self.weight_mult.shape[0] != self.r_m.shape[0]:
+                raise PIC2DValidationError("weight_mult must be a 1-D array matching particle count")
+            if self.weight_mult.size and (not np.isfinite(self.weight_mult).all() or np.any(self.weight_mult <= 0.0)):
+                raise PIC2DValidationError("particle weight_mult must be finite and strictly positive")
 
     @property
     def count(self) -> int:
@@ -354,6 +362,7 @@ class ParticleArrays:
             self.r_m.copy(), self.z_m.copy(), self.vr_m_per_s.copy(),
             self.vt_m_per_s.copy(), self.vz_m_per_s.copy(),
             None if self.charge_state is None else self.charge_state.copy(),
+            None if self.weight_mult is None else self.weight_mult.copy(),
         )
 
     def select(self, mask: np.ndarray) -> "ParticleArrays":
@@ -361,6 +370,7 @@ class ParticleArrays:
             self.r_m[mask], self.z_m[mask], self.vr_m_per_s[mask],
             self.vt_m_per_s[mask], self.vz_m_per_s[mask],
             None if self.charge_state is None else self.charge_state[mask],
+            None if self.weight_mult is None else self.weight_mult[mask],
         )
 
     def append(self, other: "ParticleArrays") -> "ParticleArrays":
@@ -370,6 +380,12 @@ class ParticleArrays:
             q_self = np.ones(self.count, dtype=np.int32) if self.charge_state is None else self.charge_state
             q_other = np.ones(other.count, dtype=np.int32) if other.charge_state is None else other.charge_state
             q_out = np.concatenate((q_self, q_other))
+        if self.weight_mult is None and other.weight_mult is None:
+            w_out = None
+        else:
+            w_self = np.ones(self.count, dtype=np.float64) if self.weight_mult is None else self.weight_mult
+            w_other = np.ones(other.count, dtype=np.float64) if other.weight_mult is None else other.weight_mult
+            w_out = np.concatenate((w_self, w_other))
         return ParticleArrays(
             np.concatenate((self.r_m, other.r_m)),
             np.concatenate((self.z_m, other.z_m)),
@@ -377,6 +393,7 @@ class ParticleArrays:
             np.concatenate((self.vt_m_per_s, other.vt_m_per_s)),
             np.concatenate((self.vz_m_per_s, other.vz_m_per_s)),
             q_out,
+            w_out,
         )
 
     def speed_squared(self) -> np.ndarray:

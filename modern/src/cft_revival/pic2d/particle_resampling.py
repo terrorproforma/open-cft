@@ -2455,11 +2455,171 @@ def resample_particles_warp(
     )
 
 
+def resample_device_arrays_warp(
+    grid: Grid2D,
+    r_in: Any,
+    z_in: Any,
+    vr_in: Any,
+    vt_in: Any,
+    vz_in: Any,
+    w_in: Any,
+    q_in: Any,
+    n_particles: int,
+    config: ResamplingConfig = _DEFAULT_CONFIG,
+    *,
+    device: Any,
+    max_charge_state: int = 1,
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, int, int, int, int, int]:
+    """Device-resident conservative N-to-2 merge & 1-to-2 split (zero host particle transfer).
+
+    Accepts already-compacted 1-D device arrays of length ``>= n_particles`` and returns
+    ``(r_out, z_out, vr_out, vt_out, vz_out, w_out, q_out, total_out, merged_in, merged_out, split_in, split_out)``.
+    """
+
+    if wp is None:
+        raise PIC2DDeviceError("NVIDIA Warp is unavailable")
+    dev = wp.get_device(device)
+    if n_particles <= 0:
+        empty_f = wp.zeros(0, dtype=F64, device=dev)
+        empty_i = wp.zeros(0, dtype=wp.int32, device=dev)
+        return empty_f, empty_f, empty_f, empty_f, empty_f, empty_f, empty_i, 0, 0, 0, 0, 0
+
+    nr, nz = grid.cell_shape
+    n_cells = nr * nz
+    unique_q = np.arange(1, max(int(max_charge_state), 1) + 1, dtype=np.int32)
+    n_q = int(unique_q.size)
+    n_groups = n_cells * n_q
+    vbins_axis = config.velocity_bins_per_axis
+    n_vbins = vbins_axis**3
+    slot_stride = n_particles + 1
+    unique_q_wp = wp.array(unique_q, dtype=wp.int32, device=dev)
+
+    keys1 = wp.zeros(2 * n_particles, dtype=wp.int64, device=dev)
+    vals1 = wp.zeros(2 * n_particles, dtype=wp.int32, device=dev)
+    wp.launch(
+        resamp_cell_q_key_kernel,
+        dim=n_particles,
+        inputs=[
+            r_in, z_in, q_in, unique_q_wp, n_q,
+            grid.dr_m, grid.dz_m, grid.geometry.z_min_m, nr, nz,
+            keys1, vals1,
+        ],
+        device=dev,
+    )
+    with wp.ScopedDevice(dev):
+        wp.utils.radix_sort_pairs(keys1, vals1, n_particles)
+
+    group_starts = wp.zeros(n_groups + 1, dtype=wp.int32, device=dev)
+    wp.launch(resamp_group_starts_kernel, dim=n_groups + 1, inputs=[keys1, n_particles, group_starts], device=dev)
+
+    g_vr_mean = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_vt_mean = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_vz_mean = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_sr = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_st = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_sz = wp.zeros(n_groups, dtype=F64, device=dev)
+    g_w_min = wp.zeros(n_groups, dtype=F64, device=dev)
+    wp.launch(
+        resamp_group_moments_kernel,
+        dim=n_groups,
+        inputs=[
+            group_starts, vals1, vr_in, vt_in, vz_in, w_in,
+            config.target_ppc_max, vbins_axis,
+            g_vr_mean, g_vt_mean, g_vz_mean, g_sr, g_st, g_sz, g_w_min,
+        ],
+        device=dev,
+    )
+
+    keys2 = wp.zeros(2 * n_particles, dtype=wp.int64, device=dev)
+    vals2 = wp.zeros(2 * n_particles, dtype=wp.int32, device=dev)
+    wp.launch(
+        resamp_vbin_key_kernel,
+        dim=n_particles,
+        inputs=[
+            keys1, vals1, group_starts, vr_in, vt_in, vz_in,
+            g_vr_mean, g_vt_mean, g_vz_mean, g_sr, g_st, g_sz,
+            config.target_ppc_max, vbins_axis, n_vbins, wp.int64(slot_stride),
+            keys2, vals2,
+        ],
+        device=dev,
+    )
+    with wp.ScopedDevice(dev):
+        wp.utils.radix_sort_pairs(keys2, vals2, n_particles)
+
+    sorted_p = wp.zeros(n_particles, dtype=wp.int32, device=dev)
+    vbin_of_sorted = wp.zeros(n_particles, dtype=wp.int32, device=dev)
+    wp.launch(
+        resamp_unpack_vbin_kernel,
+        dim=n_particles,
+        inputs=[keys2, vals2, n_vbins, wp.int64(slot_stride), sorted_p, vbin_of_sorted],
+        device=dev,
+    )
+
+    group_mode = wp.zeros(n_groups, dtype=wp.int32, device=dev)
+    group_out_count = wp.zeros(n_groups + 1, dtype=wp.int32, device=dev)
+    group_out_offsets = wp.zeros(n_groups + 1, dtype=wp.int32, device=dev)
+    group_merged_in = wp.zeros(n_groups, dtype=wp.int32, device=dev)
+    group_merged_out = wp.zeros(n_groups, dtype=wp.int32, device=dev)
+    group_split_in = wp.zeros(n_groups, dtype=wp.int32, device=dev)
+    group_split_out = wp.zeros(n_groups, dtype=wp.int32, device=dev)
+
+    wp.launch(
+        resamp_plan_groups_kernel,
+        dim=n_groups,
+        inputs=[
+            group_starts, sorted_p, vbin_of_sorted, w_in, g_w_min,
+            config.target_ppc_min, config.target_ppc_max,
+            config.min_weight, config.max_weight_ratio,
+            group_mode, group_out_count,
+            group_merged_in, group_merged_out, group_split_in, group_split_out,
+        ],
+        device=dev,
+    )
+    with wp.ScopedDevice(dev):
+        wp.utils.array_scan(group_out_count, group_out_offsets, inclusive=False)
+
+    wp.synchronize_device(dev)
+    total_out = int(group_out_offsets.numpy()[n_groups])
+    merged_in = int(np.sum(group_merged_in.numpy(), dtype=np.int64))
+    merged_out = int(np.sum(group_merged_out.numpy(), dtype=np.int64))
+    split_in = int(np.sum(group_split_in.numpy(), dtype=np.int64))
+    split_out = int(np.sum(group_split_out.numpy(), dtype=np.int64))
+
+    r_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    z_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    vr_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    vt_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    vz_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    w_out = wp.zeros(max(total_out, 1), dtype=F64, device=dev)
+    q_out = wp.zeros(max(total_out, 1), dtype=wp.int32, device=dev)
+
+    if total_out > 0:
+        wp.launch(
+            resamp_write_groups_kernel,
+            dim=n_groups,
+            inputs=[
+                group_starts, group_mode, group_out_offsets, sorted_p, vbin_of_sorted,
+                r_in, z_in, vr_in, vt_in, vz_in, w_in, q_in,
+                g_w_min, n_q, nz,
+                grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                config.target_ppc_min, config.target_ppc_max,
+                config.min_weight, config.max_weight_ratio,
+                config.split_position_jitter_frac,
+                r_out, z_out, vr_out, vt_out, vz_out, w_out, q_out,
+            ],
+            device=dev,
+        )
+        wp.synchronize_device(dev)
+
+    return r_out, z_out, vr_out, vt_out, vz_out, w_out, q_out, total_out, merged_in, merged_out, split_in, split_out
+
+
 __all__ = [
     "ResamplingConfig",
     "ResamplingResult",
     "WeightedParticleArrays",
     "merge_cluster_n_to_2",
+    "resample_device_arrays_warp",
     "resample_particles_cpu",
     "resample_particles_warp",
     "split_sparse_cells",

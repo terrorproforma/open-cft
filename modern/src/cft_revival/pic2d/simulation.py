@@ -262,6 +262,9 @@ class PIC2DConfig:
     dielectric: DielectricWallConfig | None = None
     # Opt-in Lewis energy-conserving gather ("ec") and/or Barnes/ECsim semi-implicit modified Poisson (semi_implicit_c > 0).
     field_scheme: FieldSchemeConfig | None = None
+    # Impact #6: Opt-in conservative variable-weight N-to-2 merging & 1-to-2 splitting (None or interval=0 leaves legacy untouched).
+    resampling: Any = None
+    resampling_interval_steps: int = 0
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -301,6 +304,13 @@ class PIC2DConfig:
             raise PIC2DValidationError("dielectric must be a DielectricWallConfig")
         if self.field_scheme is not None and not isinstance(self.field_scheme, FieldSchemeConfig):
             raise PIC2DValidationError("field_scheme must be a FieldSchemeConfig")
+        if isinstance(self.resampling_interval_steps, bool) or not isinstance(self.resampling_interval_steps, int) or self.resampling_interval_steps < 0:
+            raise PIC2DValidationError("resampling_interval_steps must be a non-negative integer")
+        if self.resampling is not None:
+            from .particle_resampling import ResamplingConfig
+
+            if not isinstance(self.resampling, ResamplingConfig):
+                raise PIC2DValidationError("resampling must be a ResamplingConfig")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -355,7 +365,8 @@ class PIC2DConfig:
           | ({} if self.neutrals_spatial is None else {"neutrals_spatial": self.neutrals_spatial.to_dict()}) \
           | ({} if not self.xe2_active else {"xe2": self.xe2.to_dict()}) \
           | ({} if not self.dielectric_active else {"dielectric": self.dielectric.to_dict()}) \
-          | ({} if not self.field_scheme_active else {"field_scheme": self.field_scheme.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.field_scheme_active else {"field_scheme": self.field_scheme.to_dict()}) \
+          | ({} if not self.resampling_active else {"resampling": self.resampling.to_dict(), "resampling_interval_steps": self.resampling_interval_steps})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -437,6 +448,12 @@ class PIC2DConfig:
     @property
     def field_scheme_active(self) -> bool:
         return self.field_scheme is not None and self.field_scheme.active
+
+    @property
+    def resampling_active(self) -> bool:
+        """Impact #6: conservative N-to-2 merging & 1-to-2 splitting is enabled."""
+
+        return self.resampling is not None and self.resampling_interval_steps > 0
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -559,9 +576,10 @@ IEDF_BINS = 256
 
 
 def momentum_z_kg_m_s(species: Species2D, particles: ParticleArrays) -> float:
-    """Represented axial momentum ``sum W m v_z`` (classical; the ledger tallies the same quantity)."""
+    """Represented axial momentum ``sum W w_p m v_z`` (classical; the ledger tallies the same quantity)."""
 
-    return float(np.sum(particles.vz_m_per_s)) * species.mass_kg * species.macro_weight
+    vz = particles.vz_m_per_s if particles.weight_mult is None else (particles.vz_m_per_s * particles.weight_mult)
+    return float(np.sum(vz)) * species.mass_kg * species.macro_weight
 
 
 def dielectric_wall_nodes(masks: MeshMasks) -> np.ndarray:
@@ -1438,12 +1456,18 @@ class CPUBackend:
                 r_new, z_new, vr_new, vt_new, _, _ = kernels.advance_positions(
                     particles.r_m, particles.z_m, vx, vy, vz, species_dt
                 )
-            moved = ParticleArrays(r_new, z_new, vr_new, vt_new, vz)
+            moved = ParticleArrays(
+                r_new, z_new, vr_new, vt_new, vz,
+                charge_state=particles.charge_state,
+                weight_mult=particles.weight_mult,
+            )
             field_work += kernels.kinetic_energy_j(species, moved) - k_before
             # v2.0 momentum ledger: the total impulse (E and B) and its electric part q E_z dt
             mass_weight = species.mass_kg * species.macro_weight
-            add("pz_impulse", mass_weight * float(np.sum(vz - particles.vz_m_per_s)))
-            add("pz_impulse_electric", species.charge_c * species.macro_weight * species_dt * float(np.sum(ez)))
+            wm = particles.weight_mult
+            dvz = vz - particles.vz_m_per_s
+            add("pz_impulse", mass_weight * float(np.sum(dvz if wm is None else dvz * wm)))
+            add("pz_impulse_electric", species.charge_c * species.macro_weight * species_dt * float(np.sum(ez if wm is None else ez * wm)))
             if is_electron:
                 max_speed = float(np.sqrt(np.max(moved.speed_squared())))
             codes = kernels.classify_boundary(masks, moved.r_m, moved.z_m)
@@ -1505,8 +1529,8 @@ class CPUBackend:
                 config.anomalous, electrons.vr_m_per_s, electrons.vt_m_per_s, electrons.vz_m_per_s, br, bz, dt, rng_an,
                 z_m=electrons.z_m,
             )
-            add("pz_collisions", self.electron.mass_kg * config.macro_weight * float(np.sum(vz_s - electrons.vz_m_per_s)))
-            electrons = ParticleArrays(electrons.r_m, electrons.z_m, vr_s, vt_s, vz_s)
+            add("pz_collisions", self.electron.mass_kg * config.macro_weight * float(np.sum((vz_s - electrons.vz_m_per_s) if electrons.weight_mult is None else (vz_s - electrons.vz_m_per_s) * electrons.weight_mult)))
+            electrons = ParticleArrays(electrons.r_m, electrons.z_m, vr_s, vt_s, vz_s, charge_state=electrons.charge_state, weight_mult=electrons.weight_mult)
             state.cumulative["anomalous"] = state.cumulative.get("anomalous", 0.0) + hits
 
         if self.mcc is not None and electrons.count:
@@ -1582,6 +1606,33 @@ class CPUBackend:
             for key, value in substep.values.items():
                 add(key, value)
 
+        if config.resampling_active and (state.step + 1) % config.resampling_interval_steps == 0:
+            from .particle_resampling import WeightedParticleArrays, resample_particles_cpu
+
+            for is_e, arr in ((True, electrons), (False, ions)):
+                if arr.count == 0:
+                    continue
+                w_in = np.ones(arr.count, dtype=np.float64) if arr.weight_mult is None else arr.weight_mult
+                res = resample_particles_cpu(
+                    WeightedParticleArrays.from_particle_arrays(arr, weight=w_in),
+                    grid,
+                    config.resampling,
+                )
+                out_p = ParticleArrays(
+                    res.particles.r_m, res.particles.z_m,
+                    res.particles.vr_m_per_s, res.particles.vt_m_per_s, res.particles.vz_m_per_s,
+                    charge_state=None if arr.charge_state is None else res.particles.charge_state,
+                    weight_mult=res.particles.weight,
+                )
+                if is_e:
+                    electrons = out_p
+                else:
+                    ions = out_p
+                add("resampling_merged_in", res.merged_in)
+                add("resampling_merged_out", res.merged_out)
+                add("resampling_split_in", res.split_in)
+                add("resampling_split_out", res.split_out)
+
         state.electrons = electrons
         state.ions = ions
         state.phi_v = phi
@@ -1609,12 +1660,12 @@ class CPUBackend:
             return
         diag.moment_samples += 1
         if electrons.count:
-            ones = np.ones(electrons.count)
+            ones = np.ones(electrons.count) if electrons.weight_mult is None else electrons.weight_mult
             diag.e_weight += kernels.deposit_node_moment(masks, electrons, ones)
-            diag.e_vr += kernels.deposit_node_moment(masks, electrons, electrons.vr_m_per_s)
-            diag.e_vt += kernels.deposit_node_moment(masks, electrons, electrons.vt_m_per_s)
-            diag.e_vz += kernels.deposit_node_moment(masks, electrons, electrons.vz_m_per_s)
-            diag.e_v2 += kernels.deposit_node_moment(masks, electrons, electrons.speed_squared())
+            diag.e_vr += kernels.deposit_node_moment(masks, electrons, electrons.vr_m_per_s * ones)
+            diag.e_vt += kernels.deposit_node_moment(masks, electrons, electrons.vt_m_per_s * ones)
+            diag.e_vz += kernels.deposit_node_moment(masks, electrons, electrons.vz_m_per_s * ones)
+            diag.e_v2 += kernels.deposit_node_moment(masks, electrons, electrons.speed_squared() * ones)
 
     def _absorb(self, species: Species2D, before: ParticleArrays, moved: ParticleArrays, codes: np.ndarray, is_electron: bool,
                 accumulate: bool) -> None:
@@ -1624,7 +1675,8 @@ class CPUBackend:
         label = "electrons" if is_electron else "ions"
         c2 = 299792458.0**2
         speed2 = moved.speed_squared()
-        ke = (speed2 / c2 / (1.0 + np.sqrt(1.0 - speed2 / c2))) * species.mass_kg * c2 * species.macro_weight
+        wm = np.ones(moved.count, dtype=np.float64) if moved.weight_mult is None else moved.weight_mult
+        ke = (speed2 / c2 / (1.0 + np.sqrt(1.0 - speed2 / c2))) * species.mass_kg * c2 * species.macro_weight * wm
         mass_weight = species.mass_kg * species.macro_weight
         for code, name, energy_key in (
             (kernels.BOUNDARY_ANODE, "anode", "ke_absorbed_anode_j"),
@@ -1638,7 +1690,7 @@ class CPUBackend:
             state.cumulative[f"{name}_{label}"] += count
             state.cumulative[energy_key] += float(ke[mask].sum())
             momentum_key = f"pz_{name}_{label}"
-            state.cumulative[momentum_key] = state.cumulative.get(momentum_key, 0.0) + mass_weight * float(moved.vz_m_per_s[mask].sum())
+            state.cumulative[momentum_key] = state.cumulative.get(momentum_key, 0.0) + mass_weight * float((moved.vz_m_per_s[mask] * wm[mask]).sum())
             if not is_electron and self.spatial is not None and code != kernels.BOUNDARY_EXIT and self.config.neutrals_spatial.wall_recycling:  # type: ignore[union-attr]
                 # v2.5.0: wall / anode ions recycle as thermal atoms AT THE IMPACT CELL (the ion's last plasma cell); hits on
                 # the thruster front face of a plume geometry are not channel-wall hits and are not recycled (as v2.0)
@@ -1648,9 +1700,9 @@ class CPUBackend:
                     recycled &= ~is_body_face
                 assert self.sinks is not None
                 self._book_sink(self.sinks.recycle, before.r_m[recycled], before.z_m[recycled],
-                                quantised_fraction(self.config.neutrals_spatial.recombination_coefficient) * species.macro_weight)   # type: ignore[union-attr]
+                                quantised_fraction(self.config.neutrals_spatial.recombination_coefficient) * species.macro_weight * wm[recycled])   # type: ignore[union-attr]
             if code == kernels.BOUNDARY_WALL:
-                charge = np.full(count, species.charge_c * species.macro_weight)
+                charge = species.charge_c * species.macro_weight * wm[mask]
                 if self.config.see_active:
                     # v2.2.0: the impact is absorbed (booked above); the wall emits n secondaries per impact, each
                     # leaving +e W on the wall, so the net surface deposit is (q + n e W) at the impact stencil

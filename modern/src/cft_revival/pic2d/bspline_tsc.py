@@ -290,6 +290,7 @@ def deposit_node_charge_tsc(
     qm = None
     if particles.charge_state is not None:
         qm = np.maximum(particles.charge_state, 1).astype(np.int64)
+    wm = particles.weight_mult
 
     r_terms = ((ir_m1, wr_m1), (ir_0, wr_0), (ir_p1, wr_p1))
     z_terms = ((jz_m1, wz_m1), (jz_0, wz_0), (jz_p1, wz_p1))
@@ -298,7 +299,8 @@ def deposit_node_charge_tsc(
         accumulator = np.zeros(node_count, dtype=np.int64)
         for ir, wr in r_terms:
             for jz, wz in z_terms:
-                counts = np.rint((wr * wz) * FIXED_POINT_SCALE).astype(np.int64)
+                w2 = (wr * wz) if wm is None else (wr * wz * wm)
+                counts = np.rint(w2 * FIXED_POINT_SCALE).astype(np.int64)
                 if qm is not None:
                     counts = counts * qm
                 np.add.at(accumulator, fmap[ir, jz], counts)
@@ -306,6 +308,8 @@ def deposit_node_charge_tsc(
 
     charge = np.zeros(node_count, dtype=np.float64)
     scale = per_particle if qm is None else per_particle * qm.astype(np.float64)
+    if wm is not None:
+        scale = scale * wm
     for ir, wr in r_terms:
         for jz, wz in z_terms:
             np.add.at(charge, fmap[ir, jz], (wr * wz) * scale)
@@ -763,6 +767,51 @@ if wp is not None:
                     wp.atomic_add(accumulator, dst, counts)
 
     @wp.kernel
+    def deposit_tsc_fixed_w_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        charge_state: wp.array(dtype=wp.int32),
+        weight_mult: wp.array(dtype=F64),
+        slots: wp.array(dtype=wp.int32),
+        slot: int,
+        dr: F64,
+        dz: F64,
+        z_min: F64,
+        nr: int,
+        nz: int,
+        scale: F64,
+        fold_map: wp.array(dtype=wp.int32),
+        accumulator: wp.array(dtype=wp.int64),
+    ):
+        """Variable-weight + multi-charge-state 9-point fixed-point ``int64`` TSC deposition."""
+
+        p = wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        ur = wp.clamp(r[p] / dr, F64(0.0), F64(nr))
+        uz = wp.clamp((z[p] - z_min) / dz, F64(0.0), F64(nz))
+        kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+        kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+        dr_off = ur - F64(kr)
+        dz_off = uz - F64(kz)
+        ir = tsc_indices_1d(kr, nr + 1, 1)
+        jz = tsc_indices_1d(kz, nz + 1, 0)
+        wr = tsc_weights_vec(dr_off)
+        wz = tsc_weights_vec(dz_off)
+        qm = wp.int64(wp.max(charge_state[p], 1))
+        wp_scale = weight_mult[p] * scale
+        stride = nz + 1
+        for a in range(3):
+            row = ir[a] * stride
+            wra = wr[a]
+            for b in range(3):
+                counts = wp.int64(wp.rint((wra * wz[b]) * wp_scale)) * qm
+                if counts != wp.int64(0):
+                    dst = fold_map[row + jz[b]]
+                    wp.atomic_add(accumulator, dst, counts)
+
+    @wp.kernel
     def gather_efield_tsc_ec_kernel(
         r: wp.array(dtype=F64),
         z: wp.array(dtype=F64),
@@ -969,6 +1018,7 @@ if wp is not None:
         [
             "deposit_tsc_fixed_kernel",
             "deposit_tsc_fixed_q_kernel",
+            "deposit_tsc_fixed_w_kernel",
             "gather_efield_tsc_ec_kernel",
             "tsc_dweights_vec",
             "tsc_indices_1d",

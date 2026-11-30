@@ -181,6 +181,7 @@ if wp is not None:
     from .bspline_tsc import (
         deposit_tsc_fixed_kernel,
         deposit_tsc_fixed_q_kernel,
+        deposit_tsc_fixed_w_kernel,
         tsc_dweights_vec,
         tsc_indices_1d,
         tsc_weights_vec,
@@ -243,6 +244,36 @@ if wp is not None:
         wp.atomic_add(accumulator, base + stride, wp.int64(wp.rint(w10 * scale)) * qm)
         wp.atomic_add(accumulator, base + 1, wp.int64(wp.rint(w01 * scale)) * qm)
         wp.atomic_add(accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)) * qm)
+
+    @wp.kernel
+    def deposit_fixed_w_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32),
+        charge_state: wp.array(dtype=wp.int32), weight_mult: wp.array(dtype=F64),
+        slots: wp.array(dtype=wp.int32), slot: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
+        accumulator: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        fr = r[p] / dr
+        fz = (z[p] - z_min) / dz
+        i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+        j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+        s = fr - F64(i)
+        t = fz - F64(j)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        base = i * stride + j
+        qm = wp.int64(wp.max(charge_state[p], 1))
+        wp_scale = weight_mult[p] * scale
+        wp.atomic_add(accumulator, base, wp.int64(wp.rint(w00 * wp_scale)) * qm)
+        wp.atomic_add(accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)) * qm)
+        wp.atomic_add(accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)) * qm)
+        wp.atomic_add(accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)) * qm)
 
     @wp.kernel
     def int_to_charge_kernel(accumulator: wp.array(dtype=wp.int64), factor: F64, out: wp.array(dtype=F64)):
@@ -669,6 +700,8 @@ if wp is not None:
         # Impact #4 (TSC 2nd-order B-spline) and Impact #5 (exact-angle / subcycled magnetized pusher)
         fold_map: wp.array(dtype=wp.int32), shape_order: int,
         pusher_mode: int, max_sub_omega_ce_dt: F64, max_substeps: int,
+        # Impact #6 (variable-weight macro-particles)
+        weight_mult: wp.array(dtype=F64), weighted: int,
     ):
         # stats layout (see WarpBackend.STATS): counts at count_slot+code-1, energies at
         # energy_slot+code-1, momenta at pz_slot+code-1, work at 0, max speed^2 at 1, invalid at 2,
@@ -758,7 +791,8 @@ if wp is not None:
             vx0 = vr[p]
             vy0 = vt[p]
             vz0 = vz[p]
-            mass_weight = mass * weight
+            w_p = weight_mult[p] if weighted != 0 else F64(1.0)
+            mass_weight = mass * weight * w_p
             k_before = kinetic_energy(vx0, vy0, vz0, mass_weight)
             q_int = wp.max(charge_state[p], 1)
             q_eff = charge * F64(q_int)
@@ -881,7 +915,7 @@ if wp is not None:
             work = k_after - k_before
             speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new
             dpz = mass_weight * (vz_new - vz0)
-            epz = q_eff * weight * dt * ez
+            epz = q_eff * weight * w_p * dt * ez
             # boundary classification (identical to kernels.classify_boundary)
             code = 0
             if z_new < z_min:
@@ -953,28 +987,29 @@ if wp is not None:
                             wp.atomic_add(stats, 2, F64(1.0))
                         else:
                             wall_hit[p] = 1
-                            wp.atomic_add(wall_accumulator, m00, wp.int64(wp.rint(a00 / total * scale)) * q_sign_eff)
-                            wp.atomic_add(wall_accumulator, m10, wp.int64(wp.rint(a10 / total * scale)) * q_sign_eff)
-                            wp.atomic_add(wall_accumulator, m01, wp.int64(wp.rint(a01 / total * scale)) * q_sign_eff)
-                            wp.atomic_add(wall_accumulator, m11, wp.int64(wp.rint(a11 / total * scale)) * q_sign_eff)
+                            wp_wall = w_p * scale
+                            wp.atomic_add(wall_accumulator, m00, wp.int64(wp.rint(a00 / total * wp_wall)) * q_sign_eff)
+                            wp.atomic_add(wall_accumulator, m10, wp.int64(wp.rint(a10 / total * wp_wall)) * q_sign_eff)
+                            wp.atomic_add(wall_accumulator, m01, wp.int64(wp.rint(a01 / total * wp_wall)) * q_sign_eff)
+                            wp.atomic_add(wall_accumulator, m11, wp.int64(wp.rint(a11 / total * wp_wall)) * q_sign_eff)
                             if accumulate != 0:
                                 col = wp.clamp(int((z_new - z_min) / dz), 0, nz - 1)
-                                wp.atomic_add(wall_columns, col, F64(1.0))
+                                wp.atomic_add(wall_columns, col, w_p)
                                 wp.atomic_add(wall_column_energy, col, k_after)
                     elif code == 2:
                         if accumulate != 0:
                             if z_new >= z_max:
                                 bin_index = wp.clamp(int(r_new / dr), 0, nr - 1)
-                                wp.atomic_add(exit_bins, bin_index, F64(1.0))
+                                wp.atomic_add(exit_bins, bin_index, w_p)
                             else:
                                 side_index = wp.clamp(int((z_new - z_min) / dz), 0, nz - 1)
-                                wp.atomic_add(side_bins, side_index, F64(1.0))
+                                wp.atomic_add(side_bins, side_index, w_p)
                             if is_ion != 0:
                                 # ion current per solid angle about the aperture centre and the IEDF (as the CPU reference)
                                 theta = wp.degrees(wp.atan2(r_new, wp.max(z_new - z_exit, F64(0.0))))
-                                wp.atomic_add(theta_bins, wp.clamp(int(theta * theta_scale), 0, THETA_BINS - 1), F64(1.0))
-                                energy_ev = k_after / (weight * F64(1.602176634e-19))
-                                wp.atomic_add(iedf_bins, wp.clamp(int(energy_ev * iedf_scale), 0, IEDF_BINS - 1), F64(1.0))
+                                wp.atomic_add(theta_bins, wp.clamp(int(theta * theta_scale), 0, THETA_BINS - 1), w_p)
+                                energy_ev = k_after / (weight * w_p * F64(1.602176634e-19))
+                                wp.atomic_add(iedf_bins, wp.clamp(int(energy_ev * iedf_scale), 0, IEDF_BINS - 1), w_p)
         # block reductions (deterministic tree order) replace 2 same-address atomics per particle
         block_work = wp.tile_sum(wp.tile(work))
         wp.tile_atomic_add(stats, block_work, offset=0)
@@ -1476,9 +1511,9 @@ if wp is not None:
     def compact_kernel(
         alive: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
         r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
-        charge_state: wp.array(dtype=wp.int32),
+        charge_state: wp.array(dtype=wp.int32), weight_mult: wp.array(dtype=F64),
         r2: wp.array(dtype=F64), z2: wp.array(dtype=F64), vr2: wp.array(dtype=F64), vt2: wp.array(dtype=F64), vz2: wp.array(dtype=F64),
-        alive2: wp.array(dtype=wp.int32), charge_state2: wp.array(dtype=wp.int32),
+        alive2: wp.array(dtype=wp.int32), charge_state2: wp.array(dtype=wp.int32), weight_mult2: wp.array(dtype=F64),
     ):
         p = wp.tid()
         if p >= slots[slot] or alive[p] == 0:
@@ -1491,10 +1526,17 @@ if wp is not None:
         vz2[d] = vz[p]
         alive2[d] = 1
         charge_state2[d] = wp.max(charge_state[p], 1)
+        weight_mult2[d] = weight_mult[p]
+
+    @wp.kernel
+    def fill_ones_f64_kernel(arr: wp.array(dtype=F64), start: int):
+        k = wp.tid()
+        arr[start + k] = F64(1.0)
 
     @wp.kernel
     def energy_sum_kernel(vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
-                          alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int, threads: int,
+                          alive: wp.array(dtype=wp.int32), weight_mult: wp.array(dtype=F64), weighted: int,
+                          slots: wp.array(dtype=wp.int32), slot: int, threads: int,
                           mass_weight: F64, partial: wp.array(dtype=F64)):
         k = wp.tid()
         count = slots[slot]
@@ -1502,21 +1544,25 @@ if wp is not None:
         p = k
         while p < count:
             if alive[p] != 0:
-                acc += kinetic_energy(vr[p], vt[p], vz[p], mass_weight)
+                w_p = weight_mult[p] if weighted != 0 else F64(1.0)
+                acc += kinetic_energy(vr[p], vt[p], vz[p], mass_weight * w_p)
             p += threads
         partial[k] = acc
 
     @wp.kernel
-    def momentum_sum_kernel(vz: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+    def momentum_sum_kernel(vz: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32),
+                            weight_mult: wp.array(dtype=F64), weighted: int,
+                            slots: wp.array(dtype=wp.int32), slot: int,
                             threads: int, mass_weight: F64, partial: wp.array(dtype=F64)):
-        # v2.0: sum of m W v_z over the flagged particles (series momentum, born momentum)
+        # v2.0: sum of m W w_p v_z over the flagged particles (series momentum, born momentum)
         k = wp.tid()
         count = slots[slot]
         acc = F64(0.0)
         p = k
         while p < count:
             if alive[p] != 0:
-                acc += mass_weight * vz[p]
+                w_p = weight_mult[p] if weighted != 0 else F64(1.0)
+                acc += mass_weight * w_p * vz[p]
             p += threads
         partial[k] = acc
 
@@ -1943,6 +1989,7 @@ class DeviceSpecies:
     vz: Any
     alive_flags: Any
     charge_state: Any = None
+    weight_mult: Any = None
 
 
 # Per-interval device statistics (float64; counts are exact integers in binary64).
@@ -2038,6 +2085,9 @@ class WarpBackend:
         self.ec_gather_active = bool(config.ec_gather_active)
         self.ecsim_active = bool(config.ecsim_active)
         self.exact_ecsim_active = bool(config.exact_ecsim_active)
+        self.resampling_active = bool(config.resampling_active)
+        self.weighted_particles = self.resampling_active
+        self._last_resample_step = 0
         self.shape_order = int(config.shape_order)
         self.pusher_mode_int = (
             1 if config.pusher_mode == "exact_angle" else (2 if config.pusher_mode == "subcycled" else 0)
@@ -2339,7 +2389,8 @@ class WarpBackend:
         arrays = [wp.zeros(capacity, dtype=wp.float64, device=dev) for _ in range(5)]
         alive = wp.zeros(capacity, dtype=wp.int32, device=dev)
         charge_state = wp.ones(capacity, dtype=wp.int32, device=dev)
-        return DeviceSpecies(capacity, 0, 0, *arrays, alive, charge_state)
+        weight_mult = wp.ones(capacity, dtype=wp.float64, device=dev)
+        return DeviceSpecies(capacity, 0, 0, *arrays, alive, charge_state, weight_mult)
 
     def _ensure_scratch(self, capacity: int) -> None:
         if capacity <= self.scratch_capacity:
@@ -2354,6 +2405,7 @@ class WarpBackend:
         self.tmp = [wp.zeros(capacity, dtype=wp.float64, device=dev) for _ in range(5)]
         self.tmp_alive = wp.zeros(capacity, dtype=wp.int32, device=dev)
         self.tmp_charge = wp.ones(capacity, dtype=wp.int32, device=dev)
+        self.tmp_weight = wp.ones(capacity, dtype=wp.float64, device=dev)
         self.partial_particles = wp.zeros(REDUCTION_THREADS, dtype=wp.float64, device=dev)
         # v2.2.0: wall-impact flags per species slot (written by push_kernel, consumed by the SEE stage; all zero between
         # steps), integer yield per slot and its exclusive scan (int32 x capacity each)
@@ -2377,8 +2429,8 @@ class WarpBackend:
         self.step_graphs.clear()     # captured step graphs are bound to the old arrays
         new = self._alloc_species(capacity)
         if species.bound:
-            for src, dst in zip((species.r, species.z, species.vr, species.vt, species.vz, species.alive_flags, species.charge_state),
-                                (new.r, new.z, new.vr, new.vt, new.vz, new.alive_flags, new.charge_state)):
+            for src, dst in zip((species.r, species.z, species.vr, species.vt, species.vz, species.alive_flags, species.charge_state, species.weight_mult),
+                                (new.r, new.z, new.vr, new.vt, new.vz, new.alive_flags, new.charge_state, new.weight_mult)):
                 wp.copy(dst, src, count=species.bound)
         new.bound = species.bound
         new.alive = species.alive
@@ -2397,6 +2449,9 @@ class WarpBackend:
             wp.copy(species.alive_flags, wp.array(np.ones(particles.count, dtype=np.int32), dtype=wp.int32, device=self.device), count=particles.count)
             if particles.charge_state is not None:
                 wp.copy(species.charge_state, wp.array(particles.charge_state, dtype=wp.int32, device=self.device), count=particles.count)
+            if particles.weight_mult is not None:
+                self.weighted_particles = True
+                wp.copy(species.weight_mult, wp.array(particles.weight_mult, dtype=wp.float64, device=self.device), count=particles.count)
         species.bound = particles.count
         species.alive = particles.count
         self._ensure_scratch(capacity)
@@ -2406,18 +2461,25 @@ class WarpBackend:
         """Host copy of a compacted species (call only right after a sync)."""
 
         n = species.alive
+        include_w = bool(getattr(self, "weighted_particles", False))
         if n == 0:
-            if include_charge_state:
-                z = np.zeros(0, dtype=np.float64)
-                return ParticleArrays(z, z.copy(), z.copy(), z.copy(), z.copy(), np.zeros(0, dtype=np.int32))
+            z = np.zeros(0, dtype=np.float64)
+            q_arr = np.zeros(0, dtype=np.int32) if include_charge_state else None
+            w_arr = np.zeros(0, dtype=np.float64) if include_w else None
+            if include_charge_state or include_w:
+                return ParticleArrays(z, z.copy(), z.copy(), z.copy(), z.copy(), q_arr, w_arr)
             return ParticleArrays.empty()
         arrays = [np.asarray(a[:n].numpy(), dtype=np.float64).copy() for a in (species.r, species.z, species.vr, species.vt, species.vz)]
         self._record_d2h_bytes(5 * n * 8)
+        q_arr = None
         if include_charge_state:
             q_arr = np.asarray(species.charge_state[:n].numpy(), dtype=np.int32).copy()
             self._record_d2h_bytes(n * 4)
-            return ParticleArrays(*arrays, charge_state=q_arr)
-        return ParticleArrays(*arrays)
+        w_arr = None
+        if include_w:
+            w_arr = np.asarray(species.weight_mult[:n].numpy(), dtype=np.float64).copy()
+            self._record_d2h_bytes(n * 8)
+        return ParticleArrays(*arrays, charge_state=q_arr, weight_mult=w_arr)
 
     def _set_slots(self, electrons: int, ions: int) -> None:
         wp.copy(self.slots, wp.array(np.array([electrons, ions], dtype=np.int32), dtype=wp.int32, device=self.device))
@@ -2443,8 +2505,8 @@ class WarpBackend:
         tmp = self.tmp
         self.tmp_alive.zero_()
         wp.launch(compact_kernel, dim=used, inputs=[species.alive_flags, self.offsets, self.slots, slot, species.r, species.z, species.vr,
-                                                    species.vt, species.vz, species.charge_state,
-                                                    tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], self.tmp_alive, self.tmp_charge],
+                                                    species.vt, species.vz, species.charge_state, species.weight_mult,
+                                                    tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], self.tmp_alive, self.tmp_charge, self.tmp_weight],
                   device=self.device)
         species.alive_flags.zero_()
         if total:
@@ -2452,6 +2514,9 @@ class WarpBackend:
                 wp.copy(dst, src, count=total)
             wp.copy(species.alive_flags, self.tmp_alive, count=total)
             wp.copy(species.charge_state, self.tmp_charge, count=total)
+            wp.copy(species.weight_mult, self.tmp_weight, count=total)
+        if self.weighted_particles and species.capacity > total:
+            wp.launch(fill_ones_f64_kernel, dim=species.capacity - total, inputs=[species.weight_mult, total], device=self.device)
         species.bound = total
         species.alive = total
 
@@ -2523,6 +2588,12 @@ class WarpBackend:
         self.step_graphs.clear()
         self.emission_rate_per_step = float(state.cumulative.get(CATHODE_RATE_KEY, self.config.initial_emission_rate_per_step))
         self._has_ion_charge_states = bool(self.multispecies is not None or state.ions.charge_state is not None)
+        self.weighted_particles = bool(
+            self.resampling_active
+            or state.electrons.weight_mult is not None
+            or state.ions.weight_mult is not None
+        )
+        self._last_resample_step = int(state.step)
         self.species = {"e": self._upload(state.electrons), "i": self._upload(state.ions)}
         self._set_slots(state.electrons.count, state.ions.count)
         # copy into the existing node arrays so captured graphs stay bound to them
@@ -2667,7 +2738,13 @@ class WarpBackend:
             if dim:
                 has_q = slot == 1 and getattr(self, "_has_ion_charge_states", False) and species.charge_state is not None
                 if self.shape_order == 2:
-                    if has_q:
+                    if self.weighted_particles:
+                        wp.launch(deposit_tsc_fixed_w_kernel, dim=dim,
+                                  inputs=[species.r, species.z, species.alive_flags, species.charge_state, species.weight_mult,
+                                          self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                          self.nr, self.nz, FIXED_POINT_SCALE, self.tsc_fold_map, accumulator],
+                                  device=self.device)
+                    elif has_q:
                         wp.launch(deposit_tsc_fixed_q_kernel, dim=dim,
                                   inputs=[species.r, species.z, species.alive_flags, species.charge_state,
                                           self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
@@ -2679,6 +2756,11 @@ class WarpBackend:
                                           self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
                                           self.nr, self.nz, FIXED_POINT_SCALE, self.tsc_fold_map, accumulator],
                                   device=self.device)
+                elif self.weighted_particles:
+                    wp.launch(deposit_fixed_w_kernel, dim=dim,
+                              inputs=[species.r, species.z, species.alive_flags, species.charge_state, species.weight_mult,
+                                      self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                      self.nr, self.nz, FIXED_POINT_SCALE, accumulator], device=self.device)
                 elif has_q:
                     wp.launch(deposit_fixed_q_kernel, dim=dim,
                               inputs=[species.r, species.z, species.alive_flags, species.charge_state,
@@ -2698,7 +2780,7 @@ class WarpBackend:
         electrons = self.species["e"]
         ions = self.species["i"]
         ion_step = (step_index + 1) % config.ion_subcycle == 0
-        redo_ions = self.ions_dirty or (self.shape_order == 2 and (self.mcc is not None or self.multispecies is not None))
+        redo_ions = self.ions_dirty or ((self.shape_order == 2 or self.weighted_particles) and (self.mcc is not None or self.multispecies is not None))
         n_bound = electrons.bound
         # v2.0.5: electron moments every K-th accumulated step (K = 1: every step, the v1.4-v2.0.4 behaviour);
         # the phase is anchored on the window's accumulated-step count, so a window reset restarts it
@@ -2950,7 +3032,8 @@ class WarpBackend:
                         recycle_cell, 0 if is_electron else recycle_units,
                         self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
                         self.tsc_fold_map, self.shape_order,
-                        self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps],
+                        self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps,
+                        particles.weight_mult, 1 if self.weighted_particles else 0],
                 device=dev,
             )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
@@ -3275,6 +3358,51 @@ class WarpBackend:
             expected_i = ions.alive + n_ion + mi_i_born - absorbed_i
             self._compact(electrons, 0, int(slots[0]), expected_e)
             self._compact(ions, 1, int(slots[1]), expected_i)
+            if self.resampling_active and (self.state_meta["step"] - self._last_resample_step) >= config.resampling_interval_steps:
+                from .particle_resampling import resample_device_arrays_warp
+
+                self._last_resample_step = int(self.state_meta["step"])
+                max_q_i = 3 if getattr(self, "_has_ion_charge_states", False) else 1
+                for key_sp, max_q in (("e", 1), ("i", max_q_i)):
+                    sp = self.species[key_sp]
+                    if sp.alive == 0:
+                        continue
+                    r_o, z_o, vr_o, vt_o, vz_o, w_o, q_o, n_out, m_in, m_out, s_in, s_out = resample_device_arrays_warp(
+                        self.masks.grid,
+                        sp.r, sp.z, sp.vr, sp.vt, sp.vz, sp.weight_mult, sp.charge_state,
+                        sp.alive,
+                        config.resampling,
+                        device=self.device,
+                        max_charge_state=max_q,
+                    )
+                    if n_out > sp.capacity:
+                        sp = self._grow(sp, n_out)
+                        self.species[key_sp] = sp
+                    sp.alive_flags.zero_()
+                    if n_out > 0:
+                        wp.copy(sp.r, r_o, count=n_out)
+                        wp.copy(sp.z, z_o, count=n_out)
+                        wp.copy(sp.vr, vr_o, count=n_out)
+                        wp.copy(sp.vt, vt_o, count=n_out)
+                        wp.copy(sp.vz, vz_o, count=n_out)
+                        wp.copy(sp.weight_mult, w_o, count=n_out)
+                        wp.copy(sp.charge_state, q_o, count=n_out)
+                        wp.copy(
+                            sp.alive_flags,
+                            wp.array(np.ones(n_out, dtype=np.int32), dtype=wp.int32, device=self.device),
+                            count=n_out,
+                        )
+                    if sp.capacity > n_out:
+                        wp.launch(fill_ones_f64_kernel, dim=sp.capacity - n_out, inputs=[sp.weight_mult, n_out], device=self.device)
+                    sp.bound = n_out
+                    sp.alive = n_out
+                    add("resampling_merged_in", m_in)
+                    add("resampling_merged_out", m_out)
+                    add("resampling_split_in", s_in)
+                    add("resampling_split_out", s_out)
+                electrons = self.species["e"]
+                ions = self.species["i"]
+                self.ions_dirty = True
             self._set_slots(electrons.alive, ions.alive)
             if self.spatial_on:
                 self.neutral_model.compact()
@@ -3323,7 +3451,9 @@ class WarpBackend:
         for slot, species, particles in ((0, self.electron, electrons), (1, self.ion, ions)):
             if particles.alive:
                 wp.launch(energy_sum_kernel, dim=REDUCTION_THREADS,
-                          inputs=[particles.vr, particles.vt, particles.vz, particles.alive_flags, self.slots, slot, REDUCTION_THREADS,
+                          inputs=[particles.vr, particles.vt, particles.vz, particles.alive_flags,
+                                  particles.weight_mult, 1 if self.weighted_particles else 0,
+                                  self.slots, slot, REDUCTION_THREADS,
                                   species.mass_kg * config.macro_weight, self.partial_particles], device=dev)
             else:
                 self.partial_particles.zero_()
@@ -3334,7 +3464,9 @@ class WarpBackend:
         for slot, species, particles in ((0, self.electron, electrons), (1, self.ion, ions)):
             if particles.alive:
                 wp.launch(momentum_sum_kernel, dim=REDUCTION_THREADS,
-                          inputs=[particles.vz, particles.alive_flags, self.slots, slot, REDUCTION_THREADS,
+                          inputs=[particles.vz, particles.alive_flags,
+                                  particles.weight_mult, 1 if self.weighted_particles else 0,
+                                  self.slots, slot, REDUCTION_THREADS,
                                   species.mass_kg * config.macro_weight, self.partial_particles], device=dev)
             else:
                 self.partial_particles.zero_()
