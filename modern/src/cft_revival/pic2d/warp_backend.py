@@ -1825,11 +1825,21 @@ class WarpBackend:
         device: str = "cuda:0",
         use_graph: bool = True,
         step_graph: bool = True,
+        fast_atomic_append: bool = False,
+        particle_sort_interval: int = 0,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
         if not config.fixed_point_deposition:
             raise PIC2DValidationError("the Warp backend requires fixed-point deposition")
+        if not isinstance(fast_atomic_append, bool):
+            raise PIC2DValidationError("fast_atomic_append must be a bool")
+        if (
+            isinstance(particle_sort_interval, bool)
+            or not isinstance(particle_sort_interval, (int, np.integer))
+            or int(particle_sort_interval) < 0
+        ):
+            raise PIC2DValidationError("particle_sort_interval must be a non-negative integer")
         self.config = config
         self.masks = masks
         self.field = field
@@ -1860,6 +1870,17 @@ class WarpBackend:
         self.host_poisson: Poisson2D | None = None
         self.ratio = f64(masks.charge_to_source)
         self.use_graph = bool(use_graph)
+        self.fast_atomic_append = fast_atomic_append
+        self.particle_sort_interval = int(particle_sort_interval)
+        self._fast_append = None
+        if self.fast_atomic_append or self.particle_sort_interval > 0:
+            from .warp_fast_append import WarpFastAppendState
+
+            self._fast_append = WarpFastAppendState(
+                dev,
+                enable_atomic_append=self.fast_atomic_append,
+                enable_cell_sort=self.particle_sort_interval > 0,
+            )
         self.ec_gather_active = bool(config.ec_gather_active)
         self.ecsim_active = bool(config.ecsim_active)
         self.ecsim_chi_scale = (
@@ -2128,6 +2149,8 @@ class WarpBackend:
             self.coulomb.ensure_scratch(capacity)      # v2.4.0: cell / rank / sorted-permutation arrays per slot
         if self.multispecies is not None:
             self.multispecies.ensure_scratch(capacity)
+        if self._fast_append is not None:
+            self._fast_append.ensure_scratch(capacity)
 
     def _grow(self, species: DeviceSpecies, minimum: int) -> DeviceSpecies:
         """Reallocate (at a sync) so that ``capacity >= minimum``; copies ``bound`` slots."""
@@ -2324,6 +2347,8 @@ class WarpBackend:
         elif state.neutral_particles is not None:
             raise PIC2DValidationError("state carries spatial neutrals but the configuration has none")
         self.stats.zero_()
+        if self._fast_append is not None:
+            self._fast_append.reset_counters()
         self.steps_since_sync = 0
         self.injected_since_sync = 0
         self.ions_dirty = True
@@ -2446,12 +2471,13 @@ class WarpBackend:
         coulomb_step = config.coulomb_step(step_index)      # v2.4.0: every cycle_steps steps (False when off)
         # v2.5.0: the neutral sub-step runs every substep_steps PIC steps (its own graph variant)
         neutral_step = self.spatial_on and (step_index + 1) % config.neutrals_spatial.substep_steps == 0   # type: ignore[union-attr]
+        sort_step = self.particle_sort_interval > 0 and (step_index + 1) % self.particle_sort_interval == 0
 
         if self.step_graph:
-            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step)
+            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
-                              neutral_step=neutral_step)
+                              neutral_step=neutral_step, sort_step=sort_step)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
 
@@ -2484,12 +2510,12 @@ class WarpBackend:
         return None
 
     def _step_graph_launch(self, ion_step: bool, redo_ions: bool, accumulate: bool, moments: bool, coulomb_step: bool = False,
-                           neutral_step: bool = False) -> None:
+                           neutral_step: bool = False, sort_step: bool = False) -> None:
         """Replay (capturing on first use) the CUDA graph of this step variant for the current particle arrays."""
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        key = (ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
@@ -2514,11 +2540,15 @@ class WarpBackend:
                     from . import warp_multispecies
 
                     wp.load_module(module=warp_multispecies, device=self.device)
+                if self._fast_append is not None:
+                    from . import warp_fast_append
+
+                    wp.load_module(module=warp_fast_append, device=self.device)
             profile, self.profile = self.profile, None
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
                     self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=True, coulomb_step=coulomb_step,
-                                      neutral_step=neutral_step)
+                                      neutral_step=neutral_step, sort_step=sort_step)
             finally:
                 self.profile = profile
             graph = capture.graph
@@ -2529,7 +2559,7 @@ class WarpBackend:
         self._mark("graph-step")
 
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
-                     coulomb_step: bool = False, neutral_step: bool = False) -> None:
+                     coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False) -> None:
         """Issue every device operation of one step.
 
         With ``fixed_shape`` the launch dimensions are the array capacities and nothing
@@ -2733,22 +2763,27 @@ class WarpBackend:
                 device=dev,
             )
             self._mark("mcc")
-            wp.utils.array_scan(self.ionize[:e_dim], self.offsets[:e_dim], inclusive=False)
-            # v2.0.5: the spawn also deposits the born ion into the frozen ion charge (exact int64 add, so q_i is
-            # bitwise the former separate deposit) and into the ionisation-rate window map; the three strided
-            # born-ledger sums + single-thread adds and the two born flag passes of v1.x-v2.0.4 are gone
-            wp.launch(
-                spawn_kernel, dim=e_dim,
-                inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity, electrons.r, electrons.z,
-                        self.sec[0], self.sec[1], self.sec[2], self.ionv[0], self.ionv[1], self.ionv[2],
-                        electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, electrons.charge_state,
-                        ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, ions.charge_state,
-                        self.stats, STATS_OVERFLOW,
-                        grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz, FIXED_POINT_SCALE,
-                        self.acc_i, 1 if accumulate else 0, self.d_ion],
-                device=dev,
-            )
-            wp.launch(spawn_commit_kernel, dim=1, inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity], device=dev)
+            if self.fast_atomic_append:
+                from .warp_fast_append import launch_atomic_spawn
+
+                launch_atomic_spawn(self, e_dim, accumulate=accumulate)
+            else:
+                wp.utils.array_scan(self.ionize[:e_dim], self.offsets[:e_dim], inclusive=False)
+                # v2.0.5: the spawn also deposits the born ion into the frozen ion charge (exact int64 add, so q_i is
+                # bitwise the former separate deposit) and into the ionisation-rate window map; the three strided
+                # born-ledger sums + single-thread adds and the two born flag passes of v1.x-v2.0.4 are gone
+                wp.launch(
+                    spawn_kernel, dim=e_dim,
+                    inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity, electrons.r, electrons.z,
+                            self.sec[0], self.sec[1], self.sec[2], self.ionv[0], self.ionv[1], self.ionv[2],
+                            electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, electrons.charge_state,
+                            ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, ions.charge_state,
+                            self.stats, STATS_OVERFLOW,
+                            grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz, FIXED_POINT_SCALE,
+                            self.acc_i, 1 if accumulate else 0, self.d_ion],
+                    device=dev,
+                )
+                wp.launch(spawn_commit_kernel, dim=1, inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity], device=dev)
         if self.multispecies is not None and (e_dim or i_dim):
             self.multispecies.launch(
                 self, electrons, ions, e_dim, i_dim,
@@ -2782,11 +2817,18 @@ class WarpBackend:
             # stage reads the pre-push arrays of the flagged dead slots (untouched by every kernel above) and this
             # step's e_r / e_z, then the emitted +n e W units join the surface charge (the accumulator was zeroed after
             # the push conversion, so this second conversion adds exactly the emission)
-            from .warp_see import launch_see_stage
+            if self.fast_atomic_append:
+                from .warp_fast_append import launch_see_atomic_append
 
-            launch_see_stage(self, electrons, 0, e_dim, is_ion=False, accumulate=accumulate, species_dt=dt)
-            if self.see_ion_induced and ion_step and i_dim:
-                launch_see_stage(self, ions, 1, i_dim, is_ion=True, accumulate=accumulate, species_dt=dt * config.ion_subcycle)
+                launch_see_atomic_append(self, electrons, 0, e_dim, is_ion=False, accumulate=accumulate, species_dt=dt)
+                if self.see_ion_induced and ion_step and i_dim:
+                    launch_see_atomic_append(self, ions, 1, i_dim, is_ion=True, accumulate=accumulate, species_dt=dt * config.ion_subcycle)
+            else:
+                from .warp_see import launch_see_stage
+
+                launch_see_stage(self, electrons, 0, e_dim, is_ion=False, accumulate=accumulate, species_dt=dt)
+                if self.see_ion_induced and ion_step and i_dim:
+                    launch_see_stage(self, ions, 1, i_dim, is_ion=True, accumulate=accumulate, species_dt=dt * config.ion_subcycle)
             wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
                       inputs=[self.acc_wall, ELEMENTARY_CHARGE_C * config.macro_weight / FIXED_POINT_SCALE, self.surface], device=dev)
             self._mark("see")
@@ -2795,6 +2837,14 @@ class WarpBackend:
             # (as the CPU reference), seed column 5 of the seed table
             model.launch_substep(self.seed_table, self.step_counter, accumulate, self.plasma_cell)
             self._mark("neutrals")
+        if sort_step and self._fast_append is not None:
+            from .warp_fast_append import launch_sort_species_by_cell
+
+            # Sort over full allocated capacity so particles appended during this step's
+            # spawn / injection / SEE beyond the pre-step bound are always included.
+            launch_sort_species_by_cell(self, electrons, 0, electrons.capacity)
+            launch_sort_species_by_cell(self, ions, 1, ions.capacity)
+            self._mark("sort")
         wp.launch(tick_kernel, dim=1, inputs=[self.step_counter], device=dev)
         self._mark("inject")
 
