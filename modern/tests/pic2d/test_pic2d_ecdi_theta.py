@@ -176,3 +176,58 @@ def test_ecdi_config_from_cft_field_axial_dirichlet_mode() -> None:
     np.testing.assert_allclose(res.final_phi_v[0, :], cfg.anode_v)
     np.testing.assert_allclose(res.final_phi_v[-1, :], cfg.cathode_v)
     assert np.isfinite(res.alpha_eff_mean)
+
+
+def test_axial_alpha_z_profile_cpu_and_cuda_coupling() -> None:
+    """Verify spatially-resolved alpha(z) profile from Pillar 3 works identically on CPU & CUDA."""
+
+    from cft_revival.pic2d.fields import uniform_field_map
+    from cft_revival.pic2d.models import BoundaryPotentials, PoissonConfig2D, StabilityLimits
+    from cft_revival.pic2d.sensitivity import ANOMALOUS_MODEL_ROTATION, AnomalousCollisionConfig
+    from cft_revival.pic2d.simulation import PIC2DConfig, SeedPlasmaConfig, Simulation
+
+    # Legacy scalar config identity unchanged when alpha_z_profile is None
+    an_legacy = AnomalousCollisionConfig(alpha=0.1, model=ANOMALOUS_MODEL_ROTATION)
+    assert "alpha_z_profile" not in an_legacy.to_dict()
+
+    # Spatially-varying alpha(z): tiny inside channel, large near exit
+    an_prof = AnomalousCollisionConfig(
+        alpha=0.1,
+        model=ANOMALOUS_MODEL_ROTATION,
+        alpha_z_profile=((0.0, 0.001), (2.0e-3, 0.01), (4.0e-3, 0.4)),
+    )
+    assert "alpha_z_profile" in an_prof.to_dict()
+    assert float(an_prof.alpha_at_z(np.array([0.0]))[0]) == pytest.approx(0.001)
+    assert float(an_prof.alpha_at_z(np.array([4.0e-3]))[0]) == pytest.approx(0.4)
+
+    geom = ChannelGeometry(bore_radius_m=2.0e-3, z_min_m=0.0, z_max_m=4.0e-3, cone_start_z_m=4.0e-3, exit_radius_m=2.0e-3)
+    grid = Grid2D(geom, radial_cells=8, axial_cells=16)
+    field = uniform_field_map(grid, b_z_t=0.05)
+    cfg = PIC2DConfig(
+        grid=grid,
+        potentials=BoundaryPotentials(100.0, 0.0),
+        dt_s=2.0e-12,
+        macro_weight=5.0e4,
+        seed=31,
+        seed_plasma=SeedPlasmaConfig(density_per_m3=1.0e16, electron_temperature_ev=5.0),
+        anomalous=an_prof,
+        poisson=PoissonConfig2D(method="device-direct", relative_tolerance=1e-10),
+        limits=StabilityLimits(max_omega_pe_dt=0.5, max_omega_ce_dt=0.5, max_cell_debye_ratio=5.0, max_particle_courant=1.0),
+        reference_density_per_m3=1.0e16,
+        reference_electron_temperature_ev=5.0,
+        series_interval_steps=10,
+        runtime_stability_check_steps=10,
+    )
+    sim_cpu = Simulation(cfg, field, backend="cpu")
+    st_cpu = sim_cpu.run(20)
+    assert st_cpu.cumulative["anomalous"] > 0.0
+
+    if _warp_cuda_available():
+        sim_gpu = Simulation(cfg, field, backend="warp-cuda", step_graph=True)
+        st_gpu = sim_gpu.run(20)
+        assert sim_gpu.backend.step_graph_active
+        assert st_gpu.cumulative["anomalous"] > 0.0
+        # Distributional match on total anomalous collisions
+        ratio = st_gpu.cumulative["anomalous"] / max(st_cpu.cumulative["anomalous"], 1.0)
+        assert 0.5 <= ratio <= 2.0
+

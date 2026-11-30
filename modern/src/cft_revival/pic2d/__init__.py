@@ -9,6 +9,7 @@ from .anomalous_2d_theta import (
     ECDIResult,
     ecdi_config_from_cft_field,
     run_ecdi_2d_theta,
+    scan_ecdi_axial_profile,
 )
 from .diagnostics_r6 import (
     SelfMagneticDiagnostic,
@@ -99,6 +100,7 @@ __all__ = [
     "ion_induced_see_yield",
     "require_stable",
     "run_ecdi_2d_theta",
+    "scan_ecdi_axial_profile",
     "sputter_yield_atoms_per_ion",
     "stability_report",
     "trace_plume_binned",

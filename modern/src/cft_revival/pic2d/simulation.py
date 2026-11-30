@@ -1345,6 +1345,7 @@ class CPUBackend:
             rng_an = np.random.default_rng([config.seed, state.step, 3])
             vr_s, vt_s, vz_s, hits = apply_anomalous_scattering(
                 config.anomalous, electrons.vr_m_per_s, electrons.vt_m_per_s, electrons.vz_m_per_s, br, bz, dt, rng_an,
+                z_m=electrons.z_m,
             )
             add("pz_collisions", self.electron.mass_kg * config.macro_weight * float(np.sum(vz_s - electrons.vz_m_per_s)))
             electrons = ParticleArrays(electrons.r_m, electrons.z_m, vr_s, vt_s, vz_s)

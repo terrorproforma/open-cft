@@ -809,11 +809,75 @@ def run_ecdi_2d_theta(config: ECDIConfig, *, backend: Literal["auto", "cpu", "cu
     )
 
 
+def scan_ecdi_axial_profile(
+    field_map: MagneticFieldMap,
+    *,
+    z_windows_m: tuple[tuple[float, float], ...],
+    r_sample_m: float,
+    ez_profile_v_per_m: tuple[float, ...] | float = 3.5e4,
+    density_profile_per_m3: tuple[float, ...] | float = 2.0e17,
+    te_profile_ev: tuple[float, ...] | float = 6.0,
+    ly_m: float = 5.0e-3,
+    nz: int = 8,
+    ny: int = 128,
+    dt_s: float = 1.0e-11,
+    steps: int = 12_000,
+    particles_per_cell: int = 48,
+    backend: Literal["auto", "cpu", "cuda"] = "auto",
+    min_alpha: float = 1.0e-4,
+    max_alpha: float = 0.5,
+    model: str = ANOMALOUS_MODEL_ROTATION,
+    seed: int = 0,
+) -> tuple[list[ECDIResult], AnomalousCollisionConfig]:
+    """Run sequential (z, theta) ECDI simulations across axial CFT stations and return
+    both per-station results and a spatially-resolved ``AnomalousCollisionConfig(alpha_z_profile=...)``.
+    """
+
+    if len(z_windows_m) < 2:
+        raise PIC2DValidationError("scan_ecdi_axial_profile requires at least 2 axial windows")
+    n_win = len(z_windows_m)
+    ez_list = (float(ez_profile_v_per_m),) * n_win if isinstance(ez_profile_v_per_m, (int, float)) else tuple(float(v) for v in ez_profile_v_per_m)
+    ne_list = (float(density_profile_per_m3),) * n_win if isinstance(density_profile_per_m3, (int, float)) else tuple(float(v) for v in density_profile_per_m3)
+    te_list = (float(te_profile_ev),) * n_win if isinstance(te_profile_ev, (int, float)) else tuple(float(v) for v in te_profile_ev)
+    if not (len(ez_list) == len(ne_list) == len(te_list) == n_win):
+        raise PIC2DValidationError("profile lengths must match z_windows_m")
+
+    station_results: list[ECDIResult] = []
+    knots: list[tuple[float, float]] = []
+    for idx, ((z0, z1), ez_v, ne_v, te_v) in enumerate(zip(z_windows_m, ez_list, ne_list, te_list)):
+        cfg = ecdi_config_from_cft_field(
+            field_map,
+            r_sample_m=r_sample_m,
+            z_start_m=z0,
+            z_end_m=z1,
+            ly_m=ly_m,
+            nz=nz,
+            ny=ny,
+            dt_s=dt_s,
+            steps=steps,
+            initial_density_per_m3=ne_v,
+            electron_temperature_ev=te_v,
+            applied_ez_v_per_m=ez_v,
+            periodic_z=True,
+            particles_per_cell=particles_per_cell,
+            seed=seed + idx,
+        )
+        res = run_ecdi_2d_theta(cfg, backend=backend)
+        station_results.append(res)
+        alpha_val = float(np.clip(res.alpha_eff_mean, min_alpha, max_alpha))
+        knots.append((0.5 * (z0 + z1), alpha_val))
+
+    mean_alpha = float(np.clip(np.mean([a for _, a in knots]), min_alpha, max_alpha))
+    an_cfg = AnomalousCollisionConfig(alpha=mean_alpha, model=model, alpha_z_profile=tuple(knots))
+    return station_results, an_cfg
+
+
 __all__ = [
     "ECDIConfig",
     "ECDIResult",
     "ecdi_config_from_cft_field",
     "run_ecdi_2d_theta",
+    "scan_ecdi_axial_profile",
     "solve_poisson_dirichlet_z_periodic_y",
     "solve_poisson_periodic_2d",
 ]

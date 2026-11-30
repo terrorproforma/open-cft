@@ -1265,11 +1265,13 @@ if wp is not None:
         seed_table: wp.array(dtype=wp.int32), counter: wp.array(dtype=wp.int32),
         b_r: wp.array(dtype=F64), b_z: wp.array(dtype=F64), dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
         alpha_dt_e_over_m: F64, stats: wp.array(dtype=F64), tally_slot: int, mass_weight: F64, mode: int,
+        alpha_z: wp.array(dtype=F64), use_alpha_z: int, dt_e_over_m: F64,
     ):
         # v1.4 sensitivity hook: speed-preserving velocity change with probability 1 - exp(-alpha omega_ce dt) at
         # the particle's |B| (same map as the CPU reference).  mode 0 = isotropic redirect (v1.4, also randomises
         # v_parallel); mode 1 = v2.1.0 rotation of the perpendicular velocity about B by a uniform random angle
         # (Brandt et al. 2016: v_parallel and |v| unchanged, gyro-centre shifted).
+        # Optional spatially-resolved axial profile alpha(z) (use_alpha_z=1) sampled from Pillar 3 ECDI scans.
         p = wp.tid()
         hit = F64(0.0)
         dpz = F64(0.0)
@@ -1292,7 +1294,11 @@ if wp is not None:
             w11 = s * t
             bx = w00 * b_r[n00] + w10 * b_r[n00 + stride] + w01 * b_r[n00 + 1] + w11 * b_r[n00 + stride + 1]
             bz = w00 * b_z[n00] + w10 * b_z[n00 + stride] + w01 * b_z[n00 + 1] + w11 * b_z[n00 + stride + 1]
-            probability = F64(1.0) - wp.exp(-alpha_dt_e_over_m * wp.sqrt(bx * bx + bz * bz))
+            rate_coeff = alpha_dt_e_over_m
+            if use_alpha_z != 0:
+                alpha_local = (F64(1.0) - t) * alpha_z[j] + t * alpha_z[j + 1]
+                rate_coeff = alpha_local * dt_e_over_m
+            probability = F64(1.0) - wp.exp(-rate_coeff * wp.sqrt(bx * bx + bz * bz))
             seed = seed_table[SEED_STREAMS * counter[0] + 2]
             state = wp.rand_init(seed, p)
             u0 = F64(wp.randf(state))
@@ -1881,6 +1887,11 @@ class WarpBackend:
         self.code_z = i32(code_z)
         self.b_r = f64(field.b_r_t)
         self.b_z = f64(field.b_z_t)
+        self.anomalous_use_z = bool(config.anomalous is not None and config.anomalous.has_z_profile)
+        if self.anomalous_use_z and config.anomalous is not None:
+            self.anomalous_alpha_z = f64(np.asarray(config.anomalous.alpha_at_z(grid.z_m), dtype=np.float64))
+        else:
+            self.anomalous_alpha_z = wp.zeros(1, dtype=wp.float64, device=dev)
         self.plasma_cell = i32(masks.plasma_cell)
         self.plasma_node = i32(masks.plasma_node)
         self.top_cell = i32(masks.top_plasma_cell)
@@ -2685,12 +2696,14 @@ class WarpBackend:
 
         if config.anomalous is not None and e_dim:
             # v1.4 hook: Bohm-type scattering after the push, before the MCC (as the CPU reference)
+            dt_e_over_m = dt * ELEMENTARY_CHARGE_C / ELECTRON_MASS_KG
             wp.launch(
                 bohm_kernel, dim=padded_dim(e_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
                 inputs=[electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, self.slots,
                         self.seed_table, self.step_counter, self.b_r, self.b_z, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                        config.anomalous.alpha * dt * ELEMENTARY_CHARGE_C / ELECTRON_MASS_KG, self.stats, STATS_ANOMALOUS,
-                        ELECTRON_MASS_KG * config.macro_weight, 1 if config.anomalous.rotation else 0],
+                        config.anomalous.alpha * dt_e_over_m, self.stats, STATS_ANOMALOUS,
+                        ELECTRON_MASS_KG * config.macro_weight, 1 if config.anomalous.rotation else 0,
+                        self.anomalous_alpha_z, 1 if self.anomalous_use_z else 0, dt_e_over_m],
                 device=dev,
             )
 

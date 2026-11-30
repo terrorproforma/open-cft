@@ -78,20 +78,47 @@ class AnomalousCollisionConfig:
 
     ``model`` defaults to the v1.4 isotropic redirect so every recorded identity (``to_dict``) is unchanged; the
     v2.1.0 perpendicular-rotation model (Brandt et al. 2016) is selected explicitly and enters ``config_sha256``.
+
+    Optional ``alpha_z_profile`` (sorted ``(z_m, alpha)`` knots, e.g. from a first-principles (z, theta) ECDI scan)
+    replaces the spatially uniform ``alpha`` with a piecewise-linear axial profile ``alpha(z)`` clamped at the ends.
     """
 
     alpha: float
     model: str = ANOMALOUS_MODEL_ISOTROPIC
+    alpha_z_profile: tuple[tuple[float, float], ...] | None = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.alpha) or not 0.0 < self.alpha <= 1.0:
             raise PIC2DValidationError("anomalous alpha must be in (0, 1]")
         if self.model not in ANOMALOUS_MODELS:
             raise PIC2DValidationError(f"anomalous model must be one of {ANOMALOUS_MODELS}, got {self.model!r}")
+        if self.alpha_z_profile is not None:
+            pts = tuple((float(z), float(a)) for z, a in self.alpha_z_profile)
+            if len(pts) < 2:
+                raise PIC2DValidationError("alpha_z_profile requires at least 2 (z_m, alpha) knots")
+            prev_z = -float("inf")
+            for z, a in pts:
+                if not isfinite(z) or z <= prev_z:
+                    raise PIC2DValidationError("alpha_z_profile z_m knots must be finite and strictly increasing")
+                if not isfinite(a) or not 0.0 <= a <= 1.0:
+                    raise PIC2DValidationError("alpha_z_profile alpha values must lie in [0, 1]")
+                prev_z = z
+            object.__setattr__(self, "alpha_z_profile", pts)
 
     @property
     def rotation(self) -> bool:
         return self.model == ANOMALOUS_MODEL_ROTATION
+
+    @property
+    def has_z_profile(self) -> bool:
+        return self.alpha_z_profile is not None
+
+    def alpha_at_z(self, z_m: np.ndarray) -> np.ndarray | float:
+        if self.alpha_z_profile is None:
+            return self.alpha
+        zs = np.array([p[0] for p in self.alpha_z_profile], dtype=np.float64)
+        alphas = np.array([p[1] for p in self.alpha_z_profile], dtype=np.float64)
+        return np.interp(np.asarray(z_m, dtype=np.float64), zs, alphas)
 
     @property
     def diffusion_factor(self) -> float:
@@ -100,14 +127,17 @@ class AnomalousCollisionConfig:
         return self.alpha / (1.0 + self.alpha**2)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"model": self.model, "alpha": self.alpha}
+        record: dict[str, Any] = {"model": self.model, "alpha": self.alpha}
+        if self.alpha_z_profile is not None:
+            record["alpha_z_profile"] = [[z, a] for z, a in self.alpha_z_profile]
+        return record
 
 
-def bohm_collision_probability(alpha: float, b_magnitude_t: np.ndarray | float, dt_s: float) -> np.ndarray:
+def bohm_collision_probability(alpha: float | np.ndarray, b_magnitude_t: np.ndarray | float, dt_s: float) -> np.ndarray:
     """``1 - exp(-alpha omega_ce dt)`` at the local field magnitude (exact Poisson probability)."""
 
     omega_ce = ELEMENTARY_CHARGE_C * np.abs(np.asarray(b_magnitude_t, dtype=np.float64)) / ELECTRON_MASS_KG
-    return -np.expm1(-alpha * omega_ce * dt_s)
+    return -np.expm1(-np.asarray(alpha, dtype=np.float64) * omega_ce * dt_s)
 
 
 def bohm_diffusion_coefficient_m2_per_s(alpha: float, t_e_ev: float, b_t: float) -> float:
@@ -156,7 +186,7 @@ def rotate_about_field(
 
 
 def apply_bohm_scattering(
-    alpha: float, vr: np.ndarray, vt: np.ndarray, vz: np.ndarray, b_magnitude_t: np.ndarray, dt_s: float, rng: np.random.Generator,
+    alpha: float | np.ndarray, vr: np.ndarray, vt: np.ndarray, vz: np.ndarray, b_magnitude_t: np.ndarray, dt_s: float, rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """CPU reference (isotropic model): redirect the electrons selected with the local Bohm probability; returns (vr, vt, vz, count)."""
 
@@ -173,7 +203,7 @@ def apply_bohm_scattering(
 
 
 def apply_bohm_rotation(
-    alpha: float, vr: np.ndarray, vt: np.ndarray, vz: np.ndarray, b_r: np.ndarray, b_z: np.ndarray, dt_s: float, rng: np.random.Generator,
+    alpha: float | np.ndarray, vr: np.ndarray, vt: np.ndarray, vz: np.ndarray, b_r: np.ndarray, b_z: np.ndarray, dt_s: float, rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """CPU reference (perpendicular-rotation model): gyro-phase reset of the electrons selected with the local Bohm probability."""
 
@@ -191,13 +221,14 @@ def apply_bohm_rotation(
 
 def apply_anomalous_scattering(
     config: AnomalousCollisionConfig, vr: np.ndarray, vt: np.ndarray, vz: np.ndarray, b_r: np.ndarray, b_z: np.ndarray, dt_s: float,
-    rng: np.random.Generator,
+    rng: np.random.Generator, *, z_m: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Dispatch on the declared event model (the isotropic path draws exactly as v1.4 did: recorded runs replay bitwise)."""
 
+    alpha_eff: float | np.ndarray = config.alpha_at_z(z_m) if (config.has_z_profile and z_m is not None) else config.alpha
     if config.rotation:
-        return apply_bohm_rotation(config.alpha, vr, vt, vz, b_r, b_z, dt_s, rng)
-    return apply_bohm_scattering(config.alpha, vr, vt, vz, np.hypot(b_r, b_z), dt_s, rng)
+        return apply_bohm_rotation(alpha_eff, vr, vt, vz, b_r, b_z, dt_s, rng)
+    return apply_bohm_scattering(alpha_eff, vr, vt, vz, np.hypot(b_r, b_z), dt_s, rng)
 
 
 # v1.4 scaffold constants kept for reference: the Hall-thruster PIC "usual" BN Vaughan set (Dawson-like maximum,
