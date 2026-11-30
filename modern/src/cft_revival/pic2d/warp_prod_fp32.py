@@ -1,3 +1,4 @@
+# ruff: noqa: SIM102, SIM114
 """Production Mixed-Precision FP32-Compute + Fused Push-Deposit Kernels for ``WarpBackend``.
 
 Exploits Blackwell/Ada/Hopper FP32 throughput (64:1 FP32:FP64 ALU ratio on RTX 5090
@@ -691,14 +692,10 @@ if wp is not None:
             wp.atomic_max(stats, 1, block_speed)
 
 
-__all__ = (
-    [
-        "cast_dynamic_fields_f64_to_f32_kernel",
-        "copy_slot_kernel",
-        "deposit_tail_f64_kernel",
-        "exact_angle_boris_f32",
-        "fused_push_deposit_fp32_prod_kernel",
-    ]
-    if wp is not None
-    else []
-)
+__all__ = [
+    "cast_dynamic_fields_f64_to_f32_kernel",
+    "copy_slot_kernel",
+    "deposit_tail_f64_kernel",
+    "exact_angle_boris_f32",
+    "fused_push_deposit_fp32_prod_kernel",
+]

@@ -2028,6 +2028,7 @@ class WarpBackend:
         step_graph: bool = True,
         fast_atomic_append: bool = False,
         particle_sort_interval: int = 0,
+        use_cuda_smem_deposit: bool = False,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
@@ -2073,6 +2074,12 @@ class WarpBackend:
         self.use_graph = bool(use_graph)
         self.fast_atomic_append = fast_atomic_append
         self.particle_sort_interval = int(particle_sort_interval)
+        self.use_cuda_smem_deposit = bool(use_cuda_smem_deposit)
+        self._smem_depositor: Any = None
+        if self.use_cuda_smem_deposit and dev.is_cuda:
+            from .cuda_smem_deposit import CudaSmemDepositor
+
+            self._smem_depositor = CudaSmemDepositor(dev)
         self._fast_append = None
         if self.fast_atomic_append or self.particle_sort_interval > 0:
             from .warp_fast_append import WarpFastAppendState
@@ -2752,7 +2759,21 @@ class WarpBackend:
             accumulator.zero_()
             if dim:
                 has_q = slot == 1 and getattr(self, "_has_ion_charge_states", False) and species.charge_state is not None
-                if self.shape_order == 2:
+                if self._smem_depositor is not None and not self.weighted_particles and not has_q:
+                    if self.shape_order == 2:
+                        self._smem_depositor.deposit_tsc(
+                            species.r, species.z, species.alive_flags, self.slots, slot,
+                            grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                            self.tsc_fold_map, accumulator, dim,
+                        )
+                    else:
+                        self._smem_depositor.deposit_cic(
+                            species.r, species.z, species.alive_flags, self.slots, slot,
+                            grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                            accumulator, dim,
+                            prefer_smem_tile=(self.particle_sort_interval == 0),
+                        )
+                elif self.shape_order == 2:
                     if self.weighted_particles:
                         wp.launch(deposit_tsc_fixed_w_kernel, dim=dim,
                                   inputs=[species.r, species.z, species.alive_flags, species.charge_state, species.weight_mult,
