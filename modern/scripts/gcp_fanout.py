@@ -127,11 +127,13 @@ def package_and_upload_code() -> tuple[str, str]:
     bundle_name = f"opencft_{sha}_{ts}.tar.gz"
     gcs_uri = f"gs://{GCS_BUCKET}/code/{bundle_name}"
     include_paths = [
+        "modern/pyproject.toml",
         "modern/src",
+        "modern/spec",
+        "modern/config",
         "modern/scripts",
         "modern/experiments/__init__.py",
         "modern/experiments/pic2d_external_validation_v0",
-        "modern/configs",
         "modern/data",
     ]
     exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints"}
