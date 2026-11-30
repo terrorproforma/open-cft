@@ -265,6 +265,8 @@ class PIC2DConfig:
     # Impact #6: Opt-in conservative variable-weight N-to-2 merging & 1-to-2 splitting (None or interval=0 leaves legacy untouched).
     resampling: Any = None
     resampling_interval_steps: int = 0
+    # Impact #3: Opt-in mixed-precision FP32 compute + fused push-deposit (None or enabled=False leaves legacy untouched).
+    mixed_precision: Any = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -311,6 +313,11 @@ class PIC2DConfig:
 
             if not isinstance(self.resampling, ResamplingConfig):
                 raise PIC2DValidationError("resampling must be a ResamplingConfig")
+        if self.mixed_precision is not None:
+            from .warp_mixed_precision import MixedPrecisionConfig
+
+            if not isinstance(self.mixed_precision, MixedPrecisionConfig):
+                raise PIC2DValidationError("mixed_precision must be a MixedPrecisionConfig")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -366,7 +373,8 @@ class PIC2DConfig:
           | ({} if not self.xe2_active else {"xe2": self.xe2.to_dict()}) \
           | ({} if not self.dielectric_active else {"dielectric": self.dielectric.to_dict()}) \
           | ({} if not self.field_scheme_active else {"field_scheme": self.field_scheme.to_dict()}) \
-          | ({} if not self.resampling_active else {"resampling": self.resampling.to_dict(), "resampling_interval_steps": self.resampling_interval_steps})  # type: ignore[union-attr]
+          | ({} if not self.resampling_active else {"resampling": self.resampling.to_dict(), "resampling_interval_steps": self.resampling_interval_steps}) \
+          | ({} if not self.mixed_precision_active else {"mixed_precision": self.mixed_precision.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -454,6 +462,12 @@ class PIC2DConfig:
         """Impact #6: conservative N-to-2 merging & 1-to-2 splitting is enabled."""
 
         return self.resampling is not None and self.resampling_interval_steps > 0
+
+    @property
+    def mixed_precision_active(self) -> bool:
+        """Impact #3: mixed-precision FP32 compute + fused push-deposit is enabled."""
+
+        return self.mixed_precision is not None and bool(self.mixed_precision.enabled)
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""

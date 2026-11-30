@@ -2088,6 +2088,8 @@ class WarpBackend:
         self.resampling_active = bool(config.resampling_active)
         self.weighted_particles = self.resampling_active
         self._last_resample_step = 0
+        self.mixed_precision_active = bool(config.mixed_precision_active)
+        self._e_predeposited = False
         self.shape_order = int(config.shape_order)
         self.pusher_mode_int = (
             1 if config.pusher_mode == "exact_angle" else (2 if config.pusher_mode == "subcycled" else 0)
@@ -2174,6 +2176,17 @@ class WarpBackend:
         self.code_z = i32(code_z)
         self.b_r = f64(field.b_r_t)
         self.b_z = f64(field.b_z_t)
+        if self.mixed_precision_active:
+            f32 = lambda a: wp.array(np.ascontiguousarray(a, dtype=np.float32).ravel(), dtype=wp.float32, device=dev)  # noqa: E731
+            self.b_r_f32 = f32(field.b_r_t)
+            self.b_z_f32 = f32(field.b_z_t)
+            self.phi_f32 = wp.zeros(self.node_count, dtype=wp.float32, device=dev)
+            self.e_r_f32 = wp.zeros(self.node_count, dtype=wp.float32, device=dev)
+            self.e_z_f32 = wp.zeros(self.node_count, dtype=wp.float32, device=dev)
+            self._e_push_slots = wp.zeros(1, dtype=wp.int32, device=dev)
+        else:
+            self.b_r_f32 = self.b_z_f32 = self.phi_f32 = self.e_r_f32 = self.e_z_f32 = None
+            self._e_push_slots = None
         self.anomalous_use_z = bool(config.anomalous is not None and config.anomalous.has_z_profile)
         if self.anomalous_use_z and config.anomalous is not None:
             self.anomalous_alpha_z = f64(np.asarray(config.anomalous.alpha_at_z(grid.z_m), dtype=np.float64))
@@ -2341,6 +2354,7 @@ class WarpBackend:
         self.steps_since_sync = 0
         self.injected_since_sync = 0
         self.ions_dirty = True
+        self._e_predeposited = False
         self.last_iterations = 0
         self.last_tally: StepTally | None = None
         # Optional phase profiler: when ``profile`` is a dict, every phase boundary
@@ -2644,6 +2658,7 @@ class WarpBackend:
         self.steps_since_sync = 0
         self.injected_since_sync = 0
         self.ions_dirty = True
+        self._e_predeposited = False
         self._begin_interval()
         self._reserve_capacity()
 
@@ -2781,6 +2796,7 @@ class WarpBackend:
         ions = self.species["i"]
         ion_step = (step_index + 1) % config.ion_subcycle == 0
         redo_ions = self.ions_dirty or ((self.shape_order == 2 or self.weighted_particles) and (self.mcc is not None or self.multispecies is not None))
+        redo_e = not self._e_predeposited
         n_bound = electrons.bound
         # v2.0.5: electron moments every K-th accumulated step (K = 1: every step, the v1.4-v2.0.4 behaviour);
         # the phase is anchored on the window's accumulated-step count, so a window reset restarts it
@@ -2791,15 +2807,16 @@ class WarpBackend:
         sort_step = self.particle_sort_interval > 0 and (step_index + 1) % self.particle_sort_interval == 0
 
         if self.step_graph:
-            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step)
+            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
-                              neutral_step=neutral_step, sort_step=sort_step)
+                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
 
         # host bookkeeping: no device reads; the bounds are upper limits on the slots in use
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
+        self._e_predeposited = self.mixed_precision_active
         if self.mcc is not None and n_bound:
             births = birth_bound(n_bound, self.probability)
             electrons.bound = min(electrons.bound + births, electrons.capacity)
@@ -2827,12 +2844,12 @@ class WarpBackend:
         return None
 
     def _step_graph_launch(self, ion_step: bool, redo_ions: bool, accumulate: bool, moments: bool, coulomb_step: bool = False,
-                           neutral_step: bool = False, sort_step: bool = False) -> None:
+                           neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True) -> None:
         """Replay (capturing on first use) the CUDA graph of this step variant for the current particle arrays."""
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
@@ -2869,11 +2886,16 @@ class WarpBackend:
                     from . import magnetized_pusher
 
                     wp.load_module(module=magnetized_pusher, device=self.device)
+                if self.mixed_precision_active:
+                    from . import warp_mixed_precision, warp_prod_fp32
+
+                    wp.load_module(module=warp_mixed_precision, device=self.device)
+                    wp.load_module(module=warp_prod_fp32, device=self.device)
             profile, self.profile = self.profile, None
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
                     self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=True, coulomb_step=coulomb_step,
-                                      neutral_step=neutral_step, sort_step=sort_step)
+                                      neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e)
             finally:
                 self.profile = profile
             graph = capture.graph
@@ -2884,7 +2906,7 @@ class WarpBackend:
         self._mark("graph-step")
 
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
-                     coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False) -> None:
+                     coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True) -> None:
         """Issue every device operation of one step.
 
         With ``fixed_shape`` the launch dimensions are the array capacities and nothing
@@ -2911,7 +2933,7 @@ class WarpBackend:
             moments = bool(accumulate)
 
         self._mark("other")
-        self._deposit(electrons, 0, self.acc_e, self.q_e, self.electron.charge_c * config.macro_weight, dim=e_dim)
+        self._deposit(electrons, 0, self.acc_e, self.q_e, self.electron.charge_c * config.macro_weight, redo=redo_e, dim=e_dim)
         # Ions are frozen between subcycle pushes; births are added incrementally
         # (exact integer accumulation), so a full redeposit is only needed after a push.
         self._deposit(ions, 1, self.acc_i, self.q_i, self.ion.charge_c * config.macro_weight, redo=redo_ions, dim=i_dim)
@@ -3007,16 +3029,37 @@ class WarpBackend:
         if self.spatial_on and config.neutrals_spatial.wall_recycling:   # type: ignore[union-attr]
             # integer units of W / 2**20 (exact, order-independent accumulation)
             recycle_units = int(round(config.neutrals_spatial.recombination_coefficient * SINK_FIXED_POINT))   # type: ignore[union-attr]
+        if self.mixed_precision_active:
+            from .warp_prod_fp32 import (
+                cast_dynamic_fields_f64_to_f32_kernel,
+                copy_slot_kernel,
+                fused_push_deposit_fp32_prod_kernel,
+            )
+
+            wp.launch(
+                cast_dynamic_fields_f64_to_f32_kernel,
+                dim=self.node_count,
+                inputs=[self.phi, self.e_r, self.e_z, self.phi_f32, self.e_r_f32, self.e_z_f32],
+                device=dev,
+            )
+            # Zero electron charge accumulator so surviving electrons fuse next-step deposit right inside push!
+            self.acc_e.zero_()
+            wp.launch(copy_slot_kernel, dim=1, inputs=[self.slots, 0, self._e_push_slots], device=dev)
         for slot, (species, particles, dim) in enumerate(((self.electron, electrons, e_dim), (self.ion, ions, i_dim))):
             is_electron = slot == 0
             if dim == 0 or (not is_electron and not ion_step):
                 continue
             species_dt = dt if is_electron else dt * config.ion_subcycle
-            wp.launch(
-                push_kernel, dim=padded_dim(dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
-                inputs=[particles.r, particles.z, particles.vr, particles.vt, particles.vz, particles.alive_flags, particles.charge_state,
-                        self.e_r, self.e_z, self.b_r, self.b_z, grid.dr_m, grid.dz_m, geometry.z_min_m, geometry.domain_z_max_m,
-                        self.nr, self.nz, self.plasma_cell, self.top_cell, self.plasma_node, self.slots, slot,
+            if self.mixed_precision_active:
+                wp.launch(
+                    fused_push_deposit_fp32_prod_kernel,
+                    dim=padded_dim(dim, PARTICLE_BLOCK),
+                    block_dim=PARTICLE_BLOCK,
+                    inputs=[
+                        particles.r, particles.z, particles.vr, particles.vt, particles.vz, particles.alive_flags, particles.charge_state,
+                        self.e_r_f32, self.e_z_f32, self.b_r_f32, self.b_z_f32,
+                        wp.float32(grid.dr_m), wp.float32(grid.dz_m), wp.float32(geometry.z_min_m), wp.float32(geometry.domain_z_max_m),
+                        self.nr, self.nz, self.plasma_cell, self.plasma_node, self.slots, slot,
                         species.charge_c, species.mass_kg, species.macro_weight, species_dt, FIXED_POINT_SCALE,
                         wp.int64(1 if species.charge_c > 0 else -1), self.acc_wall,
                         self.stats, STATS_E_COUNTS if is_electron else STATS_I_COUNTS,
@@ -3024,18 +3067,46 @@ class WarpBackend:
                         self.d_wall_e if is_electron else self.d_wall_i,
                         self.d_wall_e_energy if is_electron else self.d_wall_i_energy,
                         self.d_exit_e if is_electron else self.d_exit_i,
-                        1 if self.has_plume else 0, geometry.z_max_m, geometry.max_radius_m, geometry.exit_radius_m,
+                        1 if self.has_plume else 0, wp.float32(geometry.z_max_m), wp.float32(geometry.max_radius_m), wp.float32(geometry.exit_radius_m),
                         STATS_E_PZ if is_electron else STATS_I_PZ, STATS_BODY_FACE_E if is_electron else STATS_BODY_FACE_I,
                         0 if is_electron else 1, self.d_side_e if is_electron else self.d_side_i, self.d_theta_i, self.d_iedf_i,
                         IEDF_BINS / self.iedf_max_ev, THETA_BINS / 90.0,
                         self.see_hit_e if is_electron else self.see_hit_i,
                         recycle_cell, 0 if is_electron else recycle_units,
-                        self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
+                        self.phi_f32, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
                         self.tsc_fold_map, self.shape_order,
-                        self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps,
-                        particles.weight_mult, 1 if self.weighted_particles else 0],
-                device=dev,
-            )
+                        self.pusher_mode_int, wp.float32(self.max_sub_omega_ce_dt), self.max_substeps,
+                        particles.weight_mult, 1 if self.weighted_particles else 0,
+                        1 if is_electron else 0, self.acc_e,
+                        STATS_PZ_IMPULSE, STATS_PZ_ELECTRIC,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    push_kernel, dim=padded_dim(dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
+                    inputs=[particles.r, particles.z, particles.vr, particles.vt, particles.vz, particles.alive_flags, particles.charge_state,
+                            self.e_r, self.e_z, self.b_r, self.b_z, grid.dr_m, grid.dz_m, geometry.z_min_m, geometry.domain_z_max_m,
+                            self.nr, self.nz, self.plasma_cell, self.top_cell, self.plasma_node, self.slots, slot,
+                            species.charge_c, species.mass_kg, species.macro_weight, species_dt, FIXED_POINT_SCALE,
+                            wp.int64(1 if species.charge_c > 0 else -1), self.acc_wall,
+                            self.stats, STATS_E_COUNTS if is_electron else STATS_I_COUNTS,
+                            STATS_E_ENERGY if is_electron else STATS_I_ENERGY, 1 if accumulate else 0,
+                            self.d_wall_e if is_electron else self.d_wall_i,
+                            self.d_wall_e_energy if is_electron else self.d_wall_i_energy,
+                            self.d_exit_e if is_electron else self.d_exit_i,
+                            1 if self.has_plume else 0, geometry.z_max_m, geometry.max_radius_m, geometry.exit_radius_m,
+                            STATS_E_PZ if is_electron else STATS_I_PZ, STATS_BODY_FACE_E if is_electron else STATS_BODY_FACE_I,
+                            0 if is_electron else 1, self.d_side_e if is_electron else self.d_side_i, self.d_theta_i, self.d_iedf_i,
+                            IEDF_BINS / self.iedf_max_ev, THETA_BINS / 90.0,
+                            self.see_hit_e if is_electron else self.see_hit_i,
+                            recycle_cell, 0 if is_electron else recycle_units,
+                            self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
+                            self.tsc_fold_map, self.shape_order,
+                            self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps,
+                            particles.weight_mult, 1 if self.weighted_particles else 0],
+                    device=dev,
+                )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
                   inputs=[self.acc_wall, ELEMENTARY_CHARGE_C * config.macro_weight / FIXED_POINT_SCALE, self.surface], device=dev)
         self._mark("push")
@@ -3184,6 +3255,28 @@ class WarpBackend:
             wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
                       inputs=[self.acc_wall, ELEMENTARY_CHARGE_C * config.macro_weight / FIXED_POINT_SCALE, self.surface], device=dev)
             self._mark("see")
+        if self.mixed_precision_active and (self.mcc is not None or self.multispecies is not None or self.emission_enabled or self.see_active):
+            from .warp_prod_fp32 import deposit_tail_f64_kernel
+
+            tail_bound = electrons.capacity if fixed_shape else (
+                (birth_bound(e_dim, self.probability) if self.mcc is not None and e_dim else 0)
+                + (3 * birth_bound(e_dim, self.multispecies.direct_probability) + max(64, i_dim // 50) if self.multispecies is not None else 0)
+                + (self.max_inject_per_step if self.emission_enabled else 0)
+                + (see_birth_bound(e_dim) if self.see_active else 0)
+            )
+            tail_dim = min(max(tail_bound, 1), max(electrons.capacity, 1))
+            wp.launch(
+                deposit_tail_f64_kernel,
+                dim=tail_dim,
+                inputs=[
+                    electrons.r, electrons.z, electrons.alive_flags, electrons.charge_state,
+                    electrons.weight_mult, 1 if self.weighted_particles else 0,
+                    self._e_push_slots, self.slots, 0,
+                    grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                    FIXED_POINT_SCALE, self.tsc_fold_map, self.shape_order, self.acc_e,
+                ],
+                device=dev,
+            )
         if neutral_step:
             # v2.5.0: the neutral sub-step (deplete by the booked sinks -> spawn -> free flight -> publish), last in the step
             # (as the CPU reference), seed column 5 of the seed table
@@ -3403,6 +3496,7 @@ class WarpBackend:
                 electrons = self.species["e"]
                 ions = self.species["i"]
                 self.ions_dirty = True
+                self._e_predeposited = False
             self._set_slots(electrons.alive, ions.alive)
             if self.spatial_on:
                 self.neutral_model.compact()
