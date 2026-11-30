@@ -1,0 +1,122 @@
+{
+  "stations": [
+    {
+      "zone": "Anode / C1",
+      "z_mid_mm": 2.65,
+      "b_r_rms_mT": 201.65,
+      "ez_kv_m": 15.0,
+      "v_eb_km_s": 74.4,
+      "peak_ey_kv_m": 32.14,
+      "alpha_friction": 0.00226,
+      "alpha_mobility": 0.00032,
+      "lambda_mm": 5.0,
+      "wall_s": 5.72
+    },
+    {
+      "zone": "Mid-Bore",
+      "z_mid_mm": 5.5,
+      "b_r_rms_mT": 70.22,
+      "ez_kv_m": 15.0,
+      "v_eb_km_s": 213.6,
+      "peak_ey_kv_m": 14.77,
+      "alpha_friction": 0.00047,
+      "alpha_mobility": 0.00065,
+      "lambda_mm": 2.5,
+      "wall_s": 5.43
+    },
+    {
+      "zone": "Cusp C2",
+      "z_mid_mm": 8.4,
+      "b_r_rms_mT": 201.57,
+      "ez_kv_m": 25.0,
+      "v_eb_km_s": 124.0,
+      "peak_ey_kv_m": 35.97,
+      "alpha_friction": 0.00049,
+      "alpha_mobility": 0.0,
+      "lambda_mm": 5.0,
+      "wall_s": 5.84
+    },
+    {
+      "zone": "Exit Throat",
+      "z_mid_mm": 12.15,
+      "b_r_rms_mT": 62.13,
+      "ez_kv_m": 40.0,
+      "v_eb_km_s": 643.8,
+      "peak_ey_kv_m": 19.25,
+      "alpha_friction": 0.00128,
+      "alpha_mobility": 0.00166,
+      "lambda_mm": 1.25,
+      "wall_s": 5.68
+    },
+    {
+      "zone": "Exit Lip",
+      "z_mid_mm": 14.65,
+      "b_r_rms_mT": 79.05,
+      "ez_kv_m": 80.0,
+      "v_eb_km_s": 1012.0,
+      "peak_ey_kv_m": 31.56,
+      "alpha_friction": 0.00192,
+      "alpha_mobility": 0.00192,
+      "lambda_mm": 5.0,
+      "wall_s": 5.67
+    },
+    {
+      "zone": "Mag Null",
+      "z_mid_mm": 16.35,
+      "b_r_rms_mT": 27.27,
+      "ez_kv_m": 70.0,
+      "v_eb_km_s": 2566.7,
+      "peak_ey_kv_m": 33.34,
+      "alpha_friction": 0.00125,
+      "alpha_mobility": 0.00131,
+      "lambda_mm": 2.5,
+      "wall_s": 5.87
+    },
+    {
+      "zone": "Near Plume",
+      "z_mid_mm": 18.35,
+      "b_r_rms_mT": 6.06,
+      "ez_kv_m": 25.0,
+      "v_eb_km_s": 4125.5,
+      "peak_ey_kv_m": 36.5,
+      "alpha_friction": 0.00879,
+      "alpha_mobility": 0.00887,
+      "lambda_mm": 1.67,
+      "wall_s": 6.07
+    }
+  ],
+  "anomalous_config": {
+    "model": "bohm_perpendicular_rotation",
+    "alpha": 0.002349396089556766,
+    "alpha_z_profile": [
+      [
+        0.00265,
+        0.002256321703181908
+      ],
+      [
+        0.0055,
+        0.00046930760050348133
+      ],
+      [
+        0.0084,
+        0.0004873288999241289
+      ],
+      [
+        0.012150000000000001,
+        0.0012794502641271777
+      ],
+      [
+        0.01465,
+        0.0019165230650116441
+      ],
+      [
+        0.01635,
+        0.001249877692497524
+      ],
+      [
+        0.018349999999999998,
+        0.0087869634016515
+      ]
+    ]
+  }
+}
