@@ -252,11 +252,13 @@ def _compute_snapshot_and_metrics(
 
     ions = state.ions
     q_arr = np.ones(ions.count, dtype=np.int32) if ions.charge_state is None else ions.charge_state
-    n_xe1 = int(np.sum(q_arr == 1))
-    n_xe2 = int(np.sum(q_arr == 2))
-    n_xe3 = int(np.sum(q_arr >= 3))
-    n_i_live = max(ions.count, 1)
-    mean_q = float(np.mean(q_arr)) if ions.count > 0 else 1.0
+    w_i = np.ones(ions.count, dtype=np.float64) if ions.weight_mult is None else np.asarray(ions.weight_mult, dtype=np.float64)
+    n_xe1 = int(round(float(np.sum(w_i[q_arr == 1]))))
+    n_xe2 = int(round(float(np.sum(w_i[q_arr == 2]))))
+    n_xe3 = int(round(float(np.sum(w_i[q_arr >= 3]))))
+    w_i_sum = float(np.sum(w_i))
+    n_i_live = max(w_i_sum, 1.0)
+    mean_q = float(np.sum(q_arr * w_i) / w_i_sum) if w_i_sum > 0.0 else 1.0
 
     # 2D per-species density maps (n_xe1, n_xe2, n_xe3) directly from live GPU ion coordinates!
     nr, nz = grid.cell_shape
@@ -269,7 +271,7 @@ def _compute_snapshot_and_metrics(
         for qv in (1, 2, 3):
             m = (q_arr == qv) if qv < 3 else (q_arr >= 3)
             if np.any(m):
-                np.add.at(n_sp[qv], (ir_c[m], iz_c[m]), macro_weight)
+                np.add.at(n_sp[qv], (ir_c[m], iz_c[m]), macro_weight * w_i[m])
                 n_sp[qv] /= np.maximum(cell_vol, 1e-30)
 
     # Pad cell-centered species densities to node shape for uniform viewer indexing
@@ -354,9 +356,10 @@ def _compute_snapshot_and_metrics(
         m = in_slab & ((q_arr == qv) if qv < 3 else (q_arr >= 3))
         if np.any(m):
             vz_m = ions.vz_m_per_s[m]
-            # Axial momentum flux integral over slab dz: (m W / dz) * sum(vz^2)
-            thrust_slab_sp[qv] = float(XENON_MASS_KG * macro_weight / slab_dz * np.sum(vz_m * vz_m))
-            curr_slab_sp[qv] = float(qv * ELEMENTARY_CHARGE_C * macro_weight / slab_dz * np.sum(vz_m))
+            wm = w_i[m]
+            # Axial momentum flux integral over slab dz: (m W / dz) * sum(w_i * vz^2)
+            thrust_slab_sp[qv] = float(XENON_MASS_KG * macro_weight / slab_dz * np.sum(wm * vz_m * vz_m))
+            curr_slab_sp[qv] = float(qv * ELEMENTARY_CHARGE_C * macro_weight / slab_dz * np.sum(wm * vz_m))
     thrust_slab_n = sum(thrust_slab_sp.values())
     thrust_n = thrust_boundary_n if d_exit_i >= 50 else max(thrust_boundary_n, thrust_slab_n)
     i_beam_a = sum(curr_slab_sp.values())
@@ -367,7 +370,7 @@ def _compute_snapshot_and_metrics(
 
     # Live GPU species exit speed distributions (plume ions past exit + 20% plume length)
     plume_m = (ions.z_m > geom.z_max_m + 0.22 * z_plume_len) & (ions.vz_m_per_s > 0.0)
-    beam_isp_s = float(np.mean(ions.vz_m_per_s[plume_m]) / G0) if np.any(plume_m) else 0.0
+    beam_isp_s = float(np.sum(w_i[plume_m] * ions.vz_m_per_s[plume_m]) / max(float(np.sum(w_i[plume_m])), 1e-30) / G0) if np.any(plume_m) else 0.0
     sp_vel = {}
     for qv in (1, 2, 3):
         m = plume_m & ((q_arr == qv) if qv < 3 else (q_arr >= 3))
@@ -391,7 +394,7 @@ def _compute_snapshot_and_metrics(
     div90_deg = 0.0
     if np.any(plume_m):
         pm_ang = np.degrees(np.arctan2(np.hypot(ions.vr_m_per_s[plume_m], ions.vt_m_per_s[plume_m]), np.maximum(ions.vz_m_per_s[plume_m], 1e-30)))
-        pm_w = q_arr[plume_m].astype(np.float64) * ions.vz_m_per_s[plume_m]
+        pm_w = w_i[plume_m] * q_arr[plume_m].astype(np.float64) * ions.vz_m_per_s[plume_m]
         order = np.argsort(pm_ang)
         cdf = np.cumsum(pm_w[order]) / max(float(np.sum(pm_w)), 1e-30)
         idx90 = int(np.searchsorted(cdf, 0.90))
