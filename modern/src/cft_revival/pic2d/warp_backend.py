@@ -710,19 +710,49 @@ if wp is not None:
             q_int = wp.max(charge_state[p], 1)
             q_eff = charge * F64(q_int)
             q_sign_eff = charge_sign * wp.int64(q_int)
-            v = relativistic_boris(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
-            x_new = rp + v[0] * dt
-            y_new = v[1] * dt
-            r_new = wp.sqrt(x_new * x_new + y_new * y_new)
-            cos_a = F64(1.0)
-            sin_a = F64(0.0)
-            if r_new > F64(0.0):
-                cos_a = x_new / r_new
-                sin_a = y_new / r_new
-            vr_new = v[0] * cos_a + v[1] * sin_a
-            vt_new = -v[0] * sin_a + v[1] * cos_a
-            vz_new = v[2]
-            z_new = zp + vz_new * dt
+            if ec_gather == 2:
+                # Exact implicit-midpoint ECsim electron advance (Lapenta 2017):
+                # v_bar = alpha_p * (v^n + (q*dt / 2m) * E^{n+theta}),
+                # v^{n+1} = 2*v_bar - v^n, position advances with exact midpoint v_bar * dt.
+                hk = q_eff * dt / (F64(2.0) * mass)
+                br_b = hk * bx
+                bz_b = hk * bz
+                inv_d = F64(1.0) / (F64(1.0) + br_b * br_b + bz_b * bz_b)
+                ux = vx0 + hk * ex
+                uy = vy0
+                uz = vz0 + hk * ez
+                vbar_r = ((F64(1.0) + br_b * br_b) * ux + bz_b * uy + (br_b * bz_b) * uz) * inv_d
+                vbar_t = (-bz_b * ux + uy + br_b * uz) * inv_d
+                vbar_z = ((br_b * bz_b) * ux - br_b * uy + (F64(1.0) + bz_b * bz_b) * uz) * inv_d
+                vx_n1 = F64(2.0) * vbar_r - vx0
+                vy_n1 = F64(2.0) * vbar_t - vy0
+                vz_n1 = F64(2.0) * vbar_z - vz0
+                x_new = rp + vbar_r * dt
+                y_new = vbar_t * dt
+                r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+                cos_a = F64(1.0)
+                sin_a = F64(0.0)
+                if r_new > F64(0.0):
+                    cos_a = x_new / r_new
+                    sin_a = y_new / r_new
+                vr_new = vx_n1 * cos_a + vy_n1 * sin_a
+                vt_new = -vx_n1 * sin_a + vy_n1 * cos_a
+                vz_new = vz_n1
+                z_new = zp + vbar_z * dt
+            else:
+                v = relativistic_boris(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
+                x_new = rp + v[0] * dt
+                y_new = v[1] * dt
+                r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+                cos_a = F64(1.0)
+                sin_a = F64(0.0)
+                if r_new > F64(0.0):
+                    cos_a = x_new / r_new
+                    sin_a = y_new / r_new
+                vr_new = v[0] * cos_a + v[1] * sin_a
+                vt_new = -v[0] * sin_a + v[1] * cos_a
+                vz_new = v[2]
+                z_new = zp + vz_new * dt
             k_after = kinetic_energy(vr_new, vt_new, vz_new, mass_weight)
             work = k_after - k_before
             speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new
@@ -1883,11 +1913,38 @@ class WarpBackend:
             )
         self.ec_gather_active = bool(config.ec_gather_active)
         self.ecsim_active = bool(config.ecsim_active)
+        self.exact_ecsim_active = bool(config.exact_ecsim_active)
         self.ecsim_chi_scale = (
             float(config.field_scheme.semi_implicit_c) * (config.dt_s**2) * ELEMENTARY_CHARGE_C / (8.8541878128e-12 * ELECTRON_MASS_KG)
             if self.ecsim_active and config.field_scheme is not None else 0.0
         )
-        if self.ecsim_active:
+        self.prod_ecsim: Any = None
+        if self.exact_ecsim_active:
+            assert config.field_scheme is not None
+            from .warp_ecsim_step import WarpProductionECsim
+
+            self.prod_ecsim = WarpProductionECsim(
+                masks,
+                config.potentials,
+                config.poisson,
+                dev,
+                exact_ecsim=True,
+                implicit_theta=config.field_scheme.implicit_theta,
+                use_mass_matrix=(config.field_scheme.ecsim_solver == "mass-matrix"),
+                use_graph=use_graph,
+            )
+        elif self.ecsim_active and config.field_scheme is not None and config.field_scheme.ecsim_solver == "mg":
+            from .warp_ecsim_step import WarpProductionECsim
+
+            self.prod_ecsim = WarpProductionECsim(
+                masks,
+                config.potentials,
+                config.poisson,
+                dev,
+                exact_ecsim=False,
+                use_graph=use_graph,
+            )
+        elif self.ecsim_active:
             self.gpu_poisson = WarpPoisson(masks, config.potentials, config.poisson, dev, use_graph=use_graph, ecsim=True)
         elif config.poisson.method == "pcg":
             self.gpu_poisson = WarpPoisson(masks, config.potentials, config.poisson, dev, use_graph=use_graph)
@@ -2314,7 +2371,12 @@ class WarpBackend:
         wp.copy(self.phi, wp.array(state.phi_v.ravel(), dtype=wp.float64, device=self.device))
         if self.device_direct is not None and self.device_direct.bound_inputs is None:
             self.device_direct.bind(self.q_e, self.q_i, self.surface, self.phi)
-        if self.gpu_poisson is not None:
+        if self.prod_ecsim is not None:
+            x = state.phi_v.copy()
+            x[~self.masks.unknown_node] = 0.0
+            wp.copy(self.prod_ecsim.mg.d_x, wp.array(x.ravel(), dtype=wp.float64, device=self.device))
+            self.prod_ecsim._has_warm_start = bool(np.any(x != 0.0))
+        elif self.gpu_poisson is not None:
             x = state.phi_v.copy()
             x[~self.masks.unknown_node] = 0.0
             wp.copy(self.gpu_poisson.x, wp.array(x.ravel(), dtype=wp.float64, device=self.device))
@@ -2616,7 +2678,31 @@ class WarpBackend:
             else:
                 window_branch()
                 self._mark("window")
-        if self.gpu_poisson is not None:
+        if self.prod_ecsim is not None:
+            if fixed_shape:
+                raise PIC2DValidationError("the ECsim MG field solve has a convergence loop and cannot be step-graph-captured")
+            if self.exact_ecsim_active:
+                iterations, _, _ = self.prod_ecsim.solve_exact_ecsim(
+                    electrons,
+                    self.slots,
+                    e_dim,
+                    self.b_r,
+                    self.b_z,
+                    self.q_e,
+                    self.q_i,
+                    self.ratio,
+                    self.surface,
+                    self.electron.charge_c,
+                    self.electron.mass_kg,
+                    self.electron.macro_weight,
+                    dt,
+                    self.phi,
+                )
+            else:
+                iterations, _, _ = self.prod_ecsim.solve_modified_mg(
+                    self.q_e, self.q_i, self.ratio, self.surface, self.ecsim_chi_scale, self.phi
+                )
+        elif self.gpu_poisson is not None:
             if fixed_shape:
                 raise PIC2DValidationError("the PCG field solve has a host convergence loop and cannot be graph-captured")
             if self.ecsim_active:
@@ -2681,7 +2767,7 @@ class WarpBackend:
                         IEDF_BINS / self.iedf_max_ev, THETA_BINS / 90.0,
                         self.see_hit_e if is_electron else self.see_hit_i,
                         recycle_cell, 0 if is_electron else recycle_units,
-                        self.phi, 1 if self.ec_gather_active else 0],
+                        self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0)],
                 device=dev,
             )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,

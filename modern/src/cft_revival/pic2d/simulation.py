@@ -406,9 +406,17 @@ class PIC2DConfig:
 
     @property
     def ecsim_active(self) -> bool:
-        """Barnes/ECsim semi-implicit modified-Poisson stabilisation is active."""
+        """Barnes/ECsim semi-implicit modified-Poisson or Full Exact ECsim stabilisation is active."""
 
-        return self.field_scheme is not None and self.field_scheme.semi_implicit_c > 0.0
+        return self.field_scheme is not None and (
+            self.field_scheme.semi_implicit_c > 0.0 or self.field_scheme.exact_ecsim
+        )
+
+    @property
+    def exact_ecsim_active(self) -> bool:
+        """Full Exact Energy-Conserving Implicit-Midpoint ECsim is active."""
+
+        return self.field_scheme is not None and self.field_scheme.exact_ecsim
 
     @property
     def field_scheme_active(self) -> bool:
@@ -1237,7 +1245,56 @@ class CPUBackend:
         self._last_charge_maps = (q_e, q_i)
         volume_charge = q_e + q_i
         source = volume_charge * masks.charge_to_source + state.surface_charge_c
-        if config.ecsim_active:
+        if config.exact_ecsim_active:
+            assert config.field_scheme is not None
+            from .ecsim_exact import boris_rotation_components, gradient_stencils
+            from .warp_poisson_ecsim_mg import ECsimMGConfig, MixedPrecisionECsimMG
+
+            theta = config.field_scheme.implicit_theta
+            jhat_div = np.zeros(grid.node_shape, dtype=np.float64)
+            cond_r_eff = masks.cond_r.copy()
+            cond_z_eff = masks.cond_z.copy()
+            if electrons.count > 0:
+                br_e = kernels.gather_nodes(grid, self.field.b_r_t, electrons.r_m, electrons.z_m)
+                bz_e = kernels.gather_nodes(grid, self.field.b_z_t, electrons.r_m, electrons.z_m)
+                a_rr, a_rt, a_rz, _a_tr, _a_tt, _a_tz, a_zt, a_zz = boris_rotation_components(
+                    br_e, bz_e, self.electron.charge_c, self.electron.mass_kg, dt
+                )
+                vhat_r = a_rr * electrons.vr_m_per_s + a_rt * electrons.vt_m_per_s + a_rz * electrons.vz_m_per_s
+                vhat_z = a_rz * electrons.vr_m_per_s + a_zt * electrons.vt_m_per_s + a_zz * electrons.vz_m_per_s
+                ci, cj, cs, ct, gr00, gr10, gr01, gr11, gz00, gz10, gz01, gz11 = gradient_stencils(
+                    grid, electrons.r_m, electrons.z_m
+                )
+                qw_tdt = self.electron.charge_c * self.electron.macro_weight * theta * dt
+                jr = qw_tdt * vhat_r
+                jz = qw_tdt * vhat_z
+                np.add.at(jhat_div, (ci, cj), gr00 * jr + gz00 * jz)
+                np.add.at(jhat_div, (ci + 1, cj), gr10 * jr + gz10 * jz)
+                np.add.at(jhat_div, (ci, cj + 1), gr01 * jr + gz01 * jz)
+                np.add.at(jhat_div, (ci + 1, cj + 1), gr11 * jr + gz11 * jz)
+                mass_coeff = (0.5 * theta * dt * dt) * (
+                    self.electron.charge_c**2 * self.electron.macro_weight / self.electron.mass_kg
+                )
+                wr = mass_coeff * a_rr / (grid.dr_m**2)
+                wz = mass_coeff * a_zz / (grid.dz_m**2)
+                np.add.at(cond_r_eff, (ci, cj), wr * (1.0 - ct))
+                np.add.at(cond_r_eff, (ci, cj + 1), wr * ct)
+                np.add.at(cond_z_eff, (ci, cj), wz * (1.0 - cs))
+                np.add.at(cond_z_eff, (ci + 1, cj), wz * cs)
+            ecsim_source = (volume_charge + jhat_div) * masks.charge_to_source + state.surface_charge_c
+            if getattr(self, "_cpu_ecsim_mg", None) is None:
+                self._cpu_ecsim_mg = MixedPrecisionECsimMG(
+                    masks,
+                    ECsimMGConfig(
+                        relative_tolerance=config.poisson.relative_tolerance,
+                        absolute_tolerance=config.poisson.absolute_tolerance,
+                        max_iterations=min(max(config.poisson.max_iterations, 50), 200),
+                    ),
+                )
+            result = self._cpu_ecsim_mg.solve(
+                ecsim_source, cond_r_eff, cond_z_eff, initial_phi=state.phi_v, potentials=config.potentials
+            )
+        elif config.ecsim_active:
             assert config.field_scheme is not None
             chi_scale = config.field_scheme.semi_implicit_c * (dt**2) * ELEMENTARY_CHARGE_C / (
                 EPSILON_0_F_PER_M * ELECTRON_MASS_KG
@@ -1273,13 +1330,39 @@ class CPUBackend:
             br = kernels.gather_nodes(grid, self.field.b_r_t, particles.r_m, particles.z_m)
             bz = kernels.gather_nodes(grid, self.field.b_z_t, particles.r_m, particles.z_m)
             k_before = kernels.kinetic_energy_j(species, particles)
-            vx, vy, vz = kernels.boris_push(
-                particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
-                er, ez, br, bz, species.charge_c, species.mass_kg, species_dt,
-            )
-            r_new, z_new, vr_new, vt_new, _, _ = kernels.advance_positions(
-                particles.r_m, particles.z_m, vx, vy, vz, species_dt
-            )
+            if is_electron and config.exact_ecsim_active:
+                from .ecsim_exact import boris_rotation_components
+
+                hk = species.charge_c * species_dt / (2.0 * species.mass_kg)
+                a_rr, a_rt, a_rz, a_tr, a_tt, a_tz, a_zt, a_zz = boris_rotation_components(
+                    br, bz, species.charge_c, species.mass_kg, species_dt
+                )
+                ux = particles.vr_m_per_s + hk * er
+                uy = particles.vt_m_per_s
+                uz = particles.vz_m_per_s + hk * ez
+                vbar_r = a_rr * ux + a_rt * uy + a_rz * uz
+                vbar_t = a_tr * ux + a_tt * uy + a_tz * uz
+                vbar_z = a_rz * ux + a_zt * uy + a_zz * uz
+                vx = 2.0 * vbar_r - particles.vr_m_per_s
+                vy = 2.0 * vbar_t - particles.vt_m_per_s
+                vz = 2.0 * vbar_z - particles.vz_m_per_s
+                x_cart = particles.r_m + vbar_r * species_dt
+                y_cart = vbar_t * species_dt
+                r_new = np.hypot(x_cart, y_cart)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    cos_a = np.where(r_new > 0.0, x_cart / r_new, 1.0)
+                    sin_a = np.where(r_new > 0.0, y_cart / r_new, 0.0)
+                vr_new = vx * cos_a + vy * sin_a
+                vt_new = -vx * sin_a + vy * cos_a
+                z_new = particles.z_m + vbar_z * species_dt
+            else:
+                vx, vy, vz = kernels.boris_push(
+                    particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
+                    er, ez, br, bz, species.charge_c, species.mass_kg, species_dt,
+                )
+                r_new, z_new, vr_new, vt_new, _, _ = kernels.advance_positions(
+                    particles.r_m, particles.z_m, vx, vy, vz, species_dt
+                )
             moved = ParticleArrays(r_new, z_new, vr_new, vt_new, vz)
             field_work += kernels.kinetic_energy_j(species, moved) - k_before
             # v2.0 momentum ledger: the total impulse (E and B) and its electric part q E_z dt

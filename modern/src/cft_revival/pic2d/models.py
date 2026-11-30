@@ -658,7 +658,7 @@ class DielectricWallConfig:
 @dataclass(frozen=True, slots=True)
 class FieldSchemeConfig:
     """Opt-in energy-conserving gather (Lewis 1970) and semi-implicit ECsim
-    modified-Poisson stabilisation (Barnes 2021 / Marks & Gorodetsky 2025).
+    stabilisation (Barnes 2021 / Lapenta 2017 / Marks & Gorodetsky 2025).
 
     * ``gather="mc"``: legacy momentum-conserving bilinear gather of nodal E.
     * ``gather="ec"``: Lewis (1970) energy-conserving staggered edge-field gather
@@ -670,11 +670,27 @@ class FieldSchemeConfig:
       oscillations for ``omega_pe * dt > 1``.
     * ``relax_explicit_stability_gates``: when True, exempts EC-PIC from the
       explicit Debye-length gate and ECsim from the explicit ``omega_pe * dt`` gate.
+    * ``exact_ecsim``: when True, enables Full Exact Energy-Conserving ECsim
+      (implicit-midpoint Boris predictor, magnetically-weighted mass matrix /
+      conductances, predicted midpoint current divergence, and implicit-midpoint
+      electron push ``v_bar = alpha (v^n + 0.5 dt q/m E^{n+theta})``,
+      ``v^{n+1} = 2 v_bar - v^n``, ``x^{n+1} = x^n + v_bar dt``).
+    * ``implicit_theta``: implicitness parameter ``theta in [0.5, 1.0]`` used
+      when ``exact_ecsim=True`` (``0.5`` = exact energy conservation; ``> 0.5``
+      adds controlled high-frequency damping).
+    * ``ecsim_solver``: GPU/CPU linear solver selection for ECsim:
+      ``"auto"`` (legacy ``pcg`` for modified-Poisson, ``mg`` for ``exact_ecsim``),
+      ``"pcg"`` (Jacobi-PCG), ``"mg"`` (CUDA-graphed FP32/FP64 ``WarpECsimMG``),
+      or ``"mass-matrix"`` (exact particle-level matrix-free ``M_imp`` Krylov
+      preconditioned by ``WarpECsimMG``).
     """
 
     gather: Literal["mc", "ec"] = "mc"
     semi_implicit_c: float = 0.0
     relax_explicit_stability_gates: bool = False
+    exact_ecsim: bool = False
+    implicit_theta: float = 0.5
+    ecsim_solver: Literal["auto", "pcg", "mg", "mass-matrix"] = "auto"
 
     def __post_init__(self) -> None:
         if self.gather not in ("mc", "ec"):
@@ -682,10 +698,20 @@ class FieldSchemeConfig:
         object.__setattr__(self, "semi_implicit_c", _nonnegative("semi_implicit_c", self.semi_implicit_c))
         if not isinstance(self.relax_explicit_stability_gates, bool):
             raise PIC2DValidationError("relax_explicit_stability_gates must be a bool")
+        if not isinstance(self.exact_ecsim, bool):
+            raise PIC2DValidationError("exact_ecsim must be a bool")
+        theta = self.implicit_theta
+        if isinstance(theta, bool) or not isinstance(theta, (int, float)) or not isfinite(theta) or not (0.5 <= theta <= 1.0):
+            raise PIC2DValidationError("implicit_theta must lie in [0.5, 1.0]")
+        object.__setattr__(self, "implicit_theta", float(theta))
+        if self.ecsim_solver not in ("auto", "pcg", "mg", "mass-matrix"):
+            raise PIC2DValidationError("ecsim_solver must be 'auto', 'pcg', 'mg', or 'mass-matrix'")
+        if self.exact_ecsim and self.gather != "ec":
+            raise PIC2DValidationError("exact_ecsim=True requires gather='ec'")
 
     @property
     def active(self) -> bool:
-        return self.gather != "mc" or self.semi_implicit_c > 0.0
+        return self.gather != "mc" or self.semi_implicit_c > 0.0 or self.exact_ecsim
 
     def to_dict(self) -> dict[str, object]:
         record: dict[str, object] = {
@@ -694,6 +720,11 @@ class FieldSchemeConfig:
         }
         if self.relax_explicit_stability_gates:
             record["relax_explicit_stability_gates"] = True
+        if self.exact_ecsim:
+            record["exact_ecsim"] = True
+            record["implicit_theta"] = self.implicit_theta
+        if self.ecsim_solver != "auto":
+            record["ecsim_solver"] = self.ecsim_solver
         return record
 
 

@@ -996,6 +996,207 @@ if wp is not None:
         else:
             out[n] = a[n] - b[n]
 
+    @wp.kernel
+    def ecsim_mg_zero_slot_kernel(buf: wp.array(dtype=F64), slot: int):
+        buf[slot] = F64(0.0)
+
+    @wp.kernel
+    def ecsim_mg_max_diag_kernel(
+        cond_r: wp.array(dtype=F64),
+        cond_z: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        nr: int,
+        nz: int,
+        scalars: wp.array(dtype=F64),
+        slot: int,
+    ):
+        n = wp.tid()
+        if unknown[n] == 0:
+            return
+        stride = nz + 1
+        i = n / stride
+        j = n - i * stride
+        d = F64(0.0)
+        if i < nr:
+            d += cond_r[i * stride + j]
+        if i > 0:
+            d += cond_r[(i - 1) * stride + j]
+        if j < nz:
+            d += cond_z[i * nz + j]
+        if j > 0:
+            d += cond_z[i * nz + (j - 1)]
+        wp.atomic_max(scalars, slot, d)
+
+    @wp.kernel
+    def ecsim_mg_update_level0_f32_dev_kernel(
+        cond_r: wp.array(dtype=F64),
+        cond_z: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        nr: int,
+        nz: int,
+        scalars: wp.array(dtype=F64),
+        scale_slot: int,
+        diag: wp.array(dtype=F32),
+        inv_diag: wp.array(dtype=F32),
+        a_e: wp.array(dtype=F32),
+        a_n: wp.array(dtype=F32),
+    ):
+        n = wp.tid()
+        stride = nz + 1
+        i = n / stride
+        j = n - i * stride
+        s_val = scalars[scale_slot]
+        inv_scale = F64(1.0) / s_val if s_val > F64(0.0) else F64(1.0)
+        if unknown[n] == 0:
+            diag[n] = F32(0.0)
+            inv_diag[n] = F32(0.0)
+            a_e[n] = F32(0.0)
+            a_n[n] = F32(0.0)
+            return
+        d = F64(0.0)
+        ce = F64(0.0)
+        cn = F64(0.0)
+        if i < nr:
+            c = cond_r[i * stride + j]
+            d += c
+            if unknown[n + stride] != 0:
+                cn = -c
+        if i > 0:
+            d += cond_r[(i - 1) * stride + j]
+        if j < nz:
+            c = cond_z[i * nz + j]
+            d += c
+            if unknown[n + 1] != 0:
+                ce = -c
+        if j > 0:
+            d += cond_z[i * nz + (j - 1)]
+        ds = F32(d * inv_scale)
+        diag[n] = ds
+        inv_diag[n] = F32(1.0) / ds if ds > F32(0.0) else F32(0.0)
+        a_e[n] = F32(ce * inv_scale)
+        a_n[n] = F32(cn * inv_scale)
+
+    @wp.kernel
+    def ecsim_mg_coarsest_zero_kernel(x: wp.array(dtype=F32)):
+        x[wp.tid()] = F32(0.0)
+
+    @wp.kernel
+    def ecsim_mg_scale_f64_to_f32_dev_kernel(
+        r_f64: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        scalars: wp.array(dtype=F64),
+        rr_slot: int,
+        b_f32: wp.array(dtype=F32),
+        x_f32: wp.array(dtype=F32),
+    ):
+        n = wp.tid()
+        rr = scalars[rr_slot]
+        if unknown[n] == 0 or rr <= F64(0.0):
+            b_f32[n] = F32(0.0)
+        else:
+            b_f32[n] = F32(r_f64[n] / wp.sqrt(rr))
+        x_f32[n] = F32(0.0)
+
+    @wp.kernel
+    def ecsim_mg_unscale_f32_to_f64_dev_kernel(
+        x_f32: wp.array(dtype=F32),
+        unknown: wp.array(dtype=wp.int32),
+        scalars: wp.array(dtype=F64),
+        rr_slot: int,
+        scale_slot: int,
+        z_f64: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        rr = scalars[rr_slot]
+        op_s = scalars[scale_slot]
+        if unknown[n] == 0 or rr <= F64(0.0) or op_s <= F64(0.0):
+            z_f64[n] = F64(0.0)
+        else:
+            z_f64[n] = F64(x_f32[n]) * (wp.sqrt(rr) / op_s)
+
+    @wp.kernel
+    def ecsim_mg_pcg_alpha_kernel(scalars: wp.array(dtype=F64)):
+        rz = scalars[0]
+        pq = scalars[1]
+        scalars[2] = rz / pq if (pq > F64(0.0) and rz > F64(0.0)) else F64(0.0)
+
+    @wp.kernel
+    def ecsim_mg_pcg_xr_update_kernel(
+        x: wp.array(dtype=F64),
+        r: wp.array(dtype=F64),
+        p: wp.array(dtype=F64),
+        q: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        scalars: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        if unknown[n] == 0:
+            r[n] = F64(0.0)
+            return
+        a = scalars[2]
+        x[n] = x[n] + a * p[n]
+        r[n] = r[n] - a * q[n]
+
+    @wp.kernel
+    def ecsim_mg_pcg_beta_kernel(scalars: wp.array(dtype=F64)):
+        rz_old = scalars[0]
+        rz_new = scalars[4]
+        scalars[3] = rz_new / rz_old if (rz_old > F64(0.0) and rz_new > F64(0.0)) else F64(0.0)
+        scalars[0] = rz_new
+
+    @wp.kernel
+    def ecsim_mg_pcg_dir_kernel(
+        p: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        scalars: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        if unknown[n] == 0:
+            p[n] = F64(0.0)
+        else:
+            p[n] = z[n] + scalars[3] * p[n]
+
+    @wp.kernel
+    def ecsim_mg_rhs_with_boundary_kernel(
+        source: wp.array(dtype=F64),
+        a_boundary: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32),
+        rhs: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        if unknown[n] == 0:
+            rhs[n] = F64(0.0)
+        else:
+            rhs[n] = source[n] - a_boundary[n]
+
+    @wp.kernel
+    def ecsim_mg_matvec_all_kernel(
+        phi: wp.array(dtype=F64),
+        cond_r: wp.array(dtype=F64),
+        cond_z: wp.array(dtype=F64),
+        nr: int,
+        nz: int,
+        out: wp.array(dtype=F64),
+    ):
+        """Apply symmetric conductance Laplacian A * phi on all nodes (including Dirichlet boundary contribution)."""
+
+        n = wp.tid()
+        stride = nz + 1
+        i = n / stride
+        j = n - i * stride
+        v = phi[n]
+        acc = F64(0.0)
+        if i < nr:
+            acc += cond_r[i * stride + j] * (v - phi[n + stride])
+        if i > 0:
+            acc += cond_r[(i - 1) * stride + j] * (v - phi[n - stride])
+        if j < nz:
+            acc += cond_z[i * nz + j] * (v - phi[n + 1])
+        if j > 0:
+            acc += cond_z[i * nz + (j - 1)] * (v - phi[n - 1])
+        out[n] = acc
+
 
 class _WarpLevelF32:
     """Device FP32 arrays for one level of ``WarpECsimMG``."""
@@ -1059,17 +1260,27 @@ class WarpECsimMG:
         masks: MeshMasks,
         device: Any,
         config: ECsimMGConfig = _DEFAULT_MG_CONFIG,
+        *,
+        use_graph: bool = True,
+        device_coarsest: bool = False,
+        coarsest_gs_sweeps: int = 24,
+        block_iterations: int = 4,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
         self.masks = masks
         self.device = device
         self.config = config
+        self.use_graph = bool(use_graph) and getattr(device, "is_cuda", False)
+        self.device_coarsest = bool(device_coarsest)
+        self.coarsest_gs_sweeps = int(max(4, coarsest_gs_sweeps))
+        self.block_iterations = int(max(1, block_iterations))
         self.nr, self.nz = masks.grid.cell_shape
         self.node_count = int(np.prod(masks.grid.node_shape))
         self.unknown_mask = masks.unknown_node
+        coarsest_limit = min(config.coarsest_max_unknowns, 64) if self.device_coarsest else config.coarsest_max_unknowns
         self.hierarchy: MGHierarchy = build_hierarchy(
-            masks, coarsest_max_unknowns=config.coarsest_max_unknowns
+            masks, coarsest_max_unknowns=coarsest_limit
         )
         self.levels: list[_WarpLevelF32] = [_WarpLevelF32(lvl, device) for lvl in self.hierarchy.levels]
 
@@ -1082,6 +1293,8 @@ class WarpECsimMG:
         self.d_x = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_r = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_z = wp.zeros(self.node_count, dtype=wp.float64, device=device)
+        self.d_p = wp.zeros(self.node_count, dtype=wp.float64, device=device)
+        self.d_q = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_ax = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_boundary = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_phi = wp.zeros(self.node_count, dtype=wp.float64, device=device)
@@ -1094,20 +1307,57 @@ class WarpECsimMG:
         self.coarsest_inv_t = wp.zeros(self.coarsest_count * self.coarsest_count, dtype=wp.float32, device=device)
         self._coarsest_nbr = neighbour_table(self.levels[-1].ni, self.levels[-1].nj)
 
-        # Reduction scratch for FP64 dot products on device
+        # Reduction scratch for FP64 dot products & device-side PCG scalars:
+        # [0]=rz_old, [1]=pq, [2]=alpha, [3]=beta, [4]=rz_new, [5]=rr, [6]=rhs_sq, [7]=op_scale
         self.threads = int(min(REDUCTION_THREADS, max(64, self.node_count)))
         self.groups = (self.threads + REDUCTION_GROUP - 1) // REDUCTION_GROUP
         self.partial = wp.zeros(self.threads, dtype=wp.float64, device=device)
         self.stage = wp.zeros(self.groups, dtype=wp.float64, device=device)
         self.scalar = wp.zeros(1, dtype=wp.float64, device=device)
+        self.d_scalars = wp.zeros(8, dtype=wp.float64, device=device)
 
         # FCG Krylov basis storage on device (window + 1 slots so the current slot never aliases history)
         self._ring = config.fcg_window + 1
         self._p_bufs = [wp.zeros(self.node_count, dtype=wp.float64, device=device) for _ in range(self._ring)]
         self._q_bufs = [wp.zeros(self.node_count, dtype=wp.float64, device=device) for _ in range(self._ring)]
 
+        self._update_graph: Any = None
+        self._vcycle_graph: Any = None
+        self._init_pcg_graph: Any = None
+        self._pcg_block_graph: Any = None
         self.op_scale: float = 1.0
-        self.update_operator(masks.cond_r, masks.cond_z)
+        if self.device_coarsest:
+            wp.copy(
+                self.d_cond_r,
+                wp.array(np.ascontiguousarray(masks.cond_r, dtype=np.float64).ravel(), dtype=wp.float64, device=device),
+            )
+            wp.copy(
+                self.d_cond_z,
+                wp.array(np.ascontiguousarray(masks.cond_z, dtype=np.float64).ravel(), dtype=wp.float64, device=device),
+            )
+            self.update_operator_device(self.d_cond_r, self.d_cond_z)
+        else:
+            self.update_operator(masks.cond_r, masks.cond_z)
+
+    def _dot_to_slot(self, a: Any, b: Any, slot: int) -> None:
+        wp.launch(
+            dot_stride_kernel,
+            dim=self.threads,
+            inputs=[a, b, self.node_count, self.threads, self.partial],
+            device=self.device,
+        )
+        wp.launch(
+            reduce_stage_kernel,
+            dim=self.groups,
+            inputs=[self.partial, self.threads, REDUCTION_GROUP, self.stage],
+            device=self.device,
+        )
+        wp.launch(
+            final_sum_kernel,
+            dim=1,
+            inputs=[self.stage, self.groups, self.d_scalars, slot],
+            device=self.device,
+        )
 
     def _dot_f64(self, a: Any, b: Any) -> float:
         wp.launch(
@@ -1137,6 +1387,82 @@ class WarpECsimMG:
             inputs=[x_dev, self.unknown, self.d_cond_r, self.d_cond_z, self.nr, self.nz, out_dev],
             device=self.device,
         )
+
+    def _update_operator_device_sequence(self) -> None:
+        wp.launch(ecsim_mg_zero_slot_kernel, dim=1, inputs=[self.d_scalars, 7], device=self.device)
+        wp.launch(
+            ecsim_mg_max_diag_kernel,
+            dim=self.node_count,
+            inputs=[self.d_cond_r, self.d_cond_z, self.unknown, self.nr, self.nz, self.d_scalars, 7],
+            device=self.device,
+        )
+        lvl0 = self.levels[0]
+        wp.launch(
+            ecsim_mg_update_level0_f32_dev_kernel,
+            dim=self.node_count,
+            inputs=[
+                self.d_cond_r,
+                self.d_cond_z,
+                self.unknown,
+                self.nr,
+                self.nz,
+                self.d_scalars,
+                7,
+                lvl0.diag,
+                lvl0.inv_diag,
+                lvl0.a_e,
+                lvl0.a_n,
+            ],
+            device=self.device,
+        )
+        for depth in range(len(self.levels) - 1):
+            fine = self.levels[depth]
+            coarse = self.levels[depth + 1]
+            wp.launch(
+                ecsim_mg_galerkin_f32_kernel,
+                dim=coarse.count,
+                inputs=[
+                    fine.ni,
+                    fine.nj,
+                    fine.active,
+                    fine.diag,
+                    fine.a_e,
+                    fine.a_n,
+                    fine.a_ne,
+                    fine.a_nw,
+                    fine.r_idx,
+                    fine.r_w,
+                    fine.p_idx,
+                    fine.p_w,
+                    coarse.active,
+                    coarse.nj,
+                    coarse.diag,
+                    coarse.inv_diag,
+                    coarse.a_e,
+                    coarse.a_n,
+                    coarse.a_ne,
+                    coarse.a_nw,
+                ],
+                device=self.device,
+            )
+
+    def update_operator_device(self, d_cond_r: Any, d_cond_z: Any) -> None:
+        """Zero-sync on-device operator update (rebuilds level-0 and Galerkin coarse stencils on GPU)."""
+
+        if d_cond_r is not self.d_cond_r:
+            wp.copy(self.d_cond_r, d_cond_r)
+        if d_cond_z is not self.d_cond_z:
+            wp.copy(self.d_cond_z, d_cond_z)
+        if self.use_graph:
+            if self._update_graph is None:
+                self._update_operator_device_sequence()
+                wp.synchronize_device(self.device)
+                with wp.ScopedCapture(device=self.device) as cap:
+                    self._update_operator_device_sequence()
+                self._update_graph = cap.graph
+            wp.capture_launch(self._update_graph)
+        else:
+            self._update_operator_device_sequence()
 
     def update_operator(self, cond_r_eff: np.ndarray | Any, cond_z_eff: np.ndarray | Any) -> None:
         """Upload new FP64 conductances, update FP32 level-0 and Galerkin coarse stencils on device."""
@@ -1308,12 +1634,20 @@ class WarpECsimMG:
     def _vcycle_device_f32(self, depth: int = 0) -> None:
         lvl = self.levels[depth]
         if depth == len(self.levels) - 1:
-            wp.launch(
-                ecsim_mg_dense_f32_kernel,
-                dim=self.coarsest_count,
-                inputs=[self.coarsest_inv_t, self.coarsest_gather, self.coarsest_count, lvl.b, lvl.x],
-                device=self.device,
-            )
+            if self.device_coarsest:
+                wp.launch(ecsim_mg_coarsest_zero_kernel, dim=lvl.count, inputs=[lvl.x], device=self.device)
+                half = self.coarsest_gs_sweeps // 2
+                for _ in range(half):
+                    self._smooth_f32(depth, reverse=False)
+                for _ in range(half):
+                    self._smooth_f32(depth, reverse=True)
+            else:
+                wp.launch(
+                    ecsim_mg_dense_f32_kernel,
+                    dim=self.coarsest_count,
+                    inputs=[self.coarsest_inv_t, self.coarsest_gather, self.coarsest_count, lvl.b, lvl.x],
+                    device=self.device,
+                )
             return
 
         for _ in range(self.config.pre_sweeps):
@@ -1351,6 +1685,36 @@ class WarpECsimMG:
         for _ in range(self.config.post_sweeps):
             self._smooth_f32(depth, reverse=True)
 
+    def _run_vcycle_f32(self) -> None:
+        if self.use_graph:
+            if self._vcycle_graph is None:
+                self._vcycle_device_f32(0)
+                wp.synchronize_device(self.device)
+                with wp.ScopedCapture(device=self.device) as cap:
+                    self._vcycle_device_f32(0)
+                self._vcycle_graph = cap.graph
+            wp.capture_launch(self._vcycle_graph)
+        else:
+            self._vcycle_device_f32(0)
+
+    def _precondition_from_slot_raw(self, r_f64: Any, z_f64: Any, rr_slot: int) -> None:
+        """Apply one FP32 V-cycle using device-resident ``d_scalars[rr_slot]`` and ``d_scalars[7]`` (capturable)."""
+
+        lvl0 = self.levels[0]
+        wp.launch(
+            ecsim_mg_scale_f64_to_f32_dev_kernel,
+            dim=self.node_count,
+            inputs=[r_f64, self.unknown, self.d_scalars, rr_slot, lvl0.b, lvl0.x],
+            device=self.device,
+        )
+        self._vcycle_device_f32(0)
+        wp.launch(
+            ecsim_mg_unscale_f32_to_f64_dev_kernel,
+            dim=self.node_count,
+            inputs=[lvl0.x, self.unknown, self.d_scalars, rr_slot, 7, z_f64],
+            device=self.device,
+        )
+
     def precondition_device(self, r_f64: Any, z_f64: Any, r_norm: float) -> None:
         """Apply one dynamically-scaled FP32 V-cycle on device: ``z_f64 = M_f32^-1 r_f64``."""
 
@@ -1364,13 +1728,134 @@ class WarpECsimMG:
             inputs=[r_f64, self.unknown, 1.0 / r_norm, lvl0.b, lvl0.x],
             device=self.device,
         )
-        self._vcycle_device_f32(0)
+        self._run_vcycle_f32()
         wp.launch(
             ecsim_mg_unscale_f32_to_f64_kernel,
             dim=self.node_count,
             inputs=[lvl0.x, self.unknown, r_norm / self.op_scale, z_f64],
             device=self.device,
         )
+
+    def _init_pcg_sequence(self) -> None:
+        self._dot_to_slot(self.d_rhs, self.d_rhs, 6)
+        self._matvec_f64(self.d_x, self.d_ax)
+        wp.launch(
+            ecsim_mg_sub_f64_kernel,
+            dim=self.node_count,
+            inputs=[self.d_rhs, self.d_ax, self.unknown, self.d_r],
+            device=self.device,
+        )
+        self._dot_to_slot(self.d_r, self.d_r, 5)
+        self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
+        wp.copy(self.d_p, self.d_z)
+        self._dot_to_slot(self.d_r, self.d_z, 0)
+
+    def _pcg_block_sequence(self) -> None:
+        for _ in range(self.block_iterations):
+            self._matvec_f64(self.d_p, self.d_q)
+            self._dot_to_slot(self.d_p, self.d_q, 1)
+            wp.launch(ecsim_mg_pcg_alpha_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
+            wp.launch(
+                ecsim_mg_pcg_xr_update_kernel,
+                dim=self.node_count,
+                inputs=[self.d_x, self.d_r, self.d_p, self.d_q, self.unknown, self.d_scalars],
+                device=self.device,
+            )
+            self._dot_to_slot(self.d_r, self.d_r, 5)
+            self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
+            self._dot_to_slot(self.d_r, self.d_z, 4)
+            wp.launch(ecsim_mg_pcg_beta_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
+            wp.launch(
+                ecsim_mg_pcg_dir_kernel,
+                dim=self.node_count,
+                inputs=[self.d_p, self.d_z, self.unknown, self.d_scalars],
+                device=self.device,
+            )
+
+    def _run_init_pcg(self) -> None:
+        if self.use_graph:
+            if self._init_pcg_graph is None:
+                self._init_pcg_sequence()
+                wp.synchronize_device(self.device)
+                with wp.ScopedCapture(device=self.device) as cap:
+                    self._init_pcg_sequence()
+                self._init_pcg_graph = cap.graph
+            wp.capture_launch(self._init_pcg_graph)
+        else:
+            self._init_pcg_sequence()
+
+    def _run_pcg_block(self) -> None:
+        if self.use_graph:
+            if self._pcg_block_graph is None:
+                self._pcg_block_sequence()
+                wp.synchronize_device(self.device)
+                with wp.ScopedCapture(device=self.device) as cap:
+                    self._pcg_block_sequence()
+                self._pcg_block_graph = cap.graph
+            wp.capture_launch(self._pcg_block_graph)
+        else:
+            self._pcg_block_sequence()
+
+    def solve_device(
+        self,
+        d_source: Any,
+        d_boundary: Any,
+        d_phi_out: Any,
+        *,
+        warm_start: bool = True,
+    ) -> tuple[int, float, float]:
+        """Zero-host-sync-per-iteration CUDA-graphed MG-PCG solve on device arrays.
+
+        Assumes ``update_operator_device(d_cond_r, d_cond_z)`` has already been called.
+        Writes the full potential (interior + Dirichlet boundary) into ``d_phi_out``
+        and keeps ``self.d_x`` as the warm start for subsequent steps.
+        Returns ``(iterations, true_residual, tolerance)``.
+        """
+
+        if not warm_start:
+            self.d_x.zero_()
+        wp.launch(
+            ecsim_mg_matvec_all_kernel,
+            dim=self.node_count,
+            inputs=[d_boundary, self.d_cond_r, self.d_cond_z, self.nr, self.nz, self.d_ax],
+            device=self.device,
+        )
+        wp.launch(
+            ecsim_mg_rhs_with_boundary_kernel,
+            dim=self.node_count,
+            inputs=[d_source, self.d_ax, self.unknown, self.d_rhs],
+            device=self.device,
+        )
+        self._run_init_pcg()
+        scalars = self.d_scalars.numpy()
+        rhs_norm = sqrt(max(float(scalars[6]), 0.0))
+        tolerance = max(self.config.absolute_tolerance, self.config.relative_tolerance * rhs_norm)
+        true_res = sqrt(max(float(scalars[5]), 0.0))
+        iterations = 0
+        restarts = 0
+        while true_res > tolerance and iterations < self.config.max_iterations and restarts <= 3:
+            self._run_pcg_block()
+            iterations += self.block_iterations
+            rr_val = float(self.d_scalars.numpy()[5])
+            recurrence = sqrt(max(rr_val, 0.0))
+            if not isfinite(recurrence):
+                raise PIC2DConvergenceError("WarpECsimMG device PCG residual became nonfinite")
+            if recurrence <= tolerance or iterations >= self.config.max_iterations:
+                # Recompute exact true residual from d_x (also restarts CG direction if needed)
+                self._run_init_pcg()
+                true_res = sqrt(max(float(self.d_scalars.numpy()[5]), 0.0))
+                restarts += 1
+        if not isfinite(true_res) or true_res > tolerance:
+            raise PIC2DConvergenceError(
+                f"WarpECsimMG solve_device failed to converge: iters={iterations}, res={true_res:.3e}, tol={tolerance:.3e}"
+            )
+        wp.launch(
+            apply_dirichlet_kernel,
+            dim=self.node_count,
+            inputs=[self.d_x, d_boundary, self.unknown, d_phi_out],
+            device=self.device,
+        )
+        return iterations, true_res, tolerance
 
     def solve(
         self,
