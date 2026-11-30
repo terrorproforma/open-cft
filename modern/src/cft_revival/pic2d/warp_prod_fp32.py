@@ -507,9 +507,34 @@ if wp is not None:
                 zs = zs + vzs * half_dt_sub
                 vrs = vr_tmp
                 vts = vt_tmp
+                hit_b = 0
+                if zs < z_min or zs >= z_max or (has_plume != 0 and zs >= z_exit and rs >= r_outer):
+                    hit_b = 1
+                else:
+                    fi_0 = int(wp.floor(rs * inv_dr))
+                    jj_0 = wp.clamp(int(wp.floor((zs - z_min) * inv_dz)), 0, nz - 1)
+                    if fi_0 < 0 or fi_0 >= nr or plasma_cell[fi_0 * nz + jj_0] == 0:
+                        hit_b = 1
                 for ks in range(n_sub):
+                    if hit_b != 0:
+                        break
                     bk = _gather_b_f32(b_r_f32, b_z_f32, rs, zs, inv_dr, inv_dz, z_min, nr, nz)
-                    vk = exact_angle_boris_f32(vrs, vts, vzs, ex, ez, bk[0], bk[1], qm_dt_sub)
+                    # Re-gather E(rs, zs) at substep midpoint to conserve energy through steep sheaths!
+                    frs = wp.clamp(rs * inv_dr, F32(0.0), F32(nr))
+                    fzs = wp.clamp((zs - z_min) * inv_dz, F32(0.0), F32(nz))
+                    is_c = wp.clamp(int(wp.floor(frs)), 0, nr - 1)
+                    js_c = wp.clamp(int(wp.floor(fzs)), 0, nz - 1)
+                    ss_c = frs - F32(is_c)
+                    ts_c = fzs - F32(js_c)
+                    ns00 = is_c * stride + js_c
+                    ns10 = ns00 + stride
+                    if ec_gather != 0 or shape_order == 2:
+                        ex_k = -((F32(1.0) - ts_c) * (phi_f32[ns10] - phi_f32[ns00]) + ts_c * (phi_f32[ns10 + 1] - phi_f32[ns00 + 1])) * inv_dr
+                        ez_k = -((F32(1.0) - ss_c) * (phi_f32[ns00 + 1] - phi_f32[ns00]) + ss_c * (phi_f32[ns10 + 1] - phi_f32[ns10])) * inv_dz
+                    else:
+                        ex_k = (F32(1.0) - ss_c) * (F32(1.0) - ts_c) * e_r_f32[ns00] + ss_c * (F32(1.0) - ts_c) * e_r_f32[ns10] + (F32(1.0) - ss_c) * ts_c * e_r_f32[ns00 + 1] + ss_c * ts_c * e_r_f32[ns10 + 1]
+                        ez_k = (F32(1.0) - ss_c) * (F32(1.0) - ts_c) * e_z_f32[ns00] + ss_c * (F32(1.0) - ts_c) * e_z_f32[ns10] + (F32(1.0) - ss_c) * ts_c * e_z_f32[ns00 + 1] + ss_c * ts_c * e_z_f32[ns10 + 1]
+                    vk = exact_angle_boris_f32(vrs, vts, vzs, ex_k, ez_k, bk[0], bk[1], qm_dt_sub)
                     vrs = vk[0]
                     vts = vk[1]
                     vzs = vk[2]
@@ -531,6 +556,13 @@ if wp is not None:
                     zs = zs + vzs * d_dt
                     vrs = vr_tmp
                     vts = vt_tmp
+                    # Stop subcycling immediately if the particle hits a boundary or solid wall
+                    if zs < z_min or zs >= z_max or (has_plume != 0 and zs >= z_exit and rs >= r_outer):
+                        break
+                    fi_s = int(wp.floor(rs * inv_dr))
+                    jj_s = wp.clamp(int(wp.floor((zs - z_min) * inv_dz)), 0, nz - 1)
+                    if fi_s < 0 or fi_s >= nr or plasma_cell[fi_s * nz + jj_s] == 0:
+                        break
                 r_new = rs
                 z_new = zs
                 vr_new = vrs

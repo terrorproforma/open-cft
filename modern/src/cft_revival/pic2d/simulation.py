@@ -1448,12 +1448,23 @@ class CPUBackend:
                 assert config.field_scheme is not None
                 from .magnetized_pusher import MagnetizedPusherConfig, subcycled_curved_b_push
 
+                def _sample_e_sub(rs: np.ndarray, zs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                    if config.ec_gather_active or config.shape_order == 2:
+                        return kernels.gather_electric_field_ec(grid, phi, rs, zs)
+                    assert e_r is not None and e_z is not None
+                    return kernels.gather_nodes(grid, e_r, rs, zs), kernels.gather_nodes(grid, e_z, rs, zs)
+
+                def _inside_sub(rs: np.ndarray, zs: np.ndarray) -> np.ndarray:
+                    return kernels.classify_boundary(masks, rs, zs) == kernels.BOUNDARY_INSIDE
+
                 sub_res = subcycled_curved_b_push(
                     particles.r_m, particles.z_m,
                     particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
                     er, ez,
                     species.charge_c, species.mass_kg, species_dt,
                     grid=grid, b_r_t=self.field.b_r_t, b_z_t=self.field.b_z_t,
+                    e_field_fn=_sample_e_sub,
+                    inside_fn=_inside_sub,
                     config=MagnetizedPusherConfig(
                         mode="subcycled",
                         max_sub_omega_ce_dt=config.field_scheme.max_sub_omega_ce_dt,
@@ -2520,6 +2531,9 @@ class Simulation:
         backend: BackendName = "cpu",
         device: str = "cuda:0",
         step_graph: bool = True,
+        fast_atomic_append: bool = False,
+        particle_sort_interval: int = 0,
+        use_cuda_smem_deposit: bool = False,
     ) -> None:
         if field.grid != config.grid:
             raise PIC2DValidationError("field map grid must equal the configuration grid")
@@ -2564,8 +2578,14 @@ class Simulation:
         else:
             from .warp_backend import WarpBackend
 
-            self.backend = WarpBackend(config, self.masks, field, cross_sections, device=("cpu" if backend == "warp-cpu" else device),
-                                       step_graph=step_graph)
+            self.backend = WarpBackend(
+                config, self.masks, field, cross_sections,
+                device=("cpu" if backend == "warp-cpu" else device),
+                step_graph=step_graph,
+                fast_atomic_append=fast_atomic_append,
+                particle_sort_interval=particle_sort_interval,
+                use_cuda_smem_deposit=use_cuda_smem_deposit,
+            )
         self.backend.load_state(seed_plasma_state(config, self.masks))
         self.series: list[SeriesRecord] = []
         self._last_cumulative = empty_cumulative()

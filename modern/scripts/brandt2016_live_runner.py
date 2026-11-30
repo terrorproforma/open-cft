@@ -124,6 +124,10 @@ def _save_checkpoint(ckpt_dir: Path, state: SimulationState) -> Path:
         "surface_charge": state.surface_charge_c,
         "phi": state.phi_v,
     }
+    if e.weight_mult is not None:
+        payload["e_w"] = e.weight_mult
+    if i.weight_mult is not None:
+        payload["i_w"] = i.weight_mult
     if state.neutral_particles is not None:
         ns = state.neutral_particles
         np_p = ns.particles
@@ -162,8 +166,10 @@ def _load_latest_checkpoint(ckpt_dir: Path) -> tuple[SimulationState, Path] | No
         return None
     latest = ckpts[-1]
     d = np.load(latest, allow_pickle=False)
-    electrons = ParticleArrays(d["e_r"], d["e_z"], d["e_vr"], d["e_vt"], d["e_vz"])
-    ions = ParticleArrays(d["i_r"], d["i_z"], d["i_vr"], d["i_vt"], d["i_vz"], charge_state=d["i_q"])
+    e_w = d["e_w"] if "e_w" in d else None
+    i_w = d["i_w"] if "i_w" in d else None
+    electrons = ParticleArrays(d["e_r"], d["e_z"], d["e_vr"], d["e_vt"], d["e_vz"], weight_mult=e_w)
+    ions = ParticleArrays(d["i_r"], d["i_z"], d["i_vr"], d["i_vt"], d["i_vz"], charge_state=d["i_q"], weight_mult=i_w)
     cum = json.loads(str(d["cumulative_json"].item()))
     ns_state = None
     if "has_spatial_neutrals" in d and int(d["has_spatial_neutrals"].item()) == 1:
@@ -517,6 +523,17 @@ def main() -> None:
     parser.add_argument("--exact-ecsim", action="store_true", help="Enable Full Exact Energy-Conserving Implicit-Midpoint ECsim")
     parser.add_argument("--implicit-theta", type=float, default=0.5, help="Implicitness theta in [0.5, 1.0] for --exact-ecsim")
     parser.add_argument("--ecsim-solver", choices=("auto", "pcg", "mg", "mass-matrix"), default="auto", help="Linear solver for ECsim")
+    parser.add_argument("--shape-order", type=int, choices=(1, 2), default=1, help="Particle shape order: 1=CIC, 2=TSC quadratic B-spline (Impact #4)")
+    parser.add_argument("--pusher-mode", choices=("boris", "exact_angle", "subcycled"), default="boris", help="Magnetized pusher mode (Impact #5)")
+    parser.add_argument("--max-sub-omega-ce-dt", type=float, default=0.2, help="Subcycle omega_ce*dt ceiling for --pusher-mode subcycled")
+    parser.add_argument("--max-substeps", type=int, default=16, help="Max substeps per particle for --pusher-mode subcycled")
+    parser.add_argument("--mixed-precision", action="store_true", help="Enable FP32-compute + fused push-deposit (Impact #3)")
+    parser.add_argument("--resample-interval", type=int, default=0, help="Steps between conservative N-to-2/1-to-2 resampling (Impact #6; 0=off)")
+    parser.add_argument("--resample-ppc-min", type=int, default=4, help="Sparse-cell split target PPC (Impact #6)")
+    parser.add_argument("--resample-ppc-max", type=int, default=128, help="Dense-cell merge cap PPC (Impact #6)")
+    parser.add_argument("--fast-atomic-append", action="store_true", help="Enable atomic-append SEE/spawn (Impact #1)")
+    parser.add_argument("--particle-sort-interval", type=int, default=0, help="GPU cell-sort interval (Impact #1; 0=off)")
+    parser.add_argument("--cuda-smem-deposit", action="store_true", help="Enable native .cu warp-aggregated / shared-memory int64 depositor")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -641,18 +658,51 @@ def main() -> None:
         if args.dielectric_epsr > 0.0
         else None
     )
+    has_field_scheme = (
+        args.gather_scheme != "mc"
+        or args.ecsim_c > 0.0
+        or args.exact_ecsim
+        or args.shape_order != 1
+        or args.pusher_mode != "boris"
+    )
     field_scheme_cfg = (
         FieldSchemeConfig(
             gather=("ec" if args.exact_ecsim else args.gather_scheme),
             semi_implicit_c=float(args.ecsim_c),
-            relax_explicit_stability_gates=(args.gather_scheme == "ec" or args.ecsim_c > 0.0 or args.exact_ecsim),
+            relax_explicit_stability_gates=(
+                args.gather_scheme == "ec"
+                or args.ecsim_c > 0.0
+                or args.exact_ecsim
+                or args.shape_order == 2
+                or args.pusher_mode != "boris"
+            ),
             exact_ecsim=bool(args.exact_ecsim),
             implicit_theta=float(args.implicit_theta),
             ecsim_solver=args.ecsim_solver,
+            shape_order=int(args.shape_order),  # type: ignore[arg-type]
+            pusher_mode=args.pusher_mode,
+            max_sub_omega_ce_dt=float(args.max_sub_omega_ce_dt),
+            max_substeps=int(args.max_substeps),
         )
-        if (args.gather_scheme != "mc" or args.ecsim_c > 0.0 or args.exact_ecsim)
+        if has_field_scheme
         else None
     )
+    resampling_cfg = None
+    if args.resample_interval > 0:
+        from cft_revival.pic2d.particle_resampling import ResamplingConfig
+
+        resampling_cfg = ResamplingConfig(
+            target_ppc_min=int(args.resample_ppc_min),
+            target_ppc_max=int(args.resample_ppc_max),
+            min_weight=0.25,
+            max_weight_ratio=64.0,
+            velocity_bins_per_axis=2,
+        )
+    mp_cfg = None
+    if args.mixed_precision:
+        from cft_revival.pic2d.warp_mixed_precision import MixedPrecisionConfig
+
+        mp_cfg = MixedPrecisionConfig(enabled=True)
     spatial_cfg = None
     if args.spatial_neutrals:
         # Self-consistent 2D Knudsen-initialized test-particle neutrals + Xe(6s) metastables
@@ -703,6 +753,9 @@ def main() -> None:
         ),
         dielectric=diel_cfg,
         field_scheme=field_scheme_cfg,
+        resampling=resampling_cfg,
+        resampling_interval_steps=int(args.resample_interval),
+        mixed_precision=mp_cfg,
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=0.55,
@@ -771,6 +824,9 @@ def main() -> None:
         cross_sections=xs_v2,
         backend="warp-cuda",
         step_graph=(args.ecsim_c == 0.0 and not args.exact_ecsim),
+        fast_atomic_append=bool(args.fast_atomic_append),
+        particle_sort_interval=int(args.particle_sort_interval),
+        use_cuda_smem_deposit=bool(args.cuda_smem_deposit),
     )
 
     def _sync_to_gcs(include_ckpt: Path | None = None) -> None:

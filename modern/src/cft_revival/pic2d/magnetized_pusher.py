@@ -367,6 +367,8 @@ def subcycled_curved_b_push(
     b_r_t: np.ndarray | None = None,
     b_z_t: np.ndarray | None = None,
     b_field_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+    e_field_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+    inside_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     config: MagnetizedPusherConfig | None = None,
 ) -> SubcycledPushResult:
     """Adaptive sub-cycled curved-B push (Strang-split DKD with exact-angle Rodrigues).
@@ -408,26 +410,35 @@ def subcycled_curved_b_push(
 
     # Initial meridional half-drift for all particles.
     r, z, vr_arr, vt_arr = _meridional_drift(r, z, vr_arr, vt_arr, vz_arr, half_dt_sub)
+    alive_mask = np.ones(r.size, dtype=bool)
+    if inside_fn is not None:
+        alive_mask &= inside_fn(r, z)
 
     max_n = int(n_sub.max())
     for k in range(max_n):
-        active = k < n_sub
+        active = (k < n_sub) & alive_mask
+        if not np.any(active):
+            break
         if bool(np.all(active)):
             bx_k, bz_k = sample_b(r, z)
+            ex_k, ez_k = (er_arr, ez_arr) if e_field_fn is None else e_field_fn(r, z)
             vr_arr, vt_arr, vz_arr = exact_angle_boris_push(
-                vr_arr, vt_arr, vz_arr, er_arr, ez_arr, bx_k, bz_k, charge_c, mass_kg, dt_sub
+                vr_arr, vt_arr, vz_arr, ex_k, ez_k, bx_k, bz_k, charge_c, mass_kg, dt_sub
             )
             drift_dt = np.where(k == n_sub - 1, half_dt_sub, dt_sub)
             r, z, vr_arr, vt_arr = _meridional_drift(r, z, vr_arr, vt_arr, vz_arr, drift_dt)
+            if inside_fn is not None:
+                alive_mask &= inside_fn(r, z)
         else:
             idx = np.flatnonzero(active)
             bx_k, bz_k = sample_b(r[idx], z[idx])
+            ex_k, ez_k = (er_arr[idx], ez_arr[idx]) if e_field_fn is None else e_field_fn(r[idx], z[idx])
             vr_k, vt_k, vz_k = exact_angle_boris_push(
                 vr_arr[idx],
                 vt_arr[idx],
                 vz_arr[idx],
-                er_arr[idx],
-                ez_arr[idx],
+                ex_k,
+                ez_k,
                 bx_k,
                 bz_k,
                 charge_c,
@@ -443,6 +454,8 @@ def subcycled_curved_b_push(
             vr_arr[idx] = vr_k
             vt_arr[idx] = vt_k
             vz_arr[idx] = vz_k
+            if inside_fn is not None:
+                alive_mask[idx] &= inside_fn(r_k, z_k)
 
     return SubcycledPushResult(r, z, vr_arr, vt_arr, vz_arr, n_sub)
 
@@ -463,6 +476,8 @@ def push_magnetized(
     b_r_t: np.ndarray | None = None,
     b_z_t: np.ndarray | None = None,
     b_field_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+    e_field_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+    inside_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     config: MagnetizedPusherConfig | None = None,
 ) -> SubcycledPushResult:
     """Dispatch a full synchronous DKD step according to ``config.mode``."""

@@ -116,6 +116,38 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
         "target_us": 5.0,
         "extra_args": ["--ecsim-c", "0.5", "--ecsim-solver", "mg"],
     },
+    {
+        "id": "all6_straight_ecdi_5us",
+        "label": "ALL 6/6 Stack (5us): Straight + Axial alpha_ECDI(z) + ECsim-MG + FP32-Fused + TSC + ExactAngle + Resampling + AtomicAppend (dt=6ps)",
+        "design": "brandt2016",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": [
+            "--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json",
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2",
+            "--pusher-mode", "exact_angle",
+            "--mixed-precision",
+            "--resample-interval", "500", "--resample-ppc-min", "4", "--resample-ppc-max", "96",
+            "--fast-atomic-append",
+        ],
+    },
+    {
+        "id": "all6_diverging_ecdi_5us",
+        "label": "ALL 6/6 Stack (5us): Diverging +8.1deg + Axial alpha_ECDI(z) + ECsim-MG + FP32-Fused + TSC + ExactAngle + Resampling + AtomicAppend (dt=6ps)",
+        "design": "brandt2016-divergent",
+        "dt_ps": 6.0,
+        "target_us": 5.0,
+        "extra_args": [
+            "--alpha-z-json", "modern/scripts/brandt_ecdi_axial_scan.json",
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2",
+            "--pusher-mode", "exact_angle",
+            "--mixed-precision",
+            "--resample-interval", "500", "--resample-ppc-min", "4", "--resample-ppc-max", "96",
+            "--fast-atomic-append",
+        ],
+    },
 ]
 
 

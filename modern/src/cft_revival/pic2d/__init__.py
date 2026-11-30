@@ -22,6 +22,10 @@ from .bspline_tsc import (
     warp_deposit_node_charge_tsc,
     warp_gather_electric_field_tsc_ec,
 )
+from .cuda_smem_deposit import (
+    CudaSmemDepositor,
+    smem_deposit_available,
+)
 from .diagnostics_r6 import (
     SelfMagneticDiagnostic,
     SputterMaterial,
@@ -114,6 +118,7 @@ __version__ = "0.1.0"
 __all__ = [
     "BoundaryPotentials",
     "ChannelGeometry",
+    "CudaSmemDepositor",
     "DeviceSpeciesFP32",
     "DielectricWallConfig",
     "ECDIConfig",
@@ -178,6 +183,7 @@ __all__ = [
     "run_exact_angle_boris_warp",
     "run_subcycled_push_warp",
     "scan_ecdi_axial_profile",
+    "smem_deposit_available",
     "split_sparse_cells",
     "sputter_yield_atoms_per_ion",
     "stability_report",
