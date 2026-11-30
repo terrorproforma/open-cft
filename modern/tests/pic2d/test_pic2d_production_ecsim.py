@@ -200,3 +200,89 @@ def test_cuda_production_exact_ecsim_matches_cpu_and_mass_matrix_mode() -> None:
     r_pcg = Simulation(cfg_mod_pcg, field, backend="warp", device="cuda:0").run(5)
     r_mg = Simulation(cfg_mod_mg, field, backend="warp", device="cuda:0").run(5)
     assert float(np.max(np.abs(r_mg.phi_v - r_pcg.phi_v))) < 1.0e-6
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+def test_cuda_step_graph_ecsim_mg_matches_uncaptured_and_verifies_residual() -> None:
+    """Full-step CUDA-graphed WarpECsimMG matches uncaptured solve to < 1e-6 V and verifies FP64 residual."""
+
+    cfg = _make_dense_thruster_config(
+        field_scheme=FieldSchemeConfig("ec", 0.5, True, ecsim_solver="mg"),
+        dt_s=1.5e-11,
+        with_injection=False,
+    )
+    field = uniform_field_map(cfg.grid, b_z_t=0.05)
+
+    sim_ref = Simulation(cfg, field, backend="warp", device="cuda:0", step_graph=False)
+    st_ref = sim_ref.run(20)
+
+    sim_g = Simulation(cfg, field, backend="warp", device="cuda:0", step_graph=True)
+    st_g = sim_g.run(20)
+
+    assert sim_g.backend.step_graph is True
+    assert sim_g.backend.step_graph_active is True
+    assert sim_g.backend.graph_captures > 0
+    assert sim_g.backend.prod_ecsim is not None
+    assert sim_g.backend.prod_ecsim.last_verified_tolerance > 0.0
+    assert sim_g.backend.prod_ecsim.last_verified_residual <= sim_g.backend.prod_ecsim.last_verified_tolerance
+    assert st_g.electrons.count == st_ref.electrons.count
+    assert st_g.ions.count == st_ref.ions.count
+    phi_diff = float(np.max(np.abs(st_g.phi_v - st_ref.phi_v)))
+    assert phi_diff < 1.0e-6, f"step_graph ECsim-MG phi max diff = {phi_diff:.3e} V"
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+def test_cuda_step_graph_all6_combined_with_smem_deposit() -> None:
+    """Full-step CUDA-graphed ECsim-MG runs cleanly with all 6 upgrades + native .cu smem deposit + sort."""
+
+    from cft_revival.pic2d.particle_resampling import ResamplingConfig
+    from cft_revival.pic2d.simulation import SEEConfig
+    from cft_revival.pic2d.warp_mixed_precision import MixedPrecisionConfig
+
+    grid = Grid2D(CFT_GEOM, 12, 48)
+    cfg = PIC2DConfig(
+        grid=grid,
+        potentials=BoundaryPotentials(150.0, 0.0),
+        dt_s=1.0e-11,
+        macro_weight=5.0e6,
+        poisson=PoissonConfig2D(method="pcg", relative_tolerance=1.0e-8, max_iterations=4000),
+        limits=StabilityLimits(
+            max_omega_pe_dt=0.2,
+            max_omega_ce_dt=2.0,
+            max_cell_debye_ratio=1.0,
+            max_particle_courant=1.0,
+            max_collision_probability=0.2,
+        ),
+        seed_plasma=SeedPlasmaConfig(density_per_m3=5.0e17, electron_temperature_ev=3.0, ion_temperature_ev=0.1),
+        injection=InjectionConfig(electron_current_a=0.05, electron_temperature_ev=2.0),
+        dielectric=DielectricWallConfig(enabled=True, relative_permittivity=9.0, backing_potential_v=0.0),
+        field_scheme=FieldSchemeConfig("ec", 0.5, True, ecsim_solver="mg", shape_order=2, pusher_mode="exact_angle"),
+        mixed_precision=MixedPrecisionConfig(enabled=True),
+        resampling=ResamplingConfig(target_ppc_min=2, target_ppc_max=32),
+        resampling_interval_steps=10,
+        see=SEEConfig(enabled=True, material="BN"),
+        series_interval_steps=10,
+        runtime_stability_check_steps=10,
+        device_sync_steps=10,
+        ion_subcycle=5,
+        seed=42,
+    )
+    field = uniform_field_map(cfg.grid, b_z_t=0.05)
+    sim = Simulation(
+        cfg,
+        field,
+        backend="warp",
+        device="cuda:0",
+        step_graph=True,
+        fast_atomic_append=True,
+        particle_sort_interval=5,
+        use_cuda_smem_deposit=True,
+    )
+    st = sim.run(20)
+    assert st.step == 20
+    assert np.isfinite(st.phi_v).all()
+    assert st.electrons.count > 0
+    assert sim.backend.step_graph_active is True
+    assert sim.backend.graph_captures > 0
+    assert sim.backend.prod_ecsim is not None
+    assert sim.backend.prod_ecsim.last_verified_residual <= sim.backend.prod_ecsim.last_verified_tolerance

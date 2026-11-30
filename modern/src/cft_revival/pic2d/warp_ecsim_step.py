@@ -22,7 +22,7 @@ directly into ``WarpBackend.step``:
 
 from __future__ import annotations
 
-from math import isfinite, sqrt
+from math import ceil, isfinite, log10, sqrt
 from typing import Any
 
 import numpy as np
@@ -40,6 +40,7 @@ from .warp_poisson_ecsim_mg import (
     WarpECsimMG,
     ecsim_mg_axpy_f64_kernel,
     ecsim_mg_matvec_all_kernel,
+    ecsim_mg_rhs_with_boundary_kernel,
     ecsim_mg_sub_f64_kernel,
 )
 
@@ -253,6 +254,7 @@ class WarpProductionECsim:
         implicit_theta: float = 0.5,
         use_mass_matrix: bool = False,
         use_graph: bool = True,
+        fixed_iterations: int | None = None,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
@@ -261,6 +263,15 @@ class WarpProductionECsim:
         self.exact_ecsim = bool(exact_ecsim)
         self.implicit_theta = float(implicit_theta)
         self.use_mass_matrix = bool(use_mass_matrix) and self.exact_ecsim
+        if fixed_iterations is None:
+            rel_tol = max(float(poisson_config.relative_tolerance), 1.0e-15)
+            # Each FP32-V-cycle-preconditioned FP64 CG iteration reduces residual ~1.75 decades
+            self.fixed_iterations = max(3, min(8, int(ceil(-log10(rel_tol) / 1.75))))
+        else:
+            self.fixed_iterations = max(1, int(fixed_iterations))
+        self.polish_count = 0
+        self.last_verified_residual = 0.0
+        self.last_verified_tolerance = 0.0
         self.nr, self.nz = masks.grid.cell_shape
         self.node_count = int(np.prod(masks.grid.node_shape))
 
@@ -317,6 +328,113 @@ class WarpProductionECsim:
         self._has_warm_start = False
         self.mg.d_x.zero_()
 
+    def seed_warm_start_from_phi(self, phi_dev: Any) -> None:
+        """Seed ``self.mg.d_x`` interior unknowns from an existing potential array (e.g. checkpoint)."""
+
+        wp.copy(self.mg.d_x, phi_dev)
+        # Zero Dirichlet nodes in d_x so A * d_x matches interior-unknown convention
+        wp.launch(
+            ecsim_mg_sub_f64_kernel,
+            dim=self.node_count,
+            inputs=[self.mg.d_x, self.d_jhat_div, self.mg.unknown, self.mg.d_x],
+            device=self.device,
+        )
+        self._has_warm_start = True
+
+    def solve_modified_mg_sequence(
+        self,
+        q_e: Any,
+        q_i: Any,
+        ratio: Any,
+        surface: Any,
+        chi_scale: float,
+        phi_out: Any,
+    ) -> None:
+        """Graph-capturable zero-sync fixed-cycle ECsim-MG solve (raw launches, warm-started).
+
+        Writes directly into ``self.mg.d_cond_r/z``, updates FP32 Galerkin stencils on GPU,
+        runs ``self.fixed_iterations`` warm-started MG-PCG iterations in FP64 with FP32
+        V-cycle preconditioning, and writes full ``phi_out`` with Dirichlet boundaries.
+        """
+
+        from .warp_backend import (
+            apply_dirichlet_kernel,
+            ecsim_chi_kernel,
+            ecsim_cond_r_kernel,
+            ecsim_cond_z_kernel,
+        )
+
+        dev = self.device
+        wp.launch(
+            ecsim_chi_kernel,
+            dim=self.node_count,
+            inputs=[q_e, self.d_inv_shape_vol, self.d_plasma_node, float(chi_scale), self.d_chi],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_cond_r_kernel,
+            dim=self.masks.cond_r.size,
+            inputs=[self.d_base_cond_r, self.d_plasma_cond_r, self.d_chi, self.nz, self.mg.d_cond_r],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_cond_z_kernel,
+            dim=self.masks.cond_z.size,
+            inputs=[self.d_base_cond_z, self.d_plasma_cond_z, self.d_chi, self.nz, self.mg.d_cond_z],
+            device=dev,
+        )
+        self.mg._update_operator_device_sequence()
+        wp.launch(
+            ecsim_prod_source_kernel,
+            dim=self.node_count,
+            inputs=[q_e, q_i, ratio, surface, self.d_jhat_div, self.d_source],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_mg_matvec_all_kernel,
+            dim=self.node_count,
+            inputs=[self.d_boundary, self.mg.d_cond_r, self.mg.d_cond_z, self.nr, self.nz, self.mg.d_ax],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_mg_rhs_with_boundary_kernel,
+            dim=self.node_count,
+            inputs=[self.d_source, self.mg.d_ax, self.mg.unknown, self.mg.d_rhs],
+            device=dev,
+        )
+        self.mg._init_pcg_sequence()
+        self.mg._fixed_pcg_sequence(self.fixed_iterations)
+        wp.launch(
+            apply_dirichlet_kernel,
+            dim=self.node_count,
+            inputs=[self.mg.d_x, self.d_boundary, self.mg.unknown, phi_out],
+            device=dev,
+        )
+
+    def queue_residual_check(self) -> None:
+        """Queue device-side FP64 true residual computation before a host sync."""
+
+        self.mg._queue_true_residual_sequence()
+
+    def verify(self, phi_out: Any) -> tuple[float, float]:
+        """Verify true FP64 residual at sync; self-heal polish via full solve if above tolerance."""
+
+        scalars = self.mg.d_scalars.numpy()
+        rhs_norm = float(np.sqrt(max(float(scalars[6]), 0.0)))
+        true_res = float(np.sqrt(max(float(scalars[5]), 0.0)))
+        tol = max(self.mg.config.absolute_tolerance, self.mg.config.relative_tolerance * rhs_norm)
+        if not np.isfinite(true_res):
+            raise PIC2DConvergenceError("WarpProductionECsim fixed-cycle residual became nonfinite")
+        if true_res > tol:
+            # Self-healing polish: finish converging from warm d_x to strict FP64 tolerance
+            _, true_res, tol = self.mg.solve_device(
+                self.d_source, self.d_boundary, phi_out, warm_start=True
+            )
+            self.polish_count += 1
+        self.last_verified_residual = true_res
+        self.last_verified_tolerance = tol
+        return true_res, tol
+
     def solve_modified_mg(
         self,
         q_e: Any,
@@ -329,6 +447,7 @@ class WarpProductionECsim:
         """Solve Barnes/ECsim modified Poisson on GPU via CUDA-graphed ``WarpECsimMG``."""
 
         from .warp_backend import (
+            apply_dirichlet_kernel,
             ecsim_chi_kernel,
             ecsim_cond_r_kernel,
             ecsim_cond_z_kernel,

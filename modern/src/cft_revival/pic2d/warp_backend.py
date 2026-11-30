@@ -2288,9 +2288,12 @@ class WarpBackend:
         # CUDA-graph capture of the whole step (v1.4): one graph per step variant
         # (ion push?, ion redeposit?, accumulate?) and per particle-array allocation.
         self.step_graph = (
-            bool(step_graph) and self.device.is_cuda and not self.ecsim_active
-            and config.poisson.method in ("device-direct", "device-mg")
+            bool(step_graph) and self.device.is_cuda and (
+                (not self.ecsim_active and config.poisson.method in ("device-direct", "device-mg"))
+                or (self.prod_ecsim is not None and not self.exact_ecsim_active)
+            )
         )
+        self._ecsim_res_queued = False
         self.step_graph_active = False
         self.step_graphs: dict[tuple, Any] = {}
         self.graph_captures = 0
@@ -2508,6 +2511,22 @@ class WarpBackend:
         self._ensure_scratch(capacity)
         return new
 
+    def _shrink(self, species: DeviceSpecies, minimum: int) -> DeviceSpecies:
+        """Reallocate down (at a sync) when over-allocated > 2x (e.g. after resampling)."""
+
+        target = max(int(1.25 * minimum), 1024)
+        if species.capacity <= max(2 * minimum, 8192) or target >= species.capacity:
+            return species
+        self.step_graphs.clear()     # captured step graphs are bound to the old arrays
+        new = self._alloc_species(target)
+        if species.bound:
+            for src, dst in zip((species.r, species.z, species.vr, species.vt, species.vz, species.alive_flags, species.charge_state, species.weight_mult),
+                                (new.r, new.z, new.vr, new.vt, new.vz, new.alive_flags, new.charge_state, new.weight_mult)):
+                wp.copy(dst, src, count=species.bound)
+        new.bound = species.bound
+        new.alive = species.alive
+        return new
+
     def _upload(self, particles: ParticleArrays) -> DeviceSpecies:
         capacity = max(2 * particles.count, 1024)
         species = self._alloc_species(capacity)
@@ -2600,10 +2619,12 @@ class WarpBackend:
             injected_per_step = self.max_inject_per_step
         electrons = self.species["e"].bound if "e" in self.species else bound
         ions_b = self.species["i"].bound if "i" in self.species else bound
-        for _ in range(steps):
+        ion_sub = max(1, int(self.config.ion_subcycle))
+        for k in range(steps):
             births = birth_bound(electrons, self.probability) if self.mcc is not None else 0
             mi_i = birth_bound(electrons, self.multispecies.direct_probability) if self.multispecies is not None else 0
-            mi_e = (3 * mi_i + max(64, ions_b // 50)) if self.multispecies is not None else 0
+            stepwise_e = (max(64, ions_b // 50) if (k + 1) % ion_sub == 0 else 0) if self.multispecies is not None else 0
+            mi_e = (3 * mi_i + stepwise_e) if self.multispecies is not None else 0
             # v2.2.0: the wall's secondaries are electrons (fail-closed overflow at the sync if the reservation is exceeded)
             secondaries = see_birth_bound(electrons) if self.see_active else 0
             electrons += births + mi_e + injected_per_step + secondaries
@@ -2677,6 +2698,7 @@ class WarpBackend:
             x[~self.masks.unknown_node] = 0.0
             wp.copy(self.prod_ecsim.mg.d_x, wp.array(x.ravel(), dtype=wp.float64, device=self.device))
             self.prod_ecsim._has_warm_start = bool(np.any(x != 0.0))
+            self._ecsim_res_queued = False
         elif self.gpu_poisson is not None:
             x = state.phi_v.copy()
             x[~self.masks.unknown_node] = 0.0
@@ -2877,13 +2899,17 @@ class WarpBackend:
         neutral_step = self.spatial_on and (step_index + 1) % config.neutrals_spatial.substep_steps == 0   # type: ignore[union-attr]
         sort_step = self.particle_sort_interval > 0 and (step_index + 1) % self.particle_sort_interval == 0
 
-        if self.step_graph:
+        use_step_graph = self.step_graph and (self.prod_ecsim is None or self.prod_ecsim._has_warm_start)
+        if use_step_graph:
             self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
                               neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
+        if self.prod_ecsim is not None and use_step_graph and self.steps_since_sync + 1 >= self.sync_interval:
+            self.prod_ecsim.queue_residual_check()     # exact FP64 true residual verified & self-healed in _sync
+            self._ecsim_res_queued = True
 
         # host bookkeeping: no device reads; the bounds are upper limits on the slots in use
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
@@ -2894,7 +2920,7 @@ class WarpBackend:
             ions.bound = min(ions.bound + births, ions.capacity)
         if self.multispecies is not None:
             mi_i = birth_bound(n_bound, self.multispecies.direct_probability) if n_bound else 0
-            mi_e = 3 * mi_i + max(64, ions.bound // 50)
+            mi_e = 3 * mi_i + (max(64, ions.bound // 50) if ion_step else 0)
             electrons.bound = min(electrons.bound + mi_e, electrons.capacity)
             ions.bound = min(ions.bound + mi_i, ions.capacity)
         if self.emission_enabled:
@@ -2962,6 +2988,11 @@ class WarpBackend:
 
                     wp.load_module(module=warp_mixed_precision, device=self.device)
                     wp.load_module(module=warp_prod_fp32, device=self.device)
+                if self.prod_ecsim is not None:
+                    from . import warp_ecsim_step, warp_poisson_ecsim_mg
+
+                    wp.load_module(module=warp_poisson_ecsim_mg, device=self.device)
+                    wp.load_module(module=warp_ecsim_step, device=self.device)
             profile, self.profile = self.profile, None
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
@@ -3037,8 +3068,13 @@ class WarpBackend:
                 self._mark("window")
         if self.prod_ecsim is not None:
             if fixed_shape:
-                raise PIC2DValidationError("the ECsim MG field solve has a convergence loop and cannot be step-graph-captured")
-            if self.exact_ecsim_active:
+                if self.exact_ecsim_active:
+                    raise PIC2DValidationError("the exact ECsim field solve cannot be step-graph-captured")
+                self.prod_ecsim.solve_modified_mg_sequence(
+                    self.q_e, self.q_i, self.ratio, self.surface, self.ecsim_chi_scale, self.phi
+                )
+                iterations = self.prod_ecsim.fixed_iterations
+            elif self.exact_ecsim_active:
                 iterations, _, _ = self.prod_ecsim.solve_exact_ecsim(
                     electrons,
                     self.slots,
@@ -3337,7 +3373,7 @@ class WarpBackend:
 
             tail_bound = electrons.capacity if fixed_shape else (
                 (birth_bound(e_dim, self.probability) if self.mcc is not None and e_dim else 0)
-                + (3 * birth_bound(e_dim, self.multispecies.direct_probability) + max(64, i_dim // 50) if self.multispecies is not None else 0)
+                + (3 * birth_bound(e_dim, self.multispecies.direct_probability) + (max(64, i_dim // 50) if ion_step else 0) if self.multispecies is not None else 0)
                 + (self.max_inject_per_step if self.emission_enabled else 0)
                 + (see_birth_bound(e_dim) if self.see_active else 0)
             )
@@ -3384,6 +3420,11 @@ class WarpBackend:
             self.sync_count += 2
             if self.device_direct is not None and self.steps_since_sync >= self.sync_interval:
                 self.device_direct.verify()
+                self._record_d2h_bytes(8 * 8)
+                self.sync_count += 1
+            if self.prod_ecsim is not None and self._ecsim_res_queued:
+                self._ecsim_res_queued = False
+                self.prod_ecsim.verify(self.phi)
                 self._record_d2h_bytes(8 * 8)
                 self.sync_count += 1
             if stats[STATS_OVERFLOW] != 0.0:
@@ -3600,8 +3641,8 @@ class WarpBackend:
         ions = self.species["i"]
         need_e = self._projected_bound(electrons, True, self.sync_interval)
         need_i = self._projected_bound(ions, False, self.sync_interval)
-        self.species["e"] = self._grow(electrons, need_e)
-        self.species["i"] = self._grow(ions, need_i)
+        self.species["e"] = self._shrink(self._grow(electrons, need_e), need_e)
+        self.species["i"] = self._shrink(self._grow(ions, need_i), need_i)
         self._ensure_scratch(max(self.species["e"].capacity, self.species["i"].capacity))
         if self.spatial_on:
             # v2.5.0: neutral arrays + the per-ion-slot CEX staging; a reallocation invalidates the captured graphs

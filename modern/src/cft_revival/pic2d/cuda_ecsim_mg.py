@@ -1,0 +1,290 @@
+"""Native CUDA C++ (``.cu``) accelerator for ``WarpECsimMG``.
+
+Compiles :file:`cuda/ecsim_mg_kernels.cu` via NVRTC (with ``nvcc`` fallback and
+disk caching) and launches directly onto Warp's active CUDA stream so every
+call captures natively inside ``wp.ScopedCapture`` CUDA graphs:
+
+1. ``coarsest_sgs4_smem``: 1-block shared-memory symmetric 4-color Gauss-Seidel
+   solver for coarsest levels with ``count <= 512`` (replaces serial ``dim=1``
+   or 97-launch coarsest solve; ~55x faster).
+2. ``smooth4_smem``: 1-block shared-memory 4-color Gauss-Seidel smoother for
+   small coarse levels with ``count <= 512`` (replaces 8 launches with 1).
+3. ``galerkin_f32``: fast division-free Galerkin coarse-operator assembly
+   ``A_c = P^T A_f P`` with 5-point level-0 specialization.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .cuda_smem_deposit import (
+    _compile_with_nvrtc,
+    _cu_check,
+    _find_nvcc,
+    _load_cuda_driver,
+    smem_deposit_available,
+)
+from .models import PIC2DDeviceError
+
+try:
+    import warp as wp
+except ImportError:  # pragma: no cover - optional dependency
+    wp = None  # type: ignore[assignment]
+
+CU_MG_SRC_PATH = Path(__file__).resolve().parent / "cuda" / "ecsim_mg_kernels.cu"
+_INSTANCE_CACHE: dict[int, CudaECsimMGKernels | None] = {}
+
+
+def get_cuda_ecsim_mg_kernels(device: Any) -> CudaECsimMGKernels | None:
+    """Return cached native CUDA ECsim-MG kernels for ``device``, or None if unavailable."""
+
+    if wp is None or not getattr(device, "is_cuda", False) or not smem_deposit_available():
+        return None
+    ordinal = int(device.ordinal)
+    if ordinal not in _INSTANCE_CACHE:
+        try:
+            _INSTANCE_CACHE[ordinal] = CudaECsimMGKernels(device)
+        except Exception:
+            _INSTANCE_CACHE[ordinal] = None
+    return _INSTANCE_CACHE[ordinal]
+
+
+class CudaECsimMGKernels:
+    """Compiled native ``.cu`` kernels for ``WarpECsimMG``."""
+
+    def __init__(self, device: Any) -> None:
+        if wp is None:
+            raise PIC2DDeviceError("NVIDIA Warp is unavailable")
+        wp.init()
+        self.device = wp.get_device(device)
+        if not self.device.is_cuda:
+            raise PIC2DDeviceError("CudaECsimMGKernels requires a CUDA device")
+        drv = _load_cuda_driver()
+        if drv is None:
+            raise PIC2DDeviceError("CUDA Driver API unavailable")
+        self._drv = drv
+
+        with wp.ScopedDevice(self.device):
+            _ = wp.zeros(1, dtype=wp.int32, device=self.device)
+            wp.synchronize_device(self.device)
+
+        arch = int(self.device.arch)
+        bin_bytes = self._compile(_find_nvcc(), arch)
+
+        self._module = ctypes.c_void_p()
+        with wp.ScopedDevice(self.device):
+            _cu_check(
+                drv.cuModuleLoadData(ctypes.byref(self._module), ctypes.c_char_p(bin_bytes)),
+                "cuModuleLoadData(ecsim_mg)",
+            )
+            self._fn_coarsest = ctypes.c_void_p()
+            self._fn_smooth4 = ctypes.c_void_p()
+            self._fn_galerkin = ctypes.c_void_p()
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_coarsest), self._module, b"ecsim_mg_coarsest_sgs4_smem_f32_kernel"
+                ),
+                "cuModuleGetFunction(coarsest_sgs4_smem)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_smooth4), self._module, b"ecsim_mg_smooth4_smem_f32_kernel"
+                ),
+                "cuModuleGetFunction(smooth4_smem)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_galerkin), self._module, b"ecsim_mg_galerkin_f32_cuda_kernel"
+                ),
+                "cuModuleGetFunction(galerkin_f32)",
+            )
+        self.arch = arch
+
+    @staticmethod
+    def _compile(nvcc: str | None, arch: int) -> bytes:
+        src = CU_MG_SRC_PATH.read_bytes()
+        digest = hashlib.sha256(src).hexdigest()[:16]
+        cache_dir = Path(tempfile.gettempdir()) / "opencft_cuda_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        bin_path = cache_dir / f"ecsim_mg_kernels_sm{arch}_{digest}.cubin"
+        if bin_path.exists():
+            return bin_path.read_bytes()
+
+        compiled = _compile_with_nvrtc(src, arch)
+        if compiled is not None:
+            bin_path.write_bytes(compiled)
+            return compiled
+
+        if nvcc is None:
+            raise PIC2DDeviceError("Neither NVRTC nor nvcc could compile ecsim_mg_kernels.cu")
+        last_err = ""
+        for target_arch in (arch, min(arch, 90), 80):
+            cmd = [nvcc, "--ptx", "-O3", f"-arch=compute_{target_arch}", "-o", str(bin_path), str(CU_MG_SRC_PATH)]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0 and bin_path.exists():
+                return bin_path.read_bytes()
+            last_err = (res.stdout + "\n" + res.stderr).strip()
+        raise PIC2DDeviceError(f"nvcc PTX compilation failed:\n{last_err}")
+
+    def _stream(self) -> ctypes.c_void_p:
+        return ctypes.c_void_p(int(wp.get_stream(self.device).cuda_stream))
+
+    def coarsest_sgs4_smem(self, lvl: Any, half_sweeps: int) -> None:
+        """Launch 1-block shared-memory symmetric 4-color GS solver for ``lvl.count <= 512``."""
+
+        block = ((int(lvl.count) + 31) // 32) * 32
+        block = max(32, min(block, 512))
+        c_x = ctypes.c_void_p(int(lvl.x.ptr))
+        c_b = ctypes.c_void_p(int(lvl.b.ptr))
+        c_act = ctypes.c_void_p(int(lvl.active.ptr))
+        c_ni = ctypes.c_int(int(lvl.ni))
+        c_nj = ctypes.c_int(int(lvl.nj))
+        c_id = ctypes.c_void_p(int(lvl.inv_diag.ptr))
+        c_ae = ctypes.c_void_p(int(lvl.a_e.ptr))
+        c_an = ctypes.c_void_p(int(lvl.a_n.ptr))
+        c_ane = ctypes.c_void_p(int(lvl.a_ne.ptr))
+        c_anw = ctypes.c_void_p(int(lvl.a_nw.ptr))
+        c_hs = ctypes.c_int(int(half_sweeps))
+        params = (ctypes.c_void_p * 11)(
+            ctypes.addressof(c_x),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_act),
+            ctypes.addressof(c_ni),
+            ctypes.addressof(c_nj),
+            ctypes.addressof(c_id),
+            ctypes.addressof(c_ae),
+            ctypes.addressof(c_an),
+            ctypes.addressof(c_ane),
+            ctypes.addressof(c_anw),
+            ctypes.addressof(c_hs),
+        )
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_coarsest,
+                ctypes.c_uint(1), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(coarsest_sgs4_smem)",
+        )
+
+    def smooth4_smem(self, lvl: Any, omega: float, sweeps: int, reverse: bool) -> None:
+        """Launch 1-block shared-memory 4-color GS smoother for ``lvl.count <= 512``."""
+
+        block = ((int(lvl.count) + 31) // 32) * 32
+        block = max(32, min(block, 512))
+        c_x = ctypes.c_void_p(int(lvl.x.ptr))
+        c_b = ctypes.c_void_p(int(lvl.b.ptr))
+        c_act = ctypes.c_void_p(int(lvl.active.ptr))
+        c_ni = ctypes.c_int(int(lvl.ni))
+        c_nj = ctypes.c_int(int(lvl.nj))
+        c_id = ctypes.c_void_p(int(lvl.inv_diag.ptr))
+        c_ae = ctypes.c_void_p(int(lvl.a_e.ptr))
+        c_an = ctypes.c_void_p(int(lvl.a_n.ptr))
+        c_ane = ctypes.c_void_p(int(lvl.a_ne.ptr))
+        c_anw = ctypes.c_void_p(int(lvl.a_nw.ptr))
+        c_om = ctypes.c_float(float(omega))
+        c_sw = ctypes.c_int(int(sweeps))
+        c_rev = ctypes.c_int(1 if reverse else 0)
+        params = (ctypes.c_void_p * 13)(
+            ctypes.addressof(c_x),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_act),
+            ctypes.addressof(c_ni),
+            ctypes.addressof(c_nj),
+            ctypes.addressof(c_id),
+            ctypes.addressof(c_ae),
+            ctypes.addressof(c_an),
+            ctypes.addressof(c_ane),
+            ctypes.addressof(c_anw),
+            ctypes.addressof(c_om),
+            ctypes.addressof(c_sw),
+            ctypes.addressof(c_rev),
+        )
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_smooth4,
+                ctypes.c_uint(1), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(smooth4_smem)",
+        )
+
+    def galerkin_f32(self, fine: Any, coarse: Any, *, is_5pt: bool) -> None:
+        """Launch fast division-free Galerkin coarse-operator assembly ``A_c = P^T A_f P``."""
+
+        c_ni_f = ctypes.c_int(int(fine.ni))
+        c_nj_f = ctypes.c_int(int(fine.nj))
+        c_fa = ctypes.c_void_p(int(fine.active.ptr))
+        c_fd = ctypes.c_void_p(int(fine.diag.ptr))
+        c_fae = ctypes.c_void_p(int(fine.a_e.ptr))
+        c_fan = ctypes.c_void_p(int(fine.a_n.ptr))
+        c_fane = ctypes.c_void_p(int(fine.a_ne.ptr))
+        c_fanw = ctypes.c_void_p(int(fine.a_nw.ptr))
+        c_ri = ctypes.c_void_p(int(fine.r_idx.ptr))
+        c_rw = ctypes.c_void_p(int(fine.r_w.ptr))
+        c_pi = ctypes.c_void_p(int(fine.p_idx.ptr))
+        c_pw = ctypes.c_void_p(int(fine.p_w.ptr))
+        c_ca = ctypes.c_void_p(int(coarse.active.ptr))
+        c_ni_c = ctypes.c_int(int(coarse.ni))
+        c_nj_c = ctypes.c_int(int(coarse.nj))
+        c_5pt = ctypes.c_int(1 if is_5pt else 0)
+        c_cd = ctypes.c_void_p(int(coarse.diag.ptr))
+        c_cid = ctypes.c_void_p(int(coarse.inv_diag.ptr))
+        c_cae = ctypes.c_void_p(int(coarse.a_e.ptr))
+        c_can = ctypes.c_void_p(int(coarse.a_n.ptr))
+        c_cane = ctypes.c_void_p(int(coarse.a_ne.ptr))
+        c_canw = ctypes.c_void_p(int(coarse.a_nw.ptr))
+        params = (ctypes.c_void_p * 22)(
+            ctypes.addressof(c_ni_f),
+            ctypes.addressof(c_nj_f),
+            ctypes.addressof(c_fa),
+            ctypes.addressof(c_fd),
+            ctypes.addressof(c_fae),
+            ctypes.addressof(c_fan),
+            ctypes.addressof(c_fane),
+            ctypes.addressof(c_fanw),
+            ctypes.addressof(c_ri),
+            ctypes.addressof(c_rw),
+            ctypes.addressof(c_pi),
+            ctypes.addressof(c_pw),
+            ctypes.addressof(c_ca),
+            ctypes.addressof(c_ni_c),
+            ctypes.addressof(c_nj_c),
+            ctypes.addressof(c_5pt),
+            ctypes.addressof(c_cd),
+            ctypes.addressof(c_cid),
+            ctypes.addressof(c_cae),
+            ctypes.addressof(c_can),
+            ctypes.addressof(c_cane),
+            ctypes.addressof(c_canw),
+        )
+        block = 128
+        grid_x = max((int(coarse.count) + block - 1) // block, 1)
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_galerkin,
+                ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(galerkin_f32)",
+        )
+
+
+__all__ = ["CudaECsimMGKernels", "get_cuda_ecsim_mg_kernels"]

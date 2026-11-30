@@ -826,7 +826,7 @@ def main() -> None:
         field,
         cross_sections=xs_v2,
         backend="warp-cuda",
-        step_graph=(args.ecsim_c == 0.0 and not args.exact_ecsim),
+        step_graph=(not args.exact_ecsim),
         fast_atomic_append=bool(args.fast_atomic_append),
         particle_sort_interval=int(args.particle_sort_interval),
         use_cuda_smem_deposit=bool(args.cuda_smem_deposit),

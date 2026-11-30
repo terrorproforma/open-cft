@@ -997,6 +997,74 @@ if wp is not None:
             out[n] = a[n] - b[n]
 
     @wp.kernel
+    def ecsim_mg_coarsest_sgs_f32_kernel(
+        x: wp.array(dtype=F32),
+        b: wp.array(dtype=F32),
+        active: wp.array(dtype=wp.int32),
+        ni: int,
+        nj: int,
+        inv_diag: wp.array(dtype=F32),
+        a_e: wp.array(dtype=F32),
+        a_n: wp.array(dtype=F32),
+        a_ne: wp.array(dtype=F32),
+        a_nw: wp.array(dtype=F32),
+        half_sweeps: int,
+    ):
+        """Fused single-launch symmetric Gauss-Seidel solver on the tiny coarsest level."""
+
+        count = ni * nj
+        for n in range(count):
+            x[n] = F32(0.0)
+        for _ in range(half_sweeps):
+            # Forward sweep
+            for n in range(count):
+                if active[n] != 0:
+                    i = n / nj
+                    j = n - i * nj
+                    off = F32(0.0)
+                    if j + 1 < nj:
+                        off += a_e[n] * x[n + 1]
+                    if j > 0:
+                        off += a_e[n - 1] * x[n - 1]
+                    if i + 1 < ni:
+                        off += a_n[n] * x[n + nj]
+                        if j + 1 < nj:
+                            off += a_ne[n] * x[n + nj + 1]
+                        if j > 0:
+                            off += a_nw[n] * x[n + nj - 1]
+                    if i > 0:
+                        off += a_n[n - nj] * x[n - nj]
+                        if j > 0:
+                            off += a_ne[n - nj - 1] * x[n - nj - 1]
+                        if j + 1 < nj:
+                            off += a_nw[n - nj + 1] * x[n - nj + 1]
+                    x[n] = (b[n] - off) * inv_diag[n]
+            # Backward sweep (ensures exact symmetry M = (D + L) D^-1 (D + U) for PCG)
+            for k in range(count):
+                n = count - 1 - k
+                if active[n] != 0:
+                    i = n / nj
+                    j = n - i * nj
+                    off = F32(0.0)
+                    if j + 1 < nj:
+                        off += a_e[n] * x[n + 1]
+                    if j > 0:
+                        off += a_e[n - 1] * x[n - 1]
+                    if i + 1 < ni:
+                        off += a_n[n] * x[n + nj]
+                        if j + 1 < nj:
+                            off += a_ne[n] * x[n + nj + 1]
+                        if j > 0:
+                            off += a_nw[n] * x[n + nj - 1]
+                    if i > 0:
+                        off += a_n[n - nj] * x[n - nj]
+                        if j > 0:
+                            off += a_ne[n - nj - 1] * x[n - nj - 1]
+                        if j + 1 < nj:
+                            off += a_nw[n - nj + 1] * x[n - nj + 1]
+                    x[n] = (b[n] - off) * inv_diag[n]
+
+    @wp.kernel
     def ecsim_mg_zero_slot_kernel(buf: wp.array(dtype=F64), slot: int):
         buf[slot] = F64(0.0)
 
@@ -1325,6 +1393,11 @@ class WarpECsimMG:
         self._vcycle_graph: Any = None
         self._init_pcg_graph: Any = None
         self._pcg_block_graph: Any = None
+        self._cuda_mg: Any = None
+        if self.device.is_cuda:
+            from .cuda_ecsim_mg import get_cuda_ecsim_mg_kernels
+
+            self._cuda_mg = get_cuda_ecsim_mg_kernels(self.device)
         self.op_scale: float = 1.0
         if self.device_coarsest:
             wp.copy(
@@ -1418,33 +1491,36 @@ class WarpECsimMG:
         for depth in range(len(self.levels) - 1):
             fine = self.levels[depth]
             coarse = self.levels[depth + 1]
-            wp.launch(
-                ecsim_mg_galerkin_f32_kernel,
-                dim=coarse.count,
-                inputs=[
-                    fine.ni,
-                    fine.nj,
-                    fine.active,
-                    fine.diag,
-                    fine.a_e,
-                    fine.a_n,
-                    fine.a_ne,
-                    fine.a_nw,
-                    fine.r_idx,
-                    fine.r_w,
-                    fine.p_idx,
-                    fine.p_w,
-                    coarse.active,
-                    coarse.nj,
-                    coarse.diag,
-                    coarse.inv_diag,
-                    coarse.a_e,
-                    coarse.a_n,
-                    coarse.a_ne,
-                    coarse.a_nw,
-                ],
-                device=self.device,
-            )
+            if self._cuda_mg is not None:
+                self._cuda_mg.galerkin_f32(fine, coarse, is_5pt=(depth == 0))
+            else:
+                wp.launch(
+                    ecsim_mg_galerkin_f32_kernel,
+                    dim=coarse.count,
+                    inputs=[
+                        fine.ni,
+                        fine.nj,
+                        fine.active,
+                        fine.diag,
+                        fine.a_e,
+                        fine.a_n,
+                        fine.a_ne,
+                        fine.a_nw,
+                        fine.r_idx,
+                        fine.r_w,
+                        fine.p_idx,
+                        fine.p_w,
+                        coarse.active,
+                        coarse.nj,
+                        coarse.diag,
+                        coarse.inv_diag,
+                        coarse.a_e,
+                        coarse.a_n,
+                        coarse.a_ne,
+                        coarse.a_nw,
+                    ],
+                    device=self.device,
+                )
 
     def update_operator_device(self, d_cond_r: Any, d_cond_z: Any) -> None:
         """Zero-sync on-device operator update (rebuilds level-0 and Galerkin coarse stencils on GPU)."""
@@ -1518,33 +1594,36 @@ class WarpECsimMG:
         for depth in range(len(self.levels) - 1):
             fine = self.levels[depth]
             coarse = self.levels[depth + 1]
-            wp.launch(
-                ecsim_mg_galerkin_f32_kernel,
-                dim=coarse.count,
-                inputs=[
-                    fine.ni,
-                    fine.nj,
-                    fine.active,
-                    fine.diag,
-                    fine.a_e,
-                    fine.a_n,
-                    fine.a_ne,
-                    fine.a_nw,
-                    fine.r_idx,
-                    fine.r_w,
-                    fine.p_idx,
-                    fine.p_w,
-                    coarse.active,
-                    coarse.nj,
-                    coarse.diag,
-                    coarse.inv_diag,
-                    coarse.a_e,
-                    coarse.a_n,
-                    coarse.a_ne,
-                    coarse.a_nw,
-                ],
-                device=self.device,
-            )
+            if self._cuda_mg is not None:
+                self._cuda_mg.galerkin_f32(fine, coarse, is_5pt=(depth == 0))
+            else:
+                wp.launch(
+                    ecsim_mg_galerkin_f32_kernel,
+                    dim=coarse.count,
+                    inputs=[
+                        fine.ni,
+                        fine.nj,
+                        fine.active,
+                        fine.diag,
+                        fine.a_e,
+                        fine.a_n,
+                        fine.a_ne,
+                        fine.a_nw,
+                        fine.r_idx,
+                        fine.r_w,
+                        fine.p_idx,
+                        fine.p_w,
+                        coarse.active,
+                        coarse.nj,
+                        coarse.diag,
+                        coarse.inv_diag,
+                        coarse.a_e,
+                        coarse.a_n,
+                        coarse.a_ne,
+                        coarse.a_nw,
+                    ],
+                    device=self.device,
+                )
 
         # Invert tiny coarsest level (<= 512 unknowns) on host in FP64 and upload transposed FP32 inverse
         coarsest = self.levels[-1]
@@ -1635,12 +1714,28 @@ class WarpECsimMG:
         lvl = self.levels[depth]
         if depth == len(self.levels) - 1:
             if self.device_coarsest:
-                wp.launch(ecsim_mg_coarsest_zero_kernel, dim=lvl.count, inputs=[lvl.x], device=self.device)
-                half = self.coarsest_gs_sweeps // 2
-                for _ in range(half):
-                    self._smooth_f32(depth, reverse=False)
-                for _ in range(half):
-                    self._smooth_f32(depth, reverse=True)
+                half = max(1, self.coarsest_gs_sweeps // 2)
+                if self._cuda_mg is not None and lvl.count <= 512:
+                    self._cuda_mg.coarsest_sgs4_smem(lvl, half)
+                else:
+                    wp.launch(
+                        ecsim_mg_coarsest_sgs_f32_kernel,
+                        dim=1,
+                        inputs=[
+                            lvl.x,
+                            lvl.b,
+                            lvl.active,
+                            lvl.ni,
+                            lvl.nj,
+                            lvl.inv_diag,
+                            lvl.a_e,
+                            lvl.a_n,
+                            lvl.a_ne,
+                            lvl.a_nw,
+                            half,
+                        ],
+                        device=self.device,
+                    )
             else:
                 wp.launch(
                     ecsim_mg_dense_f32_kernel,
@@ -1650,8 +1745,18 @@ class WarpECsimMG:
                 )
             return
 
-        for _ in range(self.config.pre_sweeps):
-            self._smooth_f32(depth, reverse=False)
+        use_smem_smooth = (
+            self._cuda_mg is not None
+            and depth > 0
+            and lvl.count <= 512
+            and self.config.smoother == "rbgs"
+        )
+        if use_smem_smooth:
+            if self.config.pre_sweeps > 0:
+                self._cuda_mg.smooth4_smem(lvl, float(self.config.gs_omega), int(self.config.pre_sweeps), False)
+        else:
+            for _ in range(self.config.pre_sweeps):
+                self._smooth_f32(depth, reverse=False)
 
         coarse = self.levels[depth + 1]
         wp.launch(
@@ -1682,8 +1787,12 @@ class WarpECsimMG:
             inputs=[coarse.x, lvl.p_idx, lvl.p_w, lvl.active, lvl.x],
             device=self.device,
         )
-        for _ in range(self.config.post_sweeps):
-            self._smooth_f32(depth, reverse=True)
+        if use_smem_smooth:
+            if self.config.post_sweeps > 0:
+                self._cuda_mg.smooth4_smem(lvl, float(self.config.gs_omega), int(self.config.post_sweeps), True)
+        else:
+            for _ in range(self.config.post_sweeps):
+                self._smooth_f32(depth, reverse=True)
 
     def _run_vcycle_f32(self) -> None:
         if self.use_graph:
@@ -1749,6 +1858,44 @@ class WarpECsimMG:
         self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
         wp.copy(self.d_p, self.d_z)
         self._dot_to_slot(self.d_r, self.d_z, 0)
+
+    def _fixed_pcg_sequence(self, n_iters: int) -> None:
+        """Issue ``n_iters`` graph-capturable MG-PCG iterations (skips unused final V-cycle)."""
+
+        count = max(1, int(n_iters))
+        for k in range(count):
+            self._matvec_f64(self.d_p, self.d_q)
+            self._dot_to_slot(self.d_p, self.d_q, 1)
+            wp.launch(ecsim_mg_pcg_alpha_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
+            wp.launch(
+                ecsim_mg_pcg_xr_update_kernel,
+                dim=self.node_count,
+                inputs=[self.d_x, self.d_r, self.d_p, self.d_q, self.unknown, self.d_scalars],
+                device=self.device,
+            )
+            if k + 1 < count:
+                self._dot_to_slot(self.d_r, self.d_r, 5)
+                self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
+                self._dot_to_slot(self.d_r, self.d_z, 4)
+                wp.launch(ecsim_mg_pcg_beta_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
+                wp.launch(
+                    ecsim_mg_pcg_dir_kernel,
+                    dim=self.node_count,
+                    inputs=[self.d_p, self.d_z, self.unknown, self.d_scalars],
+                    device=self.device,
+                )
+
+    def _queue_true_residual_sequence(self) -> None:
+        """Compute exact FP64 ``||b - A x||_2^2`` into ``d_scalars[5]`` on device."""
+
+        self._matvec_f64(self.d_x, self.d_ax)
+        wp.launch(
+            ecsim_mg_sub_f64_kernel,
+            dim=self.node_count,
+            inputs=[self.d_rhs, self.d_ax, self.unknown, self.d_r],
+            device=self.device,
+        )
+        self._dot_to_slot(self.d_r, self.d_r, 5)
 
     def _pcg_block_sequence(self) -> None:
         for _ in range(self.block_iterations):
