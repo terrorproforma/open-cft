@@ -178,6 +178,15 @@ def stream_seed(seed: int, step: int, stream: int) -> int:
 if wp is not None:
     F64 = wp.float64
 
+    from .bspline_tsc import (
+        deposit_tsc_fixed_kernel,
+        deposit_tsc_fixed_q_kernel,
+        tsc_dweights_vec,
+        tsc_indices_1d,
+        tsc_weights_vec,
+    )
+    from .magnetized_pusher import exact_angle_boris_wp, gather_b_bilinear_wp
+
     # ------------------------------------------------------------------ deposition
     @wp.kernel
     def deposit_fixed_kernel(
@@ -657,6 +666,9 @@ if wp is not None:
         recycle_cell: wp.array(dtype=wp.int64), recycle_units: int,
         # Lewis (1970) energy-conserving staggered edge-field gather (ec_gather=1 reads phi directly)
         phi: wp.array(dtype=F64), ec_gather: int,
+        # Impact #4 (TSC 2nd-order B-spline) and Impact #5 (exact-angle / subcycled magnetized pusher)
+        fold_map: wp.array(dtype=wp.int32), shape_order: int,
+        pusher_mode: int, max_sub_omega_ce_dt: F64, max_substeps: int,
     ):
         # stats layout (see WarpBackend.STATS): counts at count_slot+code-1, energies at
         # energy_slot+code-1, momenta at pz_slot+code-1, work at 0, max speed^2 at 1, invalid at 2,
@@ -690,7 +702,48 @@ if wp is not None:
             n10 = n00 + stride
             n01 = n00 + 1
             n11 = n10 + 1
-            if ec_gather != 0:
+            if shape_order == 2:
+                ur = wp.clamp(rp / dr, F64(0.0), F64(nr))
+                uz = wp.clamp((zp - z_min) / dz, F64(0.0), F64(nz))
+                kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+                kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+                dr_off = ur - F64(kr)
+                dz_off = uz - F64(kz)
+                ir_t = tsc_indices_1d(kr, nr + 1, 1)
+                jz_t = tsc_indices_1d(kz, nz + 1, 0)
+                wr_t = tsc_weights_vec(dr_off)
+                wz_t = tsc_weights_vec(dz_off)
+                dwr_t = tsc_dweights_vec(dr_off, F64(1.0) / dr)
+                dwz_t = tsc_dweights_vec(dz_off, F64(1.0) / dz)
+                r0 = ir_t[0] * stride
+                r1 = ir_t[1] * stride
+                r2 = ir_t[2] * stride
+                j0 = jz_t[0]
+                j1 = jz_t[1]
+                j2 = jz_t[2]
+                tp00 = phi[fold_map[r0 + j0]]
+                tp10 = phi[fold_map[r1 + j0]]
+                tp20 = phi[fold_map[r2 + j0]]
+                tp01 = phi[fold_map[r0 + j1]]
+                tp11 = phi[fold_map[r1 + j1]]
+                tp21 = phi[fold_map[r2 + j1]]
+                tp02 = phi[fold_map[r0 + j2]]
+                tp12 = phi[fold_map[r1 + j2]]
+                tp22 = phi[fold_map[r2 + j2]]
+                grad_r = (
+                    wz_t[0] * (dwr_t[0] * (tp00 - tp10) + dwr_t[2] * (tp20 - tp10))
+                    + wz_t[1] * (dwr_t[0] * (tp01 - tp11) + dwr_t[2] * (tp21 - tp11))
+                    + wz_t[2] * (dwr_t[0] * (tp02 - tp12) + dwr_t[2] * (tp22 - tp12))
+                )
+                if rp <= F64(0.0):
+                    grad_r = F64(0.0)
+                tq0 = wr_t[0] * tp00 + wr_t[1] * tp10 + wr_t[2] * tp20
+                tq1 = wr_t[0] * tp01 + wr_t[1] * tp11 + wr_t[2] * tp21
+                tq2 = wr_t[0] * tp02 + wr_t[1] * tp12 + wr_t[2] * tp22
+                grad_z = dwz_t[0] * (tq0 - tq1) + dwz_t[2] * (tq2 - tq1)
+                ex = -grad_r
+                ez = -grad_z
+            elif ec_gather != 0:
                 p00 = phi[n00]
                 p10 = phi[n10]
                 p01 = phi[n01]
@@ -739,6 +792,77 @@ if wp is not None:
                 vt_new = -vx_n1 * sin_a + vy_n1 * cos_a
                 vz_new = vz_n1
                 z_new = zp + vbar_z * dt
+            elif pusher_mode == 1:
+                v = exact_angle_boris_wp(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
+                x_new = rp + v[0] * dt
+                y_new = v[1] * dt
+                r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+                cos_a = F64(1.0)
+                sin_a = F64(0.0)
+                if r_new > F64(0.0):
+                    cos_a = x_new / r_new
+                    sin_a = y_new / r_new
+                vr_new = v[0] * cos_a + v[1] * sin_a
+                vt_new = -v[0] * sin_a + v[1] * cos_a
+                vz_new = v[2]
+                z_new = zp + vz_new * dt
+            elif pusher_mode == 2:
+                c_sub = F64(299792458.0)
+                inv_c2_sub = F64(1.0) / (c_sub * c_sub)
+                sp2_0 = vx0 * vx0 + vy0 * vy0 + vz0 * vz0
+                gamma0 = F64(1.0) / wp.sqrt(F64(1.0) - sp2_0 * inv_c2_sub)
+                b_mag0 = wp.sqrt(bx * bx + bz * bz)
+                omega_dt = wp.abs(q_eff) * b_mag0 * wp.abs(dt) / (mass * gamma0)
+                n_sub = wp.clamp(int(wp.ceil(omega_dt / max_sub_omega_ce_dt)), 1, max_substeps)
+                dt_sub = dt / F64(n_sub)
+                half_dt_sub = F64(0.5) * dt_sub
+                rs = rp
+                zs = zp
+                vrs = vx0
+                vts = vy0
+                vzs = vz0
+                xs = rs + vrs * half_dt_sub
+                ys = vts * half_dt_sub
+                r_tmp = wp.sqrt(xs * xs + ys * ys)
+                ca = F64(1.0)
+                sa = F64(0.0)
+                if r_tmp > F64(0.0):
+                    ca = xs / r_tmp
+                    sa = ys / r_tmp
+                vr_tmp = vrs * ca + vts * sa
+                vt_tmp = -vrs * sa + vts * ca
+                rs = r_tmp
+                zs = zs + vzs * half_dt_sub
+                vrs = vr_tmp
+                vts = vt_tmp
+                for ks in range(n_sub):
+                    bk = gather_b_bilinear_wp(b_r, b_z, rs, zs, dr, dz, z_min, nr, nz)
+                    vk = exact_angle_boris_wp(vrs, vts, vzs, ex, ez, bk[0], bk[1], q_eff, mass, dt_sub)
+                    vrs = vk[0]
+                    vts = vk[1]
+                    vzs = vk[2]
+                    d_dt = dt_sub
+                    if ks == n_sub - 1:
+                        d_dt = half_dt_sub
+                    xs = rs + vrs * d_dt
+                    ys = vts * d_dt
+                    r_tmp = wp.sqrt(xs * xs + ys * ys)
+                    ca = F64(1.0)
+                    sa = F64(0.0)
+                    if r_tmp > F64(0.0):
+                        ca = xs / r_tmp
+                        sa = ys / r_tmp
+                    vr_tmp = vrs * ca + vts * sa
+                    vt_tmp = -vrs * sa + vts * ca
+                    rs = r_tmp
+                    zs = zs + vzs * d_dt
+                    vrs = vr_tmp
+                    vts = vt_tmp
+                r_new = rs
+                z_new = zs
+                vr_new = vrs
+                vt_new = vts
+                vz_new = vzs
             else:
                 v = relativistic_boris(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
                 x_new = rp + v[0] * dt
@@ -1914,6 +2038,29 @@ class WarpBackend:
         self.ec_gather_active = bool(config.ec_gather_active)
         self.ecsim_active = bool(config.ecsim_active)
         self.exact_ecsim_active = bool(config.exact_ecsim_active)
+        self.shape_order = int(config.shape_order)
+        self.pusher_mode_int = (
+            1 if config.pusher_mode == "exact_angle" else (2 if config.pusher_mode == "subcycled" else 0)
+        )
+        self.max_sub_omega_ce_dt = (
+            float(config.field_scheme.max_sub_omega_ce_dt) if config.field_scheme is not None else 0.2
+        )
+        self.max_substeps = int(config.field_scheme.max_substeps) if config.field_scheme is not None else 16
+        self._shape_vol_m3 = masks.shape_volume_m3
+        if self.shape_order == 2:
+            from .bspline_tsc import build_plasma_fold_map, tsc_shape_volume_m3
+
+            fmap = build_plasma_fold_map(masks)
+            self.tsc_fold_map = i32(fmap)
+            self._shape_vol_m3 = tsc_shape_volume_m3(masks, fold_map=fmap)
+            tsc_c2s = np.where(
+                masks.plasma_node,
+                masks.geometric_volume_m3 / np.where(self._shape_vol_m3 > 0.0, self._shape_vol_m3, np.inf),
+                0.0,
+            )
+            self.ratio = f64(tsc_c2s)
+        else:
+            self.tsc_fold_map = wp.zeros(1, dtype=wp.int32, device=dev)
         self.ecsim_chi_scale = (
             float(config.field_scheme.semi_implicit_c) * (config.dt_s**2) * ELEMENTARY_CHARGE_C / (8.8541878128e-12 * ELECTRON_MASS_KG)
             if self.ecsim_active and config.field_scheme is not None else 0.0
@@ -1960,6 +2107,18 @@ class WarpBackend:
         else:
             self.host_poisson = Poisson2D(masks, config.poisson)
             self.source_dev = wp.zeros(self.node_count, dtype=wp.float64, device=dev)
+        if self.shape_order == 2:
+            inv_sv = np.zeros(grid.node_shape, dtype=np.float64)
+            inv_sv[masks.plasma_node] = 1.0 / self._shape_vol_m3[masks.plasma_node]
+            inv_sv_dev = f64(inv_sv)
+            if self.gpu_poisson is not None:
+                self.gpu_poisson.ratio = self.ratio
+                if self.gpu_poisson.ecsim:
+                    self.gpu_poisson.inv_shape_vol = inv_sv_dev
+            if self.device_direct is not None:
+                self.device_direct.ratio = self.ratio
+            if self.prod_ecsim is not None:
+                self.prod_ecsim.d_inv_shape_vol = inv_sv_dev
         code_r, code_z = efield_stencil_codes(masks)
         self.code_r = i32(code_r)
         self.code_z = i32(code_z)
@@ -1974,7 +2133,7 @@ class WarpBackend:
         self.plasma_node = i32(masks.plasma_node)
         self.top_cell = i32(masks.top_plasma_cell)
         inverse_volume = np.zeros(grid.node_shape)
-        inverse_volume[masks.plasma_node] = 1.0 / (ELEMENTARY_CHARGE_C * masks.shape_volume_m3[masks.plasma_node])
+        inverse_volume[masks.plasma_node] = 1.0 / (ELEMENTARY_CHARGE_C * self._shape_vol_m3[masks.plasma_node])
         self.inverse_volume = f64(inverse_volume)
         # v2.0.4: occupancy floor of the runtime omega_pe dt statistic as a deposited charge (a run constant: safe inside the CUDA graph)
         self.omega_pe_gate_min_charge_c = float(omega_pe_gate_min_macro_particles(config) * ELEMENTARY_CHARGE_C * config.macro_weight)
@@ -2506,7 +2665,21 @@ class WarpBackend:
         if redo:
             accumulator.zero_()
             if dim:
-                if slot == 1 and getattr(self, "_has_ion_charge_states", False) and species.charge_state is not None:
+                has_q = slot == 1 and getattr(self, "_has_ion_charge_states", False) and species.charge_state is not None
+                if self.shape_order == 2:
+                    if has_q:
+                        wp.launch(deposit_tsc_fixed_q_kernel, dim=dim,
+                                  inputs=[species.r, species.z, species.alive_flags, species.charge_state,
+                                          self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                          self.nr, self.nz, FIXED_POINT_SCALE, self.tsc_fold_map, accumulator],
+                                  device=self.device)
+                    else:
+                        wp.launch(deposit_tsc_fixed_kernel, dim=dim,
+                                  inputs=[species.r, species.z, species.alive_flags,
+                                          self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                          self.nr, self.nz, FIXED_POINT_SCALE, self.tsc_fold_map, accumulator],
+                                  device=self.device)
+                elif has_q:
                     wp.launch(deposit_fixed_q_kernel, dim=dim,
                               inputs=[species.r, species.z, species.alive_flags, species.charge_state,
                                       self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
@@ -2525,7 +2698,7 @@ class WarpBackend:
         electrons = self.species["e"]
         ions = self.species["i"]
         ion_step = (step_index + 1) % config.ion_subcycle == 0
-        redo_ions = self.ions_dirty
+        redo_ions = self.ions_dirty or (self.shape_order == 2 and (self.mcc is not None or self.multispecies is not None))
         n_bound = electrons.bound
         # v2.0.5: electron moments every K-th accumulated step (K = 1: every step, the v1.4-v2.0.4 behaviour);
         # the phase is anchored on the window's accumulated-step count, so a window reset restarts it
@@ -2606,6 +2779,14 @@ class WarpBackend:
                     from . import warp_fast_append
 
                     wp.load_module(module=warp_fast_append, device=self.device)
+                if self.shape_order == 2:
+                    from . import bspline_tsc
+
+                    wp.load_module(module=bspline_tsc, device=self.device)
+                if self.pusher_mode_int != 0:
+                    from . import magnetized_pusher
+
+                    wp.load_module(module=magnetized_pusher, device=self.device)
             profile, self.profile = self.profile, None
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
@@ -2767,7 +2948,9 @@ class WarpBackend:
                         IEDF_BINS / self.iedf_max_ev, THETA_BINS / 90.0,
                         self.see_hit_e if is_electron else self.see_hit_i,
                         recycle_cell, 0 if is_electron else recycle_units,
-                        self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0)],
+                        self.phi, 2 if (is_electron and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0),
+                        self.tsc_fold_map, self.shape_order,
+                        self.pusher_mode_int, self.max_sub_omega_ce_dt, self.max_substeps],
                 device=dev,
             )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,

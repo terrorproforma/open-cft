@@ -551,6 +551,7 @@ def stability_report(
     limits: StabilityLimits = StabilityLimits(),
     relax_omega_pe: bool = False,
     relax_debye: bool = False,
+    relax_omega_ce: bool = False,
 ) -> StabilityReport2D:
     """Evaluate explicit-PIC gates for a configured or observed state.
 
@@ -582,7 +583,7 @@ def stability_report(
     violations: list[str] = []
     if not relax_omega_pe and omega_pe * dt > limits.max_omega_pe_dt:
         violations.append("plasma-frequency timestep limit exceeded")
-    if omega_ce * dt > limits.max_omega_ce_dt:
+    if not relax_omega_ce and omega_ce * dt > limits.max_omega_ce_dt:
         violations.append("cyclotron timestep limit exceeded")
     if not relax_debye and cell_ratio > limits.max_cell_debye_ratio:
         violations.append("cell size exceeds the Debye-length limit")
@@ -691,6 +692,10 @@ class FieldSchemeConfig:
     exact_ecsim: bool = False
     implicit_theta: float = 0.5
     ecsim_solver: Literal["auto", "pcg", "mg", "mass-matrix"] = "auto"
+    shape_order: Literal[1, 2] = 1
+    pusher_mode: Literal["boris", "exact_angle", "subcycled"] = "boris"
+    max_sub_omega_ce_dt: float = 0.2
+    max_substeps: int = 16
 
     def __post_init__(self) -> None:
         if self.gather not in ("mc", "ec"):
@@ -708,10 +713,22 @@ class FieldSchemeConfig:
             raise PIC2DValidationError("ecsim_solver must be 'auto', 'pcg', 'mg', or 'mass-matrix'")
         if self.exact_ecsim and self.gather != "ec":
             raise PIC2DValidationError("exact_ecsim=True requires gather='ec'")
+        if isinstance(self.shape_order, bool) or self.shape_order not in (1, 2):
+            raise PIC2DValidationError("shape_order must be 1 (CIC) or 2 (TSC quadratic B-spline)")
+        if self.pusher_mode not in ("boris", "exact_angle", "subcycled"):
+            raise PIC2DValidationError("pusher_mode must be 'boris', 'exact_angle', or 'subcycled'")
+        object.__setattr__(self, "max_sub_omega_ce_dt", _positive("max_sub_omega_ce_dt", self.max_sub_omega_ce_dt))
+        object.__setattr__(self, "max_substeps", _integer("max_substeps", self.max_substeps, 1))
 
     @property
     def active(self) -> bool:
-        return self.gather != "mc" or self.semi_implicit_c > 0.0 or self.exact_ecsim
+        return (
+            self.gather != "mc"
+            or self.semi_implicit_c > 0.0
+            or self.exact_ecsim
+            or self.shape_order != 1
+            or self.pusher_mode != "boris"
+        )
 
     def to_dict(self) -> dict[str, object]:
         record: dict[str, object] = {
@@ -725,6 +742,13 @@ class FieldSchemeConfig:
             record["implicit_theta"] = self.implicit_theta
         if self.ecsim_solver != "auto":
             record["ecsim_solver"] = self.ecsim_solver
+        if self.shape_order != 1:
+            record["shape_order"] = self.shape_order
+        if self.pusher_mode != "boris":
+            record["pusher_mode"] = self.pusher_mode
+            if self.pusher_mode == "subcycled":
+                record["max_sub_omega_ce_dt"] = self.max_sub_omega_ce_dt
+                record["max_substeps"] = self.max_substeps
         return record
 
 

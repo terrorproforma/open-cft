@@ -419,8 +419,24 @@ class PIC2DConfig:
         return self.field_scheme is not None and self.field_scheme.exact_ecsim
 
     @property
+    def shape_order(self) -> int:
+        """Particle shape-function order: 1 = CIC (bilinear), 2 = TSC (quadratic B-spline)."""
+
+        return 1 if self.field_scheme is None else int(self.field_scheme.shape_order)
+
+    @property
+    def pusher_mode(self) -> str:
+        """Magnetized pusher mode: 'boris', 'exact_angle', or 'subcycled'."""
+
+        return "boris" if self.field_scheme is None else str(self.field_scheme.pusher_mode)
+
+    @property
+    def magnetized_pusher_active(self) -> bool:
+        return self.pusher_mode in ("exact_angle", "subcycled")
+
+    @property
     def field_scheme_active(self) -> bool:
-        return self.ec_gather_active or self.ecsim_active
+        return self.field_scheme is not None and self.field_scheme.active
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -1101,6 +1117,20 @@ class CPUBackend:
         # v2.0: two-zone neutral density shape (1 in the channel, free-molecular cone in the plume)
         self.neutral_shape_cell = neutral_shape_cells(masks)
         self.emission_rate_per_step = config.initial_emission_rate_per_step
+        # Impact #4: 2nd-order Quadratic B-Spline (TSC) node fold map, shape volumes, and charge-to-source scaling
+        self._tsc_fold_map: np.ndarray | None = None
+        self._shape_vol_m3 = masks.shape_volume_m3
+        self._charge_to_source = masks.charge_to_source
+        if config.shape_order == 2:
+            from .bspline_tsc import build_plasma_fold_map, tsc_shape_volume_m3
+
+            self._tsc_fold_map = build_plasma_fold_map(masks)
+            self._shape_vol_m3 = tsc_shape_volume_m3(masks, fold_map=self._tsc_fold_map)
+            self._charge_to_source = np.where(
+                masks.plasma_node,
+                masks.geometric_volume_m3 / np.where(self._shape_vol_m3 > 0.0, self._shape_vol_m3, np.inf),
+                0.0,
+            )
 
     # -- state exchange -------------------------------------------------
     def load_state(self, state: SimulationState) -> None:
@@ -1208,6 +1238,13 @@ class CPUBackend:
         assert self.state is not None
         if self._last_charge_maps is None:
             fixed = self.config.fixed_point_deposition
+            if self.config.shape_order == 2:
+                from .bspline_tsc import deposit_node_charge_tsc
+
+                return (
+                    deposit_node_charge_tsc(self.masks, self.electron, self.state.electrons, fixed_point=fixed, fold_map=self._tsc_fold_map),
+                    deposit_node_charge_tsc(self.masks, self.ion, self.state.ions, fixed_point=fixed, fold_map=self._tsc_fold_map),
+                )
             return (kernels.deposit_node_charge(self.masks, self.electron, self.state.electrons, fixed_point=fixed),
                     kernels.deposit_node_charge(self.masks, self.ion, self.state.ions, fixed_point=fixed))
         return self._last_charge_maps
@@ -1240,11 +1277,17 @@ class CPUBackend:
         fixed = config.fixed_point_deposition
         ion_step = (state.step + 1) % config.ion_subcycle == 0
 
-        q_e = kernels.deposit_node_charge(masks, self.electron, electrons, fixed_point=fixed)
-        q_i = kernels.deposit_node_charge(masks, self.ion, ions, fixed_point=fixed)
+        if config.shape_order == 2:
+            from .bspline_tsc import deposit_node_charge_tsc
+
+            q_e = deposit_node_charge_tsc(masks, self.electron, electrons, fixed_point=fixed, fold_map=self._tsc_fold_map)
+            q_i = deposit_node_charge_tsc(masks, self.ion, ions, fixed_point=fixed, fold_map=self._tsc_fold_map)
+        else:
+            q_e = kernels.deposit_node_charge(masks, self.electron, electrons, fixed_point=fixed)
+            q_i = kernels.deposit_node_charge(masks, self.ion, ions, fixed_point=fixed)
         self._last_charge_maps = (q_e, q_i)
         volume_charge = q_e + q_i
-        source = volume_charge * masks.charge_to_source + state.surface_charge_c
+        source = volume_charge * self._charge_to_source + state.surface_charge_c
         if config.exact_ecsim_active:
             assert config.field_scheme is not None
             from .ecsim_exact import boris_rotation_components, gradient_stencils
@@ -1300,12 +1343,12 @@ class CPUBackend:
                 EPSILON_0_F_PER_M * ELECTRON_MASS_KG
             )
             chi_node = np.zeros_like(q_e)
-            chi_node[masks.plasma_node] = chi_scale * np.abs(q_e[masks.plasma_node]) / masks.shape_volume_m3[masks.plasma_node]
+            chi_node[masks.plasma_node] = chi_scale * np.abs(q_e[masks.plasma_node]) / self._shape_vol_m3[masks.plasma_node]
             result = self.poisson.solve_modified(source, config.potentials, chi_node, initial_phi_v=state.phi_v)
         else:
             result = self.poisson.solve(source, config.potentials, initial_phi_v=state.phi_v)
         phi = result.phi_v
-        e_r, e_z = (None, None) if config.ec_gather_active else electric_field_nodes(masks, phi)
+        e_r, e_z = (None, None) if (config.ec_gather_active or config.shape_order == 2) else electric_field_nodes(masks, phi)
 
         if accumulate:
             self._accumulate_maps(q_e, q_i, phi, electrons)
@@ -1321,7 +1364,11 @@ class CPUBackend:
             if particles.count == 0 or (not is_electron and not ion_step):
                 continue
             species_dt = dt if is_electron else dt * config.ion_subcycle
-            if config.ec_gather_active:
+            if config.shape_order == 2:
+                from .bspline_tsc import gather_electric_field_tsc_ec
+
+                er, ez = gather_electric_field_tsc_ec(masks, phi, particles.r_m, particles.z_m, fold_map=self._tsc_fold_map)
+            elif config.ec_gather_active:
                 er, ez = kernels.gather_electric_field_ec(grid, phi, particles.r_m, particles.z_m)
             else:
                 assert e_r is not None and e_z is not None
@@ -1355,6 +1402,34 @@ class CPUBackend:
                 vr_new = vx * cos_a + vy * sin_a
                 vt_new = -vx * sin_a + vy * cos_a
                 z_new = particles.z_m + vbar_z * species_dt
+            elif config.pusher_mode == "exact_angle":
+                from .magnetized_pusher import exact_angle_boris_push
+
+                vx, vy, vz = exact_angle_boris_push(
+                    particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
+                    er, ez, br, bz, species.charge_c, species.mass_kg, species_dt,
+                )
+                r_new, z_new, vr_new, vt_new, _, _ = kernels.advance_positions(
+                    particles.r_m, particles.z_m, vx, vy, vz, species_dt
+                )
+            elif config.pusher_mode == "subcycled":
+                assert config.field_scheme is not None
+                from .magnetized_pusher import MagnetizedPusherConfig, subcycled_curved_b_push
+
+                sub_res = subcycled_curved_b_push(
+                    particles.r_m, particles.z_m,
+                    particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
+                    er, ez,
+                    species.charge_c, species.mass_kg, species_dt,
+                    grid=grid, b_r_t=self.field.b_r_t, b_z_t=self.field.b_z_t,
+                    config=MagnetizedPusherConfig(
+                        mode="subcycled",
+                        max_sub_omega_ce_dt=config.field_scheme.max_sub_omega_ce_dt,
+                        max_substeps=config.field_scheme.max_substeps,
+                    ),
+                )
+                r_new, z_new = sub_res.r_m, sub_res.z_m
+                vr_new, vt_new, vz = sub_res.vr_m_per_s, sub_res.vt_m_per_s, sub_res.vz_m_per_s
             else:
                 vx, vy, vz = kernels.boris_push(
                     particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s,
@@ -1514,7 +1589,7 @@ class CPUBackend:
         state.time_s = state.step * dt
         if accumulate:
             self.diagnostics.steps += 1
-        peak_resolved, peak_raw = peak_deposit_densities(np.abs(q_e[masks.plasma_node]), masks.shape_volume_m3[masks.plasma_node], macro_weight=self.config.macro_weight,
+        peak_resolved, peak_raw = peak_deposit_densities(np.abs(q_e[masks.plasma_node]), self._shape_vol_m3[masks.plasma_node], macro_weight=self.config.macro_weight,
                                                          min_macro_particles=omega_pe_gate_min_macro_particles(self.config))
         omega_scale = sqrt(ELEMENTARY_CHARGE_C**2 / (8.8541878128e-12 * ELECTRON_MASS_KG)) * dt
         self.last_tally = StepTally(result.diagnostics.iterations, sqrt(peak_resolved) * omega_scale, max_speed, electrons.count, ions.count, sqrt(peak_raw) * omega_scale)
@@ -1524,7 +1599,7 @@ class CPUBackend:
         masks = self.masks
         diag = self.diagnostics
         with np.errstate(invalid="ignore", divide="ignore"):
-            volume = np.where(masks.plasma_node, masks.shape_volume_m3, np.inf)
+            volume = np.where(masks.plasma_node, self._shape_vol_m3, np.inf)
             diag.n_e += np.abs(q_e) / (ELEMENTARY_CHARGE_C * volume)
             diag.n_i += np.abs(q_i) / (ELEMENTARY_CHARGE_C * volume)
         diag.phi += phi
@@ -2413,7 +2488,8 @@ class Simulation:
                 max_collision_probability=probability,
                 limits=config.limits,
                 relax_omega_pe=relax_gates and config.ecsim_active,
-                relax_debye=relax_gates and config.ec_gather_active,
+                relax_debye=relax_gates and (config.ec_gather_active or config.shape_order == 2),
+                relax_omega_ce=relax_gates and config.magnetized_pusher_active,
             )
         )
         self.backend_name = backend
