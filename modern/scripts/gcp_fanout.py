@@ -22,7 +22,6 @@ import argparse
 import json
 import os
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
@@ -108,7 +107,7 @@ def _run_gcloud(args: list[str], *, timeout_s: int = 180) -> str:
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
         raise RuntimeError(f"gcloud timed out after {timeout_s}s: {' '.join(args)}") from None
     if proc.returncode != 0:
         raise RuntimeError(f"gcloud failed (rc={proc.returncode}): {' '.join(args)}\nSTDERR:\n{stderr.strip()}")
@@ -193,7 +192,7 @@ def _build_remote_bootstrap_cmd(
         "mkdir -p /tmp/opencft_work /tmp/opencft_run /tmp/warp_cache; "
         f"tar -xzf {json.dumps(gcs_bundle)} -C /tmp/opencft_work; "
         "cd /tmp/opencft_work; "
-        "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; "
+        "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true; fi; "
         f"python3 -u modern/scripts/brandt2016_live_runner.py {quoted_args}"
     )
     return ["bash", "-lc"], [bash_script]
