@@ -16,7 +16,7 @@ from math import pi
 
 import numpy as np
 
-from .models import EPSILON_0_F_PER_M, Grid2D, PIC2DValidationError
+from .models import DielectricWallConfig, EPSILON_0_F_PER_M, Grid2D, PIC2DValidationError
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,8 +26,10 @@ class MeshMasks:
     Shapes: node arrays are ``(nr+1, nz+1)``; cell arrays ``(nr, nz)``;
     ``cond_r`` is ``(nr, nz+1)`` (edge from node ``(i,j)`` to ``(i+1,j)``);
     ``cond_z`` is ``(nr+1, nz)`` (edge from node ``(i,j)`` to ``(i,j+1)``).
-    Conductances are ``epsilon_0 * area / length`` in farads, so the discrete
-    Gauss law reads ``sum_e C_e (phi_n - phi_m) = Q_n`` with ``Q_n`` in coulombs.
+    Conductances are ``epsilon_0 * area / length`` in farads (or
+    ``epsilon_r * epsilon_0 * area / length`` inside opt-in finite-permittivity
+    dielectric cells), so the discrete Gauss law reads
+    ``sum_e C_e (phi_n - phi_m) = Q_n`` with ``Q_n`` in coulombs.
     """
 
     grid: Grid2D
@@ -58,6 +60,16 @@ class MeshMasks:
     body_conductor_node: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
     plume_cell: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
     channel_volume_m3: float = 0.0
+    # Opt-in finite-permittivity dielectric wall + grounded backing (all-False / zero when disabled)
+    dielectric_cell: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
+    dielectric_node: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
+    backing_node: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
+    dielectric_relative_permittivity: float = 0.0
+    backing_potential_v: float = 0.0
+    # Pure plasma-side conductances (identical to cond_r/cond_z when dielectric is disabled; used by
+    # semi-implicit ECsim so electron susceptibility scales only plasma cells, never solid ceramic)
+    plasma_cond_r: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    plasma_cond_z: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
 
     @property
     def unknown_count(self) -> int:
@@ -66,6 +78,10 @@ class MeshMasks:
     @property
     def has_plume(self) -> bool:
         return bool(self.grid.geometry.has_plume)
+
+    @property
+    def has_dielectric(self) -> bool:
+        return bool(self.dielectric_cell.size and self.dielectric_cell.any())
 
     def to_dict(self) -> dict[str, object]:
         record: dict[str, object] = {
@@ -92,16 +108,25 @@ class MeshMasks:
                     "and dielectric/conductor split on grid lines); far field Dirichlet at the reference potential"
                 ),
             }
+        if self.has_dielectric:
+            record["dielectric"] = {
+                "dielectric_cells": int(np.count_nonzero(self.dielectric_cell)),
+                "dielectric_nodes": int(np.count_nonzero(self.dielectric_node)),
+                "backing_nodes": int(np.count_nonzero(self.backing_node)),
+                "relative_permittivity": self.dielectric_relative_permittivity,
+                "backing_potential_v": self.backing_potential_v,
+            }
         return record
 
 
-def build_mesh_masks(grid: Grid2D) -> MeshMasks:
+def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = None) -> MeshMasks:
     nr, nz = grid.cell_shape
     r = grid.r_m
     z = grid.z_m
     dr = grid.dr_m
     dz = grid.dz_m
-    wall_at_cell_low_z = grid.geometry.wall_radius_m(z[:-1])  # (nz,)
+    wall_lo = grid.geometry.wall_radius_m(z[:-1])  # (nz,)
+    wall_hi = grid.geometry.wall_radius_m(z[1:])   # (nz,)
     if grid.geometry.has_plume:
         # v2.1: the exit-plane column is found by INDEX (Grid2D has verified it lies on a grid line), not by
         # comparing the floating-point node coordinate with z_max_m: ``length_m / axial_cells`` is not exact
@@ -109,7 +134,13 @@ def build_mesh_masks(grid: Grid2D) -> MeshMasks:
         # column would have been classified as a channel column of the exit radius).  The v2.0 box
         # (0.036 m / 720) happened to round the other way and is unchanged.
         j_exit = int(round(grid.geometry.channel_length_m / dz))
+        wall_at_cell_low_z = wall_lo.copy()
+        # Use min(wall_lo, wall_hi) inside the channel: identical to wall_lo for straight/diverging
+        # cones, and stays strictly inside converging cones down to exact exit_radius_m at j_exit.
+        wall_at_cell_low_z[:j_exit] = np.minimum(wall_lo[:j_exit], wall_hi[:j_exit])
         wall_at_cell_low_z[j_exit:] = float(grid.geometry.plume_radius_m)
+    else:
+        wall_at_cell_low_z = np.minimum(wall_lo, wall_hi)
     outer_radius = r[1:]  # (nr,)
     tolerance = 1.0e-9 * dr
     plasma_cell = outer_radius[:, None] <= wall_at_cell_low_z[None, :] + tolerance
@@ -144,8 +175,41 @@ def build_mesh_masks(grid: Grid2D) -> MeshMasks:
         body_face_node[i_exit + 1:, j_exit] = plasma_node[i_exit + 1:, j_exit] & ~far_field_node[i_exit + 1:, j_exit]
         body_conductor_node[i_body + 1:, j_exit] = body_face_node[i_body + 1:, j_exit]
         exit_node = far_field_node | body_conductor_node
-    dirichlet_node = anode_node | exit_node
-    unknown_node = plasma_node & ~dirichlet_node
+    dielectric_cell = np.zeros_like(plasma_cell)
+    dielectric_node = np.zeros_like(plasma_node)
+    backing_node = np.zeros_like(plasma_node)
+    diel_eps_r = 0.0
+    backing_v = 0.0
+    if dielectric is not None and dielectric.enabled:
+        diel_eps_r = float(dielectric.relative_permittivity)
+        backing_v = float(dielectric.backing_potential_v)
+        r_outer_diel = (
+            float(dielectric.outer_radius_m)
+            if dielectric.outer_radius_m is not None
+            else (float(geometry.body_dielectric_radius_m) if geometry.has_plume else float(geometry.max_radius_m))
+        )
+        if r_outer_diel > float(geometry.max_radius_m) + tolerance:
+            raise PIC2DValidationError("dielectric.outer_radius_m cannot exceed geometry.max_radius_m")
+        j_diel_end = int(round(geometry.channel_length_m / dz)) if geometry.has_plume else nz
+        dielectric_cell[:, :j_diel_end] = (~plasma_cell[:, :j_diel_end]) & (outer_radius[:, None] <= r_outer_diel + tolerance)
+        if not dielectric_cell.any():
+            raise PIC2DValidationError("dielectric wall enabled but no solid dielectric cells lie inside outer_radius_m")
+        for di in (0, 1):
+            for dj in (0, 1):
+                dielectric_node[di:nr + di, dj:nz + dj] |= dielectric_cell
+        # Grounded outer backing along the outermost radial face of each axial dielectric column
+        for j in range(j_diel_end):
+            diel_col = np.flatnonzero(dielectric_cell[:, j])
+            if diel_col.size:
+                i_back = int(diel_col.max()) + 1
+                backing_node[i_back, j] = True
+                backing_node[i_back, j + 1] = True
+        # Never override anode or exit Dirichlet nodes with backing potential
+        backing_node &= ~(anode_node | exit_node)
+
+    dirichlet_node = anode_node | exit_node | backing_node
+    active_node = plasma_node | dielectric_node
+    unknown_node = active_node & ~dirichlet_node
     axis_node = np.zeros_like(plasma_node)
     axis_node[0, :] = plasma_node[0, :]
 
@@ -156,21 +220,34 @@ def build_mesh_masks(grid: Grid2D) -> MeshMasks:
     for di in (0, 1):
         for dj in (0, 1):
             touches_outside[di:nr + di, dj:nz + dj] |= outside_cell
-    wall_node = unknown_node & touches_outside
+    wall_node = (plasma_node & ~dirichlet_node) & touches_outside
 
     r_mid = 0.5 * (r[:-1] + r[1:])  # (nr,)
     # Radial edge conductance per plasma cell: face at r_{i+1/2}, half the cell height.
     radial_edge = EPSILON_0_F_PER_M * 2.0 * pi * r_mid * (0.5 * dz) / dr  # (nr,)
-    cond_r = np.zeros((nr, nz + 1), dtype=np.float64)
-    contribution = plasma_cell * radial_edge[:, None]
-    cond_r[:, :-1] += contribution
-    cond_r[:, 1:] += contribution
+    plasma_cond_r = np.zeros((nr, nz + 1), dtype=np.float64)
+    plasma_contrib_r = plasma_cell * radial_edge[:, None]
+    plasma_cond_r[:, :-1] += plasma_contrib_r
+    plasma_cond_r[:, 1:] += plasma_contrib_r
     # Axial edge conductances: inner node piece [r_i, r_{i+1/2}], outer piece [r_{i+1/2}, r_{i+1}].
     inner_axial = EPSILON_0_F_PER_M * pi * (r_mid**2 - r[:-1] ** 2) / dz  # (nr,)
     outer_axial = EPSILON_0_F_PER_M * pi * (r[1:] ** 2 - r_mid**2) / dz  # (nr,)
-    cond_z = np.zeros((nr + 1, nz), dtype=np.float64)
-    cond_z[:-1, :] += plasma_cell * inner_axial[:, None]
-    cond_z[1:, :] += plasma_cell * outer_axial[:, None]
+    plasma_cond_z = np.zeros((nr + 1, nz), dtype=np.float64)
+    plasma_cond_z[:-1, :] += plasma_cell * inner_axial[:, None]
+    plasma_cond_z[1:, :] += plasma_cell * outer_axial[:, None]
+
+    if diel_eps_r > 0.0:
+        cond_r = plasma_cond_r.copy()
+        diel_contrib_r = (diel_eps_r * dielectric_cell.astype(np.float64)) * radial_edge[:, None]
+        cond_r[:, :-1] += diel_contrib_r
+        cond_r[:, 1:] += diel_contrib_r
+        cond_z = plasma_cond_z.copy()
+        diel_mask_f = diel_eps_r * dielectric_cell.astype(np.float64)
+        cond_z[:-1, :] += diel_mask_f * inner_axial[:, None]
+        cond_z[1:, :] += diel_mask_f * outer_axial[:, None]
+    else:
+        cond_r = plasma_cond_r
+        cond_z = plasma_cond_z
 
     diagonal = np.zeros((nr + 1, nz + 1), dtype=np.float64)
     diagonal[:-1, :] += cond_r
@@ -223,6 +300,9 @@ def build_mesh_masks(grid: Grid2D) -> MeshMasks:
         shape_volume, geometric_volume, charge_to_source, top_plasma_cell, plasma_volume,
         far_field_node=far_field_node, body_face_node=body_face_node, body_conductor_node=body_conductor_node,
         plume_cell=plume_cell, channel_volume_m3=channel_volume,
+        dielectric_cell=dielectric_cell, dielectric_node=dielectric_node, backing_node=backing_node,
+        dielectric_relative_permittivity=diel_eps_r, backing_potential_v=backing_v,
+        plasma_cond_r=plasma_cond_r, plasma_cond_z=plasma_cond_z,
     )
 
 

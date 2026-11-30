@@ -327,6 +327,80 @@ if wp is not None:
         out[n] = acc
 
     @wp.kernel
+    def ecsim_chi_kernel(
+        q_e: wp.array(dtype=F64), inv_shape_vol: wp.array(dtype=F64), plasma_node: wp.array(dtype=wp.int32),
+        chi_scale: F64, chi_out: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        if plasma_node[n] != 0:
+            chi_out[n] = chi_scale * wp.abs(q_e[n]) * inv_shape_vol[n]
+        else:
+            chi_out[n] = F64(0.0)
+
+    @wp.kernel
+    def ecsim_cond_r_kernel(
+        base_cond_r: wp.array(dtype=F64), plasma_cond_r: wp.array(dtype=F64), chi: wp.array(dtype=F64),
+        nz: int, cond_r_out: wp.array(dtype=F64),
+    ):
+        e = wp.tid()
+        stride = nz + 1
+        i = e / stride
+        j = e - i * stride
+        n0 = i * stride + j
+        n1 = n0 + stride
+        chi_edge = F64(0.5) * (chi[n0] + chi[n1])
+        cond_r_out[e] = base_cond_r[e] + plasma_cond_r[e] * chi_edge
+
+    @wp.kernel
+    def ecsim_cond_z_kernel(
+        base_cond_z: wp.array(dtype=F64), plasma_cond_z: wp.array(dtype=F64), chi: wp.array(dtype=F64),
+        nz: int, cond_z_out: wp.array(dtype=F64),
+    ):
+        e = wp.tid()
+        i = e / nz
+        j = e - i * nz
+        stride = nz + 1
+        n0 = i * stride + j
+        chi_edge = F64(0.5) * (chi[n0] + chi[n0 + 1])
+        cond_z_out[e] = base_cond_z[e] + plasma_cond_z[e] * chi_edge
+
+    @wp.kernel
+    def ecsim_diag_offset_kernel(
+        cond_r: wp.array(dtype=F64), cond_z: wp.array(dtype=F64), boundary: wp.array(dtype=F64),
+        unknown: wp.array(dtype=wp.int32), nr: int, nz: int,
+        inv_diag_out: wp.array(dtype=F64), offset_out: wp.array(dtype=F64),
+    ):
+        n = wp.tid()
+        if unknown[n] == 0:
+            inv_diag_out[n] = F64(0.0)
+            offset_out[n] = F64(0.0)
+            return
+        stride = nz + 1
+        i = n / stride
+        j = n - i * stride
+        bi = boundary[n]
+        diag = F64(0.0)
+        off = F64(0.0)
+        if i < nr:
+            c = cond_r[i * stride + j]
+            diag += c
+            off += c * (bi - boundary[n + stride])
+        if i > 0:
+            c = cond_r[(i - 1) * stride + j]
+            diag += c
+            off += c * (bi - boundary[n - stride])
+        if j < nz:
+            c = cond_z[i * nz + j]
+            diag += c
+            off += c * (bi - boundary[n + 1])
+        if j > 0:
+            c = cond_z[i * nz + j - 1]
+            diag += c
+            off += c * (bi - boundary[n - 1])
+        inv_diag_out[n] = F64(1.0) / diag if diag > F64(0.0) else F64(0.0)
+        offset_out[n] = off
+
+    @wp.kernel
     def residual_kernel(rhs: wp.array(dtype=F64), ax: wp.array(dtype=F64), inv_diag: wp.array(dtype=F64),
                         r: wp.array(dtype=F64), z: wp.array(dtype=F64), p: wp.array(dtype=F64)):
         n = wp.tid()
@@ -581,6 +655,8 @@ if wp is not None:
         # v2.5.0 (neutrals_spatial_v1): wall / anode ions recycle ``recycle_weight`` atoms at their last plasma cell
         # (0 for electrons, for the exit / far field, for the body face, and without the spatial model)
         recycle_cell: wp.array(dtype=wp.int64), recycle_units: int,
+        # Lewis (1970) energy-conserving staggered edge-field gather (ec_gather=1 reads phi directly)
+        phi: wp.array(dtype=F64), ec_gather: int,
     ):
         # stats layout (see WarpBackend.STATS): counts at count_slot+code-1, energies at
         # energy_slot+code-1, momenta at pz_slot+code-1, work at 0, max speed^2 at 1, invalid at 2,
@@ -614,8 +690,16 @@ if wp is not None:
             n10 = n00 + stride
             n01 = n00 + 1
             n11 = n10 + 1
-            ex = w00 * e_r[n00] + w10 * e_r[n10] + w01 * e_r[n01] + w11 * e_r[n11]
-            ez = w00 * e_z[n00] + w10 * e_z[n10] + w01 * e_z[n01] + w11 * e_z[n11]
+            if ec_gather != 0:
+                p00 = phi[n00]
+                p10 = phi[n10]
+                p01 = phi[n01]
+                p11 = phi[n11]
+                ex = -((F64(1.0) - t) * (p10 - p00) + t * (p11 - p01)) / dr
+                ez = -((F64(1.0) - s) * (p01 - p00) + s * (p11 - p10)) / dz
+            else:
+                ex = w00 * e_r[n00] + w10 * e_r[n10] + w01 * e_r[n01] + w11 * e_r[n11]
+                ez = w00 * e_z[n00] + w10 * e_z[n10] + w01 * e_z[n01] + w11 * e_z[n11]
             bx = w00 * b_r[n00] + w10 * b_r[n10] + w01 * b_r[n01] + w11 * b_r[n11]
             bz = w00 * b_z[n00] + w10 * b_z[n10] + w01 * b_z[n01] + w11 * b_z[n11]
             vx0 = vr[p]
@@ -677,7 +761,7 @@ if wp is not None:
                     wp.atomic_add(stats, count_slot + code - 1, F64(1.0))
                     wp.atomic_add(stats, energy_slot + code - 1, k_after)
                     wp.atomic_add(stats, pz_slot + code - 1, mass_weight * vz_new)
-                    if code == 3 and has_plume != 0 and r_new >= r_exit:
+                    if code == 3 and has_plume != 0 and zp >= z_exit and r_new >= r_exit:
                         wp.atomic_add(stats, body_slot, F64(1.0))
                     elif recycle_units > 0 and code != 2:
                         # v2.5.0: the absorbed ion returns as thermal atoms in its last plasma cell (spawned at the next neutral sub-step)
@@ -1352,7 +1436,8 @@ class WarpPoisson:
     single host read; only unconverged solves pay for further chunks.
     """
 
-    def __init__(self, masks: MeshMasks, potentials, config, device, *, use_graph: bool = True, block_iterations: int = 8) -> None:
+    def __init__(self, masks: MeshMasks, potentials, config, device, *, use_graph: bool = True, block_iterations: int = 8,
+                 ecsim: bool = False) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
         self.masks = masks
@@ -1365,6 +1450,21 @@ class WarpPoisson:
         self.unknown = wp.array(masks.unknown_node.ravel().astype(np.int32), dtype=wp.int32, device=device)
         self.cond_r = f64(masks.cond_r)
         self.cond_z = f64(masks.cond_z)
+        self.ecsim = bool(ecsim)
+        if self.ecsim:
+            p_r = masks.plasma_cond_r if masks.plasma_cond_r.size else masks.cond_r
+            p_z = masks.plasma_cond_z if masks.plasma_cond_z.size else masks.cond_z
+            self.base_cond_r = f64(masks.cond_r)
+            self.base_cond_z = f64(masks.cond_z)
+            self.plasma_cond_r = f64(p_r)
+            self.plasma_cond_z = f64(p_z)
+            self.plasma_node_i32 = wp.array(masks.plasma_node.ravel().astype(np.int32), dtype=wp.int32, device=device)
+            inv_sv = np.zeros(masks.grid.node_shape, dtype=np.float64)
+            inv_sv[masks.plasma_node] = 1.0 / masks.shape_volume_m3[masks.plasma_node]
+            self.inv_shape_vol = f64(inv_sv)
+            self.chi = wp.zeros(self.node_count, dtype=wp.float64, device=device)
+            self.cond_r_count = int(masks.cond_r.size)
+            self.cond_z_count = int(masks.cond_z.size)
         inverse = np.zeros(masks.grid.node_shape)
         inverse[masks.unknown_node] = 1.0 / masks.diagonal[masks.unknown_node]
         self.inv_diag = f64(inverse)
@@ -1441,6 +1541,20 @@ class WarpPoisson:
         wp.launch(matvec_kernel, dim=n, inputs=[self.x, self.unknown, self.cond_r, self.cond_z, self.nr, self.nz, self.ax], device=self.device)
         wp.launch(residual_kernel, dim=n, inputs=[self.rhs, self.ax, self.inv_diag, self.r, self.z, self.p], device=self.device)
         self._dot2(self.r, self.z, self.r, 0, 5)
+
+    def update_ecsim(self, q_e, chi_scale: float) -> None:
+        """Update modified-Poisson conductances, inverse diagonal, and boundary offset in place."""
+
+        dev = self.device
+        wp.launch(ecsim_chi_kernel, dim=self.node_count,
+                  inputs=[q_e, self.inv_shape_vol, self.plasma_node_i32, float(chi_scale), self.chi], device=dev)
+        wp.launch(ecsim_cond_r_kernel, dim=self.cond_r_count,
+                  inputs=[self.base_cond_r, self.plasma_cond_r, self.chi, self.nz, self.cond_r], device=dev)
+        wp.launch(ecsim_cond_z_kernel, dim=self.cond_z_count,
+                  inputs=[self.base_cond_z, self.plasma_cond_z, self.chi, self.nz, self.cond_z], device=dev)
+        wp.launch(ecsim_diag_offset_kernel, dim=self.node_count,
+                  inputs=[self.cond_r, self.cond_z, self.boundary, self.unknown, self.nr, self.nz,
+                          self.inv_diag, self.offset], device=dev)
 
     def solve(self, q_e, q_i, surface, phi_out) -> tuple[int, float, float]:
         """Solve into ``phi_out`` (device node array); ``self.x`` keeps the warm start.
@@ -1740,7 +1854,15 @@ class WarpBackend:
         self.host_poisson: Poisson2D | None = None
         self.ratio = f64(masks.charge_to_source)
         self.use_graph = bool(use_graph)
-        if config.poisson.method == "pcg":
+        self.ec_gather_active = bool(config.ec_gather_active)
+        self.ecsim_active = bool(config.ecsim_active)
+        self.ecsim_chi_scale = (
+            float(config.field_scheme.semi_implicit_c) * (config.dt_s**2) * ELEMENTARY_CHARGE_C / (8.8541878128e-12 * ELECTRON_MASS_KG)
+            if self.ecsim_active and config.field_scheme is not None else 0.0
+        )
+        if self.ecsim_active:
+            self.gpu_poisson = WarpPoisson(masks, config.potentials, config.poisson, dev, use_graph=use_graph, ecsim=True)
+        elif config.poisson.method == "pcg":
             self.gpu_poisson = WarpPoisson(masks, config.potentials, config.poisson, dev, use_graph=use_graph)
         elif config.poisson.method == "device-direct":
             self.device_direct = WarpBlockThomas(masks, config.potentials, config.poisson, dev, use_graph=use_graph)
@@ -1797,7 +1919,10 @@ class WarpBackend:
         self.iedf_max_ev = iedf_max_ev(config)
         # CUDA-graph capture of the whole step (v1.4): one graph per step variant
         # (ion push?, ion redeposit?, accumulate?) and per particle-array allocation.
-        self.step_graph = bool(step_graph) and self.device.is_cuda and config.poisson.method in ("device-direct", "device-mg")
+        self.step_graph = (
+            bool(step_graph) and self.device.is_cuda and not self.ecsim_active
+            and config.poisson.method in ("device-direct", "device-mg")
+        )
         self.step_graph_active = False
         self.step_graphs: dict[tuple, Any] = {}
         self.graph_captures = 0
@@ -2453,6 +2578,8 @@ class WarpBackend:
         if self.gpu_poisson is not None:
             if fixed_shape:
                 raise PIC2DValidationError("the PCG field solve has a host convergence loop and cannot be graph-captured")
+            if self.ecsim_active:
+                self.gpu_poisson.update_ecsim(self.q_e, self.ecsim_chi_scale)
             iterations, _, _ = self.gpu_poisson.solve(self.q_e, self.q_i, self.surface, self.phi)
         elif self.device_direct is not None:
             if fixed_shape:
@@ -2512,7 +2639,8 @@ class WarpBackend:
                         0 if is_electron else 1, self.d_side_e if is_electron else self.d_side_i, self.d_theta_i, self.d_iedf_i,
                         IEDF_BINS / self.iedf_max_ev, THETA_BINS / 90.0,
                         self.see_hit_e if is_electron else self.see_hit_i,
-                        recycle_cell, 0 if is_electron else recycle_units],
+                        recycle_cell, 0 if is_electron else recycle_units,
+                        self.phi, 1 if self.ec_gather_active else 0],
                 device=dev,
             )
         wp.launch(wall_int_to_charge_kernel, dim=self.node_count,

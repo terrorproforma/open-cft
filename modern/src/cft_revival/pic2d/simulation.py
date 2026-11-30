@@ -62,6 +62,8 @@ from .models import (
     EPSILON_0_F_PER_M,
     EV_J,
     BoundaryPotentials,
+    DielectricWallConfig,
+    FieldSchemeConfig,
     Grid2D,
     PIC2DStabilityError,
     PIC2DValidationError,
@@ -74,7 +76,14 @@ from .models import (
     stability_report,
     xenon_ion_species,
 )
-from .poisson import Poisson2D, apply_operator, electric_field_nodes, field_energy_j, induced_electrode_charge_c
+from .poisson import (
+    Poisson2D,
+    apply_operator,
+    electric_field_nodes,
+    field_energy_j,
+    induced_backing_charge_c,
+    induced_electrode_charge_c,
+)
 from .see import SEEConfig, SEEEmission, emit_secondaries
 from .sensitivity import AnomalousCollisionConfig, apply_anomalous_scattering
 from .xe2_physics import Xe2PlusConfig
@@ -249,6 +258,10 @@ class PIC2DConfig:
     # R6 (multi-species Xe+/Xe2+/Xe3+): opt-in multiply-charged xenon ion production and charge-scaled dynamics.
     # None or enabled=False leaves every legacy config identity and single-species path untouched.
     xe2: Xe2PlusConfig | None = None
+    # Opt-in finite-permittivity dielectric wall + grounded backing (None or enabled=False leaves legacy identity untouched).
+    dielectric: DielectricWallConfig | None = None
+    # Opt-in Lewis energy-conserving gather ("ec") and/or Barnes/ECsim semi-implicit modified Poisson (semi_implicit_c > 0).
+    field_scheme: FieldSchemeConfig | None = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -284,6 +297,10 @@ class PIC2DConfig:
             raise PIC2DValidationError("coulomb must be a CoulombConfig")
         if self.xe2 is not None and not isinstance(self.xe2, Xe2PlusConfig):
             raise PIC2DValidationError("xe2 must be a Xe2PlusConfig")
+        if self.dielectric is not None and not isinstance(self.dielectric, DielectricWallConfig):
+            raise PIC2DValidationError("dielectric must be a DielectricWallConfig")
+        if self.field_scheme is not None and not isinstance(self.field_scheme, FieldSchemeConfig):
+            raise PIC2DValidationError("field_scheme must be a FieldSchemeConfig")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -336,7 +353,9 @@ class PIC2DConfig:
           | ({} if self.plume_boundary_gate is None else {"plume_boundary_gate": self.plume_boundary_gate.to_dict()}) \
           | ({} if self.moment_sample_interval == 1 else {"moment_sample_interval": self.moment_sample_interval}) \
           | ({} if self.neutrals_spatial is None else {"neutrals_spatial": self.neutrals_spatial.to_dict()}) \
-          | ({} if not self.xe2_active else {"xe2": self.xe2.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.xe2_active else {"xe2": self.xe2.to_dict()}) \
+          | ({} if not self.dielectric_active else {"dielectric": self.dielectric.to_dict()}) \
+          | ({} if not self.field_scheme_active else {"field_scheme": self.field_scheme.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -372,6 +391,28 @@ class PIC2DConfig:
         """R6: multiply-charged xenon ions (Xe2+ / optional Xe3+) are active."""
 
         return self.xe2 is not None and self.xe2.enabled
+
+    @property
+    def dielectric_active(self) -> bool:
+        """Finite-permittivity dielectric wall with grounded outer backing is active."""
+
+        return self.dielectric is not None and self.dielectric.enabled
+
+    @property
+    def ec_gather_active(self) -> bool:
+        """Lewis (1970) energy-conserving staggered edge-field gather is active."""
+
+        return self.field_scheme is not None and self.field_scheme.gather == "ec"
+
+    @property
+    def ecsim_active(self) -> bool:
+        """Barnes/ECsim semi-implicit modified-Poisson stabilisation is active."""
+
+        return self.field_scheme is not None and self.field_scheme.semi_implicit_c > 0.0
+
+    @property
+    def field_scheme_active(self) -> bool:
+        return self.ec_gather_active or self.ecsim_active
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -1196,9 +1237,18 @@ class CPUBackend:
         self._last_charge_maps = (q_e, q_i)
         volume_charge = q_e + q_i
         source = volume_charge * masks.charge_to_source + state.surface_charge_c
-        result = self.poisson.solve(source, config.potentials, initial_phi_v=state.phi_v)
+        if config.ecsim_active:
+            assert config.field_scheme is not None
+            chi_scale = config.field_scheme.semi_implicit_c * (dt**2) * ELEMENTARY_CHARGE_C / (
+                EPSILON_0_F_PER_M * ELECTRON_MASS_KG
+            )
+            chi_node = np.zeros_like(q_e)
+            chi_node[masks.plasma_node] = chi_scale * np.abs(q_e[masks.plasma_node]) / masks.shape_volume_m3[masks.plasma_node]
+            result = self.poisson.solve_modified(source, config.potentials, chi_node, initial_phi_v=state.phi_v)
+        else:
+            result = self.poisson.solve(source, config.potentials, initial_phi_v=state.phi_v)
         phi = result.phi_v
-        e_r, e_z = electric_field_nodes(masks, phi)
+        e_r, e_z = (None, None) if config.ec_gather_active else electric_field_nodes(masks, phi)
 
         if accumulate:
             self._accumulate_maps(q_e, q_i, phi, electrons)
@@ -1214,8 +1264,12 @@ class CPUBackend:
             if particles.count == 0 or (not is_electron and not ion_step):
                 continue
             species_dt = dt if is_electron else dt * config.ion_subcycle
-            er = kernels.gather_nodes(grid, e_r, particles.r_m, particles.z_m)
-            ez = kernels.gather_nodes(grid, e_z, particles.r_m, particles.z_m)
+            if config.ec_gather_active:
+                er, ez = kernels.gather_electric_field_ec(grid, phi, particles.r_m, particles.z_m)
+            else:
+                assert e_r is not None and e_z is not None
+                er = kernels.gather_nodes(grid, e_r, particles.r_m, particles.z_m)
+                ez = kernels.gather_nodes(grid, e_z, particles.r_m, particles.z_m)
             br = kernels.gather_nodes(grid, self.field.b_r_t, particles.r_m, particles.z_m)
             bz = kernels.gather_nodes(grid, self.field.b_z_t, particles.r_m, particles.z_m)
             k_before = kernels.kinetic_energy_j(species, particles)
@@ -1431,7 +1485,8 @@ class CPUBackend:
                 # the thruster front face of a plume geometry are not channel-wall hits and are not recycled (as v2.0)
                 recycled = mask.copy()
                 if code == kernels.BOUNDARY_WALL and grid.geometry.has_plume:
-                    recycled &= moved.r_m < grid.geometry.exit_radius_m
+                    is_body_face = (before.z_m >= grid.geometry.z_max_m) & (moved.r_m >= grid.geometry.exit_radius_m)
+                    recycled &= ~is_body_face
                 assert self.sinks is not None
                 self._book_sink(self.sinks.recycle, before.r_m[recycled], before.z_m[recycled],
                                 quantised_fraction(self.config.neutrals_spatial.recombination_coefficient) * species.macro_weight)   # type: ignore[union-attr]
@@ -1447,10 +1502,10 @@ class CPUBackend:
                     fixed_point=self.config.fixed_point_deposition, quantum_c=self.quantum_c,
                 )
                 if self.masks.has_plume:
-                    # v2.0: hits on the thruster front face (outside the exit lip) are not channel-wall hits
+                    # v2.0: hits on the thruster front face (from plume side outside exit lip) are not channel-wall hits
                     face_key = f"body_face_{label}"
                     state.cumulative[face_key] = state.cumulative.get(face_key, 0.0) + int(
-                        np.count_nonzero(moved.r_m[mask] >= grid.geometry.exit_radius_m))
+                        np.count_nonzero((before.z_m[mask] >= grid.geometry.z_max_m) & (moved.r_m[mask] >= grid.geometry.exit_radius_m)))
                 if accumulate:
                     j = np.clip(((moved.z_m[mask] - grid.geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
                     target = self.diagnostics.wall_electrons if is_electron else self.diagnostics.wall_ions
@@ -1706,7 +1761,7 @@ def seed_plasma_state(config: PIC2DConfig, masks: MeshMasks) -> SimulationState:
         r_list: list[np.ndarray] = []
         z_list: list[np.ndarray] = []
         accepted = 0
-        r_box = geometry.exit_radius_m if channel_only else geometry.max_radius_m
+        r_box = max(geometry.bore_radius_m, geometry.exit_radius_m) if channel_only else geometry.max_radius_m
         z_span = geometry.channel_length_m if channel_only else geometry.length_m
         while accepted < count:
             batch = max(1024, 2 * (count - accepted))
@@ -2245,7 +2300,7 @@ class Simulation:
             raise PIC2DValidationError("field map grid must equal the configuration grid")
         self.config = config
         self.field = field
-        self.masks = build_mesh_masks(config.grid)
+        self.masks = build_mesh_masks(config.grid, dielectric=config.dielectric)
         self.cross_sections = cross_sections
         probability = 0.0
         self.ion_mcc_on = False
@@ -2263,6 +2318,7 @@ class Simulation:
         # v2.5.0: the spatial neutral model needs the MCC (its density is the ceiling) - validated by PIC2DConfig
         self.spatial_neutrals_on = config.spatial_neutrals_active
         self._last_neutral_sample: dict[str, Any] | None = None
+        relax_gates = bool(config.field_scheme is not None and config.field_scheme.relax_explicit_stability_gates)
         self.stability = require_stable(
             stability_report(
                 config.grid, config.dt_s,
@@ -2272,6 +2328,8 @@ class Simulation:
                 max_electron_energy_ev=config.max_electron_energy_ev,
                 max_collision_probability=probability,
                 limits=config.limits,
+                relax_omega_pe=relax_gates and config.ecsim_active,
+                relax_debye=relax_gates and config.ec_gather_active,
             )
         )
         self.backend_name = backend
@@ -2287,6 +2345,7 @@ class Simulation:
         self._last_cumulative = empty_cumulative()
         self._last_energy: float | None = None
         self._last_electrode: tuple[float, float] | None = None
+        self._last_backing_charge: float | None = None
         self._series_base_step = 0
         self.neutrals: NeutralInventory | None = None
         self.neutral_state: NeutralState | None = None
@@ -2362,6 +2421,7 @@ class Simulation:
         }
         self._last_energy = None
         self._last_electrode = None
+        self._last_backing_charge = None
         self._last_momentum = None
         self._series_base_step = int(state.step)
         if self._far_field_window is not None:
@@ -2413,8 +2473,12 @@ class Simulation:
                 t1 = time.perf_counter()
                 tally = self.backend.flush() or tally
                 step_and_sync_wall_s += time.perf_counter() - t1
+            relax_omega_pe_runtime = bool(
+                config.ecsim_active and config.field_scheme is not None and config.field_scheme.relax_explicit_stability_gates
+            )
             if (
-                tally is not None and (step + 1) % config.runtime_stability_check_steps == 0
+                not relax_omega_pe_runtime
+                and tally is not None and (step + 1) % config.runtime_stability_check_steps == 0
                 and tally.max_omega_pe_dt > config.limits.max_omega_pe_dt
             ):
                 raise PIC2DStabilityError(
@@ -2489,6 +2553,7 @@ class Simulation:
         # dQ_src = dQ_induced - q_absorbed; its energy V_k dQ_src closes the ledger
         # (Gauss: the induced charge is the conductor charge, A phi on Dirichlet nodes).
         q_anode, q_exit = induced_electrode_charge_c(masks, phi)
+        q_backing = induced_backing_charge_c(masks, phi) if masks.has_dielectric else 0.0
         quantum = ELEMENTARY_CHARGE_C * config.macro_weight
         absorbed_anode_c = quantum * (delta["anode_ions"] - delta["anode_electrons"])
         absorbed_exit_c = quantum * (delta["exit_ions"] - delta["exit_electrons"])
@@ -2499,7 +2564,10 @@ class Simulation:
                 config.potentials.anode_v * ((q_anode - self._last_electrode[0]) - absorbed_anode_c)
                 + config.potentials.exit_v * ((q_exit - self._last_electrode[1]) - absorbed_exit_c)
             )
+            if masks.has_dielectric and self._last_backing_charge is not None and masks.backing_potential_v != 0.0:
+                electrode_work += masks.backing_potential_v * (q_backing - self._last_backing_charge)
         self._last_electrode = (q_anode, q_exit)
+        self._last_backing_charge = q_backing
         currents = {
             "anode_electron_a": delta["anode_electrons"] * current_unit,
             "anode_ion_a": delta["anode_ions"] * current_unit,

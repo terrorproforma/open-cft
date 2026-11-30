@@ -93,6 +93,28 @@ def gather_nodes(grid: Grid2D, node_values: np.ndarray, r_m: np.ndarray, z_m: np
     )
 
 
+def gather_electric_field_ec(
+    grid: Grid2D, phi_v: np.ndarray, r_m: np.ndarray, z_m: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lewis (1970) energy-conserving staggered edge-field gather.
+
+    Evaluates the exact negative gradient of the bilinearly interpolated potential
+    ``phi_h(r, z)`` inside each cell: ``E_r`` is piecewise-constant across radial edges
+    and linearly interpolated in ``z``; ``E_z`` is piecewise-constant across axial edges
+    and linearly interpolated in ``r``.  Paired with bilinear charge deposition, this
+    eliminates finite-grid numerical heating for ``dx / lambda_D > pi``.
+    """
+
+    i, j, s, t = cell_index(grid, r_m, z_m)
+    p00 = phi_v[i, j]
+    p10 = phi_v[i + 1, j]
+    p01 = phi_v[i, j + 1]
+    p11 = phi_v[i + 1, j + 1]
+    er = -((1.0 - t) * (p10 - p00) + t * (p11 - p01)) / grid.dr_m
+    ez = -((1.0 - s) * (p01 - p00) + s * (p11 - p10)) / grid.dz_m
+    return er, ez
+
+
 def boris_push(
     vx: np.ndarray, vy: np.ndarray, vz: np.ndarray,
     ex: np.ndarray, ez: np.ndarray, bx: np.ndarray, bz: np.ndarray,
@@ -279,6 +301,7 @@ __all__ = [
     "classify_boundary",
     "deposit_node_charge",
     "deposit_node_moment",
+    "gather_electric_field_ec",
     "gather_nodes",
     "kinetic_energy_j",
     "wall_surface_deposit",

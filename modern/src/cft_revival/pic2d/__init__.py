@@ -4,6 +4,12 @@ Development/screening fidelity level.  See ``modern/docs/workstreams/pic2d-*.md`
 for the formulation, simplification list, and claim boundary.
 """
 
+from .anomalous_2d_theta import (
+    ECDIConfig,
+    ECDIResult,
+    ecdi_config_from_cft_field,
+    run_ecdi_2d_theta,
+)
 from .diagnostics_r6 import (
     SelfMagneticDiagnostic,
     SputterMaterial,
@@ -17,6 +23,8 @@ from .diagnostics_r6 import (
 from .models import (
     BoundaryPotentials,
     ChannelGeometry,
+    DielectricWallConfig,
+    FieldSchemeConfig,
     Grid2D,
     ParticleArrays,
     PIC2DConvergenceError,
@@ -57,7 +65,11 @@ __version__ = "0.1.0"
 __all__ = [
     "BoundaryPotentials",
     "ChannelGeometry",
+    "DielectricWallConfig",
+    "ECDIConfig",
+    "ECDIResult",
     "FarFieldPlumeResult",
+    "FieldSchemeConfig",
     "Grid2D",
     "NeutralizerGasConfig",
     "PIC2DConvergenceError",
@@ -80,11 +92,13 @@ __all__ = [
     "__version__",
     "apply_xe2_ionization_step",
     "compute_plasma_beta_and_self_b",
+    "ecdi_config_from_cft_field",
     "electron_species",
     "evaluate_wall_erosion_and_ion_see",
     "evaluate_wall_erosion_and_ion_see_binned",
     "ion_induced_see_yield",
     "require_stable",
+    "run_ecdi_2d_theta",
     "sputter_yield_atoms_per_ion",
     "stability_report",
     "trace_plume_binned",

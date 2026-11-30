@@ -114,8 +114,6 @@ class ChannelGeometry:
             raise PIC2DValidationError("z_max_m must exceed z_min_m")
         if not z_min <= cone <= z_max:
             raise PIC2DValidationError("cone_start_z_m must lie within [z_min_m, z_max_m]")
-        if exit_radius < bore:
-            raise PIC2DValidationError("exit_radius_m must be >= bore_radius_m")
         if cone == z_max and exit_radius != bore:
             raise PIC2DValidationError("a zero-length cone must keep exit_radius_m == bore_radius_m")
         for name, value in (
@@ -128,8 +126,8 @@ class ChannelGeometry:
         if self.plume_radius_m is not None:
             plume_radius = _positive("plume_radius_m", self.plume_radius_m)
             plume_length = _positive("plume_length_m", self.plume_length_m)
-            if plume_radius <= exit_radius:
-                raise PIC2DValidationError("plume_radius_m must exceed exit_radius_m (the front face needs a finite width)")
+            if plume_radius <= max(bore, exit_radius):
+                raise PIC2DValidationError("plume_radius_m must exceed max(bore_radius_m, exit_radius_m) (the front face needs a finite width)")
             object.__setattr__(self, "plume_radius_m", plume_radius)
             object.__setattr__(self, "plume_length_m", plume_length)
             body = exit_radius if self.body_dielectric_radius_m is None else _positive("body_dielectric_radius_m", self.body_dielectric_radius_m)
@@ -145,7 +143,7 @@ class ChannelGeometry:
 
     @property
     def max_radius_m(self) -> float:
-        return self.exit_radius_m if self.plume_radius_m is None else self.plume_radius_m
+        return max(self.bore_radius_m, self.exit_radius_m) if self.plume_radius_m is None else self.plume_radius_m
 
     @property
     def domain_z_max_m(self) -> float:
@@ -169,7 +167,7 @@ class ChannelGeometry:
             radius = np.full_like(z, self.bore_radius_m)
         else:
             slope = (self.exit_radius_m - self.bore_radius_m) / (self.z_max_m - self.cone_start_z_m)
-            radius = self.bore_radius_m + slope * np.clip(z - self.cone_start_z_m, 0.0, None)
+            radius = self.bore_radius_m + slope * np.clip(z - self.cone_start_z_m, 0.0, self.z_max_m - self.cone_start_z_m)
         if self.plume_radius_m is not None:
             radius = np.where(z >= self.z_max_m, self.plume_radius_m, radius)
         return radius
@@ -551,6 +549,8 @@ def stability_report(
     max_electron_energy_ev: float,
     max_collision_probability: float = 0.0,
     limits: StabilityLimits = StabilityLimits(),
+    relax_omega_pe: bool = False,
+    relax_debye: bool = False,
 ) -> StabilityReport2D:
     """Evaluate explicit-PIC gates for a configured or observed state.
 
@@ -580,11 +580,11 @@ def stability_report(
     if any(not isfinite(value) for value in metrics):
         raise PIC2DValidationError("stability metrics are not finite")
     violations: list[str] = []
-    if omega_pe * dt > limits.max_omega_pe_dt:
+    if not relax_omega_pe and omega_pe * dt > limits.max_omega_pe_dt:
         violations.append("plasma-frequency timestep limit exceeded")
     if omega_ce * dt > limits.max_omega_ce_dt:
         violations.append("cyclotron timestep limit exceeded")
-    if cell_ratio > limits.max_cell_debye_ratio:
+    if not relax_debye and cell_ratio > limits.max_cell_debye_ratio:
         violations.append("cell size exceeds the Debye-length limit")
     if courant > limits.max_particle_courant:
         violations.append("particle Courant limit exceeded")
@@ -616,14 +616,97 @@ class BoundaryPotentials:
         return {"anode_v": self.anode_v, "exit_v": self.exit_v}
 
 
+@dataclass(frozen=True, slots=True)
+class DielectricWallConfig:
+    """Opt-in finite-permittivity dielectric wall with grounded outer backing.
+
+    When ``enabled=True``, solid cells outside the channel plasma up to
+    ``outer_radius_m`` (default: ``body_dielectric_radius_m`` for plume geometries,
+    ``max_radius_m`` for channel-only geometries) enter the finite-volume Poisson
+    operator with permittivity ``relative_permittivity * epsilon_0``, and the outer
+    cylindrical backing boundary is held at Dirichlet ``backing_potential_v`` (0 V).
+    When ``enabled=False`` (default), legacy zero-field Neumann walls are unchanged.
+    """
+
+    enabled: bool = False
+    relative_permittivity: float = 9.8
+    backing_potential_v: float = 0.0
+    outer_radius_m: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise PIC2DValidationError("dielectric.enabled must be a bool")
+        eps_r = _positive("relative_permittivity", self.relative_permittivity)
+        if eps_r < 1.0:
+            raise PIC2DValidationError("relative_permittivity must be >= 1.0")
+        object.__setattr__(self, "relative_permittivity", eps_r)
+        object.__setattr__(self, "backing_potential_v", _finite("backing_potential_v", self.backing_potential_v))
+        if self.outer_radius_m is not None:
+            object.__setattr__(self, "outer_radius_m", _positive("outer_radius_m", self.outer_radius_m))
+
+    def to_dict(self) -> dict[str, object]:
+        record: dict[str, object] = {
+            "enabled": self.enabled,
+            "relative_permittivity": self.relative_permittivity,
+            "backing_potential_v": self.backing_potential_v,
+        }
+        if self.outer_radius_m is not None:
+            record["outer_radius_m"] = self.outer_radius_m
+        return record
+
+
+@dataclass(frozen=True, slots=True)
+class FieldSchemeConfig:
+    """Opt-in energy-conserving gather (Lewis 1970) and semi-implicit ECsim
+    modified-Poisson stabilisation (Barnes 2021 / Marks & Gorodetsky 2025).
+
+    * ``gather="mc"``: legacy momentum-conserving bilinear gather of nodal E.
+    * ``gather="ec"``: Lewis (1970) energy-conserving staggered edge-field gather
+      (exact negative gradient of bilinear potential ``phi_h``), eliminating
+      finite-grid numerical heating for ``dx / lambda_D > pi``.
+    * ``semi_implicit_c``: dimensionless Barnes/ECsim dielectric susceptibility
+      weight ``C >= 0`` multiplying edge conductances by ``1 + C * dt^2 * omega_pe^2``.
+      ``C = 0`` is standard explicit Poisson; ``C = 0.25..0.5`` stabilises plasma
+      oscillations for ``omega_pe * dt > 1``.
+    * ``relax_explicit_stability_gates``: when True, exempts EC-PIC from the
+      explicit Debye-length gate and ECsim from the explicit ``omega_pe * dt`` gate.
+    """
+
+    gather: Literal["mc", "ec"] = "mc"
+    semi_implicit_c: float = 0.0
+    relax_explicit_stability_gates: bool = False
+
+    def __post_init__(self) -> None:
+        if self.gather not in ("mc", "ec"):
+            raise PIC2DValidationError("field_scheme.gather must be 'mc' or 'ec'")
+        object.__setattr__(self, "semi_implicit_c", _nonnegative("semi_implicit_c", self.semi_implicit_c))
+        if not isinstance(self.relax_explicit_stability_gates, bool):
+            raise PIC2DValidationError("relax_explicit_stability_gates must be a bool")
+
+    @property
+    def active(self) -> bool:
+        return self.gather != "mc" or self.semi_implicit_c > 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        record: dict[str, object] = {
+            "gather": self.gather,
+            "semi_implicit_c": self.semi_implicit_c,
+        }
+        if self.relax_explicit_stability_gates:
+            record["relax_explicit_stability_gates"] = True
+        return record
+
+
 __all__ = [
     "BOLTZMANN_J_PER_K",
     "BoundaryPotentials",
     "ChannelGeometry",
+    "DielectricWallConfig",
     "ELECTRON_MASS_KG",
     "ELEMENTARY_CHARGE_C",
     "EPSILON_0_F_PER_M",
     "EV_J",
+    "FieldSchemeConfig",
     "Grid2D",
     "LIGHT_SPEED_M_PER_S",
     "PIC2DConvergenceError",

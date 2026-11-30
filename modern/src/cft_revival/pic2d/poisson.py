@@ -26,17 +26,50 @@ from .mesh import MeshMasks
 from .models import BoundaryPotentials, PIC2DConvergenceError, PIC2DValidationError, PoissonConfig2D
 
 
-def apply_operator(masks: MeshMasks, phi: np.ndarray) -> np.ndarray:
-    """Return ``A phi`` on every node (zero on nodes outside the plasma)."""
+def apply_operator_conductances(cond_r: np.ndarray, cond_z: np.ndarray, phi: np.ndarray) -> np.ndarray:
+    """Return ``A phi`` for arbitrary edge conductance arrays ``(cond_r, cond_z)``."""
 
     out = np.zeros_like(phi)
-    radial = masks.cond_r * (phi[:-1, :] - phi[1:, :])
+    radial = cond_r * (phi[:-1, :] - phi[1:, :])
     out[:-1, :] += radial
     out[1:, :] -= radial
-    axial = masks.cond_z * (phi[:, :-1] - phi[:, 1:])
+    axial = cond_z * (phi[:, :-1] - phi[:, 1:])
     out[:, :-1] += axial
     out[:, 1:] -= axial
     return out
+
+
+def apply_operator(masks: MeshMasks, phi: np.ndarray) -> np.ndarray:
+    """Return ``A phi`` on every node (zero on nodes outside the active solve domain)."""
+
+    return apply_operator_conductances(masks.cond_r, masks.cond_z, phi)
+
+
+def modified_conductances(masks: MeshMasks, chi_node: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build Barnes/ECsim semi-implicit edge conductances ``C_plasma * (1 + chi_edge) + C_diel``.
+
+    ``chi_node`` is the dimensionless electron susceptibility ``C * dt^2 * omega_pe^2 >= 0``
+    on plasma nodes (zero on non-plasma / solid dielectric nodes).  Returns
+    ``(cond_r_eff, cond_z_eff, diagonal_eff)``.
+    """
+
+    chi = np.where(masks.plasma_node, np.maximum(chi_node, 0.0), 0.0)
+    chi_r = 0.5 * (chi[:-1, :] + chi[1:, :])
+    chi_z = 0.5 * (chi[:, :-1] + chi[:, 1:])
+    p_r = masks.plasma_cond_r if masks.plasma_cond_r.size else masks.cond_r
+    p_z = masks.plasma_cond_z if masks.plasma_cond_z.size else masks.cond_z
+    if masks.has_dielectric:
+        cond_r = masks.cond_r + p_r * chi_r
+        cond_z = masks.cond_z + p_z * chi_z
+    else:
+        cond_r = p_r * (1.0 + chi_r)
+        cond_z = p_z * (1.0 + chi_z)
+    diag = np.zeros(masks.grid.node_shape, dtype=np.float64)
+    diag[:-1, :] += cond_r
+    diag[1:, :] += cond_r
+    diag[:, :-1] += cond_z
+    diag[:, 1:] += cond_z
+    return cond_r, cond_z, diag
 
 
 def field_energy_j(masks: MeshMasks, phi: np.ndarray) -> float:
@@ -51,6 +84,8 @@ def boundary_potential_array(masks: MeshMasks, potentials: BoundaryPotentials) -
     phi = np.zeros(masks.grid.node_shape, dtype=np.float64)
     phi[masks.anode_node] = potentials.anode_v
     phi[masks.exit_node] = potentials.exit_v
+    if masks.backing_node.size and masks.backing_node.any():
+        phi[masks.backing_node] = masks.backing_potential_v
     return phi
 
 
@@ -64,6 +99,15 @@ def induced_electrode_charge_c(masks: MeshMasks, phi: np.ndarray) -> tuple[float
 
     flux = apply_operator(masks, phi)
     return float(flux[masks.anode_node].sum()), float(flux[masks.exit_node].sum())
+
+
+def induced_backing_charge_c(masks: MeshMasks, phi: np.ndarray) -> float:
+    """Charge induced on the grounded/biased dielectric outer backing boundary."""
+
+    if not (masks.backing_node.size and masks.backing_node.any()):
+        return 0.0
+    flux = apply_operator(masks, phi)
+    return float(flux[masks.backing_node].sum())
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +242,84 @@ class Poisson2D:
         phi[self.unknown] = x[self.unknown]
         if not np.isfinite(phi).all():
             raise PIC2DConvergenceError("Poisson potential is nonfinite")
+        return PoissonResult2D(phi, diagnostics)
+
+    def solve_modified(
+        self,
+        node_charge_c: np.ndarray,
+        potentials: BoundaryPotentials,
+        chi_node: np.ndarray,
+        *,
+        initial_phi_v: np.ndarray | None = None,
+    ) -> PoissonResult2D:
+        """Solve the Barnes/ECsim variable-coefficient modified Poisson system via warm-started PCG."""
+
+        if node_charge_c.shape != self.masks.grid.node_shape or not np.isfinite(node_charge_c).all():
+            raise PIC2DValidationError("node charge array has the wrong shape or is nonfinite")
+        if chi_node.shape != self.masks.grid.node_shape or not np.isfinite(chi_node).all():
+            raise PIC2DValidationError("chi_node has the wrong shape or is nonfinite")
+        cond_r, cond_z, diag = modified_conductances(self.masks, chi_node)
+        inv_diag = np.zeros_like(diag)
+        inv_diag[self.unknown] = 1.0 / diag[self.unknown]
+        boundary = boundary_potential_array(self.masks, potentials)
+        rhs = node_charge_c - apply_operator_conductances(cond_r, cond_z, boundary)
+        rhs[~self.unknown] = 0.0
+        rhs_norm = float(np.linalg.norm(rhs))
+        tolerance = max(self.config.absolute_tolerance, self.config.relative_tolerance * rhs_norm)
+        x = np.zeros_like(rhs)
+        if initial_phi_v is not None:
+            if initial_phi_v.shape != rhs.shape or not np.isfinite(initial_phi_v).all():
+                raise PIC2DValidationError("initial potential has the wrong shape or is nonfinite")
+            x[self.unknown] = initial_phi_v[self.unknown]
+
+        def matvec(v: np.ndarray) -> np.ndarray:
+            out = apply_operator_conductances(cond_r, cond_z, v)
+            out[~self.unknown] = 0.0
+            return out
+
+        residual = rhs - matvec(x)
+        initial_norm = float(np.linalg.norm(residual))
+        iterations = 0
+        final_norm = initial_norm
+        true_residual = initial_norm
+        restarts = 0
+        while true_residual > tolerance and iterations < self.config.max_iterations and restarts <= 3:
+            z = inv_diag * residual
+            p = z.copy()
+            rho = float(np.vdot(residual, z))
+            while iterations < self.config.max_iterations:
+                iterations += 1
+                q = matvec(p)
+                denominator = float(np.vdot(p, q))
+                if not isfinite(denominator) or denominator <= 0.0:
+                    raise PIC2DConvergenceError("modified conjugate gradient lost positive definiteness")
+                alpha = rho / denominator
+                x += alpha * p
+                residual -= alpha * q
+                final_norm = float(np.linalg.norm(residual))
+                if not isfinite(final_norm):
+                    raise PIC2DConvergenceError("modified conjugate gradient residual became nonfinite")
+                if final_norm <= tolerance:
+                    break
+                z = inv_diag * residual
+                rho_new = float(np.vdot(residual, z))
+                p = z + (rho_new / rho) * p
+                rho = rho_new
+            residual = rhs - matvec(x)
+            true_residual = float(np.linalg.norm(residual))
+            restarts += 1
+        converged = isfinite(true_residual) and true_residual <= tolerance
+        diagnostics = PoissonDiagnostics2D(
+            bool(converged), iterations, initial_norm, final_norm, true_residual, tolerance, rhs_norm
+        )
+        if not converged:
+            raise PIC2DConvergenceError(
+                f"modified Poisson solve did not meet its residual contract: {diagnostics.to_dict()}"
+            )
+        phi = boundary.copy()
+        phi[self.unknown] = x[self.unknown]
+        if not np.isfinite(phi).all():
+            raise PIC2DConvergenceError("modified Poisson potential is nonfinite")
         return PoissonResult2D(phi, diagnostics)
 
 
@@ -423,9 +545,12 @@ __all__ = [
     "PoissonDiagnostics2D",
     "PoissonResult2D",
     "apply_operator",
+    "apply_operator_conductances",
     "boundary_potential_array",
     "dense_reference_solve",
     "electric_field_nodes",
     "field_energy_j",
+    "induced_backing_charge_c",
     "induced_electrode_charge_c",
+    "modified_conductances",
 ]
