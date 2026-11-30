@@ -1203,4 +1203,35 @@ def test_cuda_fast_atomic_append_and_periodic_sort_parity() -> None:
     assert st_fast.ions.count == int(expected_i)
     assert abs(st_fast.electrons.count - st_def.electrons.count) / max(st_def.electrons.count, 1) < 0.05
     assert abs(st_fast.ions.count - st_def.ions.count) / max(st_def.ions.count, 1) < 0.05
-    assert np.allclose(st_fast.phi_v, st_def.phi_v, rtol=0.05, atol=2.0)
+    # Reordering particle slots changes per-slot RNG assignment in MCC/SEE, so compare
+    # distributional RMS field agreement rather than pointwise wall-node shot noise.
+    rel_l2 = float(np.linalg.norm(st_fast.phi_v - st_def.phi_v) / max(np.linalg.norm(st_def.phi_v), 1.0))
+    assert rel_l2 < 0.05
+
+    # Also verify exact deterministic parity (rtol=1e-10) for collisionless periodic sort on CUDA
+    cfg_det = PIC2DConfig(
+        grid=cfg.grid,
+        potentials=cfg.potentials,
+        dt_s=cfg.dt_s,
+        macro_weight=cfg.macro_weight,
+        seed=cfg.seed,
+        seed_plasma=cfg.seed_plasma,
+        poisson=cfg.poisson,
+        limits=cfg.limits,
+        reference_density_per_m3=cfg.reference_density_per_m3,
+        reference_electron_temperature_ev=cfg.reference_electron_temperature_ev,
+        series_interval_steps=20,
+        runtime_stability_check_steps=20,
+        device_sync_steps=20,
+    )
+    be_det_ref = WarpBackend(cfg_det, masks, field, None, device="cuda:0", use_graph=True, step_graph=True)
+    be_det_srt = WarpBackend(
+        cfg_det, masks, field, None, device="cuda:0", use_graph=True, step_graph=True,
+        fast_atomic_append=True, particle_sort_interval=10,
+    )
+    be_det_ref.load_state(initial_state)
+    be_det_srt.load_state(initial_state)
+    for _ in range(20):
+        be_det_ref.step(accumulate=False)
+        be_det_srt.step(accumulate=False)
+    np.testing.assert_allclose(be_det_srt.export_state().phi_v, be_det_ref.export_state().phi_v, rtol=1e-10, atol=1e-10)
