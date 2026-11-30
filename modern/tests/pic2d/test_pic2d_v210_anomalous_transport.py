@@ -279,7 +279,8 @@ def test_warp_bohm_kernel_rotation_preserves_speed_and_parallel_velocity_and_mat
               inputs=[arrays["r"], arrays["z"], arrays["vr"], arrays["vt"], arrays["vz"], alive, slots, seed_table, counter,
                       wp.array(b_r_node, dtype=wp.float64, device=dev), wp.array(b_z_node, dtype=wp.float64, device=dev),
                       grid.dr_m, grid.dz_m, grid.geometry.z_min_m, grid.cell_shape[0], grid.cell_shape[1],
-                      alpha * dt * OMEGA_PER_TESLA, stats, wb.STATS_ANOMALOUS, mass_weight, 1],
+                      alpha * dt * OMEGA_PER_TESLA, stats, wb.STATS_ANOMALOUS, mass_weight, 1,
+                      wp.zeros(1, dtype=wp.float64, device=dev), 0, dt * OMEGA_PER_TESLA],
               device=dev)
     wp.synchronize_device(dev)
     new = np.vstack([arrays["vr"].numpy(), arrays["vt"].numpy(), arrays["vz"].numpy()])

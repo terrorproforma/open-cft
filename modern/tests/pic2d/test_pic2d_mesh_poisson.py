@@ -168,6 +168,6 @@ def test_geometry_contract_rejections():
     with pytest.raises(PIC2DValidationError):
         ChannelGeometry(2e-3, 0.0, 24e-3, 25e-3, 3e-3)
     with pytest.raises(PIC2DValidationError):
-        ChannelGeometry(2e-3, 0.0, 24e-3, 18e-3, 1e-3)
+        ChannelGeometry(2e-3, 0.0, 24e-3, 18e-3, 0.0)
     with pytest.raises(PIC2DValidationError):
         ChannelGeometry(2e-3, 0.0, 24e-3, 24e-3, 3e-3)
