@@ -821,6 +821,8 @@ if wp is not None:
             + wz[1] * (dwr[0] * (p01 - p11) + dwr[2] * (p21 - p11))
             + wz[2] * (dwr[0] * (p02 - p12) + dwr[2] * (p22 - p12))
         )
+        if r[p] <= F64(0.0):
+            grad_r = F64(0.0)
         q0 = wr[0] * p00 + wr[1] * p10 + wr[2] * p20
         q1 = wr[0] * p01 + wr[1] * p11 + wr[2] * p21
         q2 = wr[0] * p02 + wr[1] * p12 + wr[2] * p22
