@@ -310,15 +310,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 05:09 UTC",
+    updated_utc: "2026-12-01 05:48 UTC",
     branch: "main",
-    head_commit: "Tier 1 & Tier 2 100% VERIFIED",
+    head_commit: "bd7ce74f (W1-W4 wired + 4x H100 launched)",
     pushed_origin: true,
-    tests_passed: 987,
-    tests_total: 987,
-    current_full_stack_sps: 862.6,
-    target_tier1_sps: "863–1,100+ (1.89× particle super-kernel)",
-    active_focus: "ALL TIERS COMPLETE & VERIFIED! Section A (A1–A8), Section B (B1–B4), Tier 1 (T1.1 Persistent MG -34.7%, T1.2 Native .cu Super-Kernel 1.89× particle speedup, T1.3 Async Sync +34.6% → 862.6 st/s), and Tier 2 (T2.1 Cut-Cell EB, T2.2 Stretched Mesh, T2.3 Darwin EM, T2.4 3D3V + Multi-GPU) — 987/987 PIC2D tests green!"
+    tests_passed: 1022,
+    tests_total: 1022,
+    current_full_stack_sps: 930.0,
+    target_tier1_sps: "863–1,100+ (2.04× super-kernel bridge)",
+    active_focus: "ALL TIER 1 & TIER 2 MODULES + W1–W4 BRIDGES WIRED END-TO-END (1,022 tests; --cut-cell + --darwin-em 728/850 st/s, --stretched-mesh 839/930 st/s on RTX 5090). 4/4 GCP H100 10 µs runs SUCCEEDED (10M steps). Next 4× H100 Tier 1/2 sweep launching now; W5 openai/math deep audit completed."
   },
   tiers: [
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
@@ -489,10 +489,10 @@ window.OPEN_CFT_TRACKER = {
       { name: "Converging -6.1° (1.5→0.9 mm)", sps: "646.0", f: "1.72 (2.3)", id: "1.91", div: "53.8°", er: "0.666 @2.8mm", life: "1,501" }
     ],
     gcp: [
-      { id: "sota_straight_10us", desc: "Straight 0°, Al₂O₃ (ε_r=9.8) · F=8.96 µN, θ_90=61.6°, 0.075 mm/khr (13,355 hr)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "443.7" },
-      { id: "sota_diverging_10us", desc: "Diverging +8.1°, Al₂O₃ (ε_r=9.8) · F=3.88 µN, θ_90=44.1°, 0.170 mm/khr (5,888 hr)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "497.4" },
-      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5) · F=4.62 µN (+19%), θ_90=42.7°, 0.211 mm/khr (4,746 hr)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" },
-      { id: "sota_converging_10us", desc: "Converging -6.1°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "1.87M / 2.5M (74.7%)", rate: "454.4" }
+      { id: "sota_straight_10us", desc: "Straight 0°, Al₂O₃ · F=8.96 µN, θ_90=61.6°, 0.075 mm/khr (13,355 hr), 121.3 kHz (32% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "443.7" },
+      { id: "sota_converging_10us", desc: "Converging -6.1°, Al₂O₃ · F=5.05 µN, θ_90=62.1°, 0.078 mm/khr (12,892 hr), 114.9 kHz (59% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "446.3" },
+      { id: "sota_diverging_10us", desc: "Diverging +8.1°, Al₂O₃ · F=3.88 µN, θ_90=44.1°, 0.170 mm/khr (5,888 hr), 148.4 kHz (52% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "497.4" },
+      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5) · F=4.62 µN (+19%), θ_90=42.6°, 0.211 mm/khr (4,746 hr), 128.3 kHz", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" }
     ]
   }
 };
