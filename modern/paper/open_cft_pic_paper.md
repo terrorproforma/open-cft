@@ -1,0 +1,135 @@
+# Open-CFT: A Sub-Nanosecond-per-Particle, CUDA-Graph-Captured Energy-Conserving Semi-Implicit PIC-MCC/DSMC Architecture for Partially Magnetized Plasma Thrusters
+
+**Target Venue:** *Journal of Computational Physics (JCP)* / *Computer Physics Communications (CPC)*  
+**LaTeX Source:** [`open_cft_pic_paper.tex`](./open_cft_pic_paper.tex) · **BibTeX:** [`references.bib`](./references.bib) · **Figures:** [`figures/`](./figures/)
+
+---
+
+## Abstract
+
+Explicit particle-in-cell with Monte Carlo collisions (PIC-MCC) simulations of low-temperature, partially magnetized plasma discharges—such as cusped-field thrusters (CFTs), high-efficiency multistage plasma thrusters (HEMPTs), and Hall thrusters—suffer from severe Debye-length ($\Delta x \lesssim \lambda_D$) and plasma-frequency ($\omega_{pe}\Delta t \lesssim 0.2$) stability constraints that routinely demand days to weeks on multi-core CPU clusters. Conversely, existing energy-conserving semi-implicit PIC (ECsim) implementations eliminate finite-grid heating but incur substantial per-step implicit field-solve overhead on GPUs due to kernel launch latency, host–device synchronization, and particle memory traffic.
+
+We present **Open-CFT**, a GPU-native, CUDA-graph-captured 2D-*rz* and spectral-azimuthal 3D3V energy-conserving semi-implicit PIC-MCC/DSMC architecture engineered to achieve sub-nanosecond-per-particle throughput without sacrificing conservation or kinetic fidelity. Open-CFT combines six tightly co-designed algorithmic and GPU architectural advances:
+1. Full-step CUDA graph capture of the exact energy-conserving ECsim mass-matrix operator with quadratic triangular-shaped-cloud (TSC) B-splines and fixed-point `int64` charge accumulation;
+2. A hybrid multi-SM fused fine-level (`L0`) plus single-block persistent dynamic-shared-memory multigrid V-cycle achieving $9.5\times 10^{-16}$ parity;
+3. A single-pass native CUDA fused electron super-particle kernel supporting CIC/TSC, multi-level excitation MCC, local electron cyclotron drift instability (ECDI) transport, operator-split radix-hash Coulomb collisions, and mixed-precision FP32 structure-of-arrays (SoA) particle storage over strictly FP64 fields;
+4. Asynchronous device-resident telemetry rings (`5×` fewer host syncs);
+5. Johansen–Colella cut-cell embedded boundaries with analytic ray-cone particle wall impacts, closed-form $O(1)$ stretched wall-sheath meshes, Darwin magneto-inductive electromagnetism, and GPU 3D3V Fourier-mode azimuthal spokes ($m=0\dots M$) with emergent cross-field transport and zero tunable $\alpha$;
+6. A coupled multi-physics stack integrating Bird NTC VHS DSMC neutrals, space-charge-limited secondary electron emission (SEE), external RLC/hollow-cathode plume circuits, and axisymmetric view-factor ceramic sputter redeposition with wall thermal evolution.
+
+Across standardized community benchmarks on NVIDIA H100, A100, and RTX 5090 GPUs, Open-CFT maintains $|\Delta E / E_0| \le 2.60 \times 10^{-12}$ over $10^5$ steps ($\omega_{pe} t = 20{,}000$) at $\Delta x / \lambda_D = 30$ (**$10^{16}\times$ tighter** than explicit CIC), matches Turner et al. (2013) Helium RF benchmark Cases 1 and 2 to **$-0.40\%$** and **$-0.82\%$** with exact zero charge error, reduces stretched-mesh wall-sheath error by **$7.7\times$–$25.6\times$**, and achieves **0.954 ns/particle-step** ($1.048 \times 10^9$ particle-steps/s) on 1× H100 and **0.965 ns/particle-step** on 1× RTX 5090 for $1.64 \times 10^6$ particles—delivering **$9.5\times$–$15.7\times$** speedups over ungraphed ECsim and enabling four full-physics $10\,\mu\mathrm{s}$ ($2.5\times 10^6$-step) micro-HEMPT campaigns in $\sim 1.4$ hours each.
+
+---
+
+## 1. Introduction
+
+Kinetic PIC-MCC simulation is the primary high-fidelity modeling tool for partially magnetized low-temperature plasmas, where non-Maxwellian electron energy distribution functions (EEDFs), magnetic-cusp mirroring, dielectric wall secondary electron emission (SEE), and heavy-species breathing-mode oscillations ($50$–$200\text{ kHz}$) cannot be captured accurately by fluid closures alone (Birdsall & Langdon 1991; Turner et al. 2013; Brandt et al. 2016; Charoy et al. 2019; Villafana et al. 2021).
+
+Explicit electrostatic PIC codes require $\Delta x \lesssim \lambda_D$ and $\omega_{pe}\Delta t \lesssim 0.2$, causing canonical 2D thruster benchmarks (Charoy et al. 2019) to consume 2.5–21 days on CPU clusters (40k–60k core-hours) and even recent single-GPU explicit WarpX electrostatic ports to take 1.8 days (43.2 h) on 1× H100 without self-consistent MCC, Coulomb, DSMC, or dielectric SEE (Marks & Gorodetsky 2025).
+
+While Lapenta's Energy-Conserving Semi-Implicit Method (ECsim; Lapenta 2017; Gonzalez-Herrero et al. 2019; Bacchini 2023; Boella et al. 2026) eliminates finite-grid heating to machine precision, accelerating ECsim on GPUs encounters fundamentally different bottlenecks than collisionless local FDTD electromagnetic codes (WarpX, PIConGPU, Entity): moderate 2D grid launch latency, global elliptic linear solves every step, heavy multi-channel collision memory traffic, and 2D geometric/closure idealizations. Open-CFT solves both the bare-metal GPU throughput ceiling and the physical-fidelity gaps in one unified, open-source, 1,307-test verified platform.
+
+---
+
+## 2. Mathematical Formulation & Multi-Physics Stack
+
+### 2.1 Cylindrical Exact ECsim-MG with Quadratic TSC B-Splines & Exact `int64` Deposition
+Particles advance in axisymmetric cylindrical coordinates $(r, z)$ with 3D velocities $(v_r, v_\theta, v_z)$ using quadratic TSC $3\times 3$ B-spline shape functions with exact $r=0$ axis reflection and plasma-wall folding. Fixed-point `int64` atomic charge accumulation guarantees deterministic, architecture-independent discrete charge conservation ($|\Delta Q / Q| < 10^{-14}$). Implicit midpoint velocity pushing ($\theta = 1/2$) yields the symmetric positive-definite (SPD) ECsim field system:
+$$(A_{\mathrm{vac}} + M_{\mathrm{imp}}(\mathbf{x}^n, \mathbf{B}))\,\phi^{n+\theta} = \mathbf{b}_{\mathrm{pred}},$$
+where $A_{\mathrm{vac}}$ incorporates finite-permittivity ceramic walls ($\varepsilon_r = 9.8$ for Al₂O₃, $4.5$ for BN) and $M_{\mathrm{imp}}$ is the exact magnetically rotated particle mass matrix. For non-normal operators, a matrix-free $W(D^{-1}A)$-Chebyshev right preconditioner grounded in Crouzeix–Palencia numerical-range bounds provides $2.73\times$ wall-time and $4.03\times$ GMRES iteration speedups.
+
+### 2.2 Cut-Cell Embedded Boundaries & Analytic GPU Ray-Cone Wall Impacts
+Johansen–Colella cylindrical volume fractions and face apertures with harmonic/parallel dielectric continuity eliminate frustum volume error (`0.00` vs `4.96%–6.3%` staircased) and reduce oblique cone potential $L_2$ error by **$267\times$–$5{,}171\times$** (order `2.05–2.18` vs `0.93`). On the particle side, CUDA-graph-capturable `@wp.func` ray–polyline intersection (`intersect_piecewise_cone_wp`) computes sub-cell hit coordinates $(r_{\mathrm{hit}}, z_{\mathrm{hit}})$ and true inward normals to `< 1e-13`, exact oblique incidence angles for Yamamura sputtering, tilted frustum areas $dA = 2\pi r_{\mathrm{mid}}\sqrt{\Delta r^2 + \Delta z^2}$, and 100% strictly inward Lambertian SEE emission.
+
+### 2.3 Closed-Form $O(1)$ Stretched Wall-Sheath Meshes
+Monotonic $\sinh/\tanh$ coordinate maps with exact $O(1)$ analytical inverses (`< 1e-14`) refine radial wall sheaths up to $6.8\times$ at constant $N_r$. Both the cylindrical finite-volume Poisson operator and dedicated GPU stretched particle kernels (`warp_stretched_kernels.py`, including DC-offset-free 3-point Lagrange $-\nabla\phi$) operate consistently in stretched coordinates with zero overhead on uniform meshes.
+
+### 2.4 Darwin Magneto-Inductive EM & GPU 3D3V Spectral-Azimuthal Spokes
+- **2D3V Darwin EM (`darwin_em.py`):** Radiation-free Ampère $B_\theta$ (`3.45e-16`), cached-LU Grad–Shafranov $A_\theta/\mathbf{B}_{rz}$ ($\nabla\cdot\mathbf{B} = 4.03\times 10^{-16}$), and Faraday $E_\theta = -\partial A_\theta/\partial t$ (`8.45e-16`), updating device fields in-place with 0 graph recaptures.
+- **GPU 3D3V Azimuthal PIC (`warp_azimuthal_3d.py`):** Register Chebyshev-recurrence Fourier deposition and gather ($m = 0 \dots M_{\max}$, zero `sin/cos` for $m \ge 2$), batched CUDA-graph-capturable modal cylindrical Poisson + real BLAS GEMM azimuthal transforms (`3.97×–5.01×` faster than `rfft`), singularity-free Cartesian-rotational Boris pushing ($P_\theta < 10^{-13}$), and spontaneous rotating $E\times B$ spokes growing from $10^{-12}$ to `124–133 V/m` with emergent $\alpha_{\mathrm{eff}} = 1.89\text{–}2.49\times 10^{-4}$ and **zero tunable $\alpha$**.
+
+### 2.5 Collisional, Surface & Circuit Stack
+- **Multi-level e–Xe & ion–neutral MCC** with SHA-256 provenance (`xe_collision_set_v2`, Xe$^+$/Xe$^{2+}$/Xe$^{3+}$, Xe(6s) metastables).
+- **Zero-pass radix-hash Coulomb collisions (`ordering_mode="radix-hash"`):** Folds a low-32-bit hash directly into the 64-bit cell sort key (`1.73×` cusp-peaked speedup, `< 1e-13` conservation).
+- **Native `.cu` 2D Bird NTC VHS DSMC (`dsmc_kernels.cu`):** Warp-aggregated `__match_any_sync` counting + 2-level Blelloch scan + shared-memory NTC collisions (`dp = 0.00`, `dKE = 1.95e-16`, `1.46×` faster on 500k neutrals).
+- **SCL-limited SEE, local ECDI, RLC/keeper circuit & self-consistent hollow-cathode plume bridge** (`V_coupling = 20.8–24.5 V`, `0.25°` breathing RC phase-lag accuracy across `50–200 kHz`).
+- **Axisymmetric view-factor BN/Al₂O₃ sputter redeposition & wall thermal evolution** (view-factor sum `< 7e-16`, reciprocity `4.2e-22`, `0.00` mass-balance error, `15–45%` narrow-channel lifetime extension, `1.4e-14 W` steady thermal balance, Knudsen neutral accommodation).
+
+---
+
+## 3. Bare-Metal GPU Architecture
+
+1. **Full-Step CUDA Graph Capture & Async Telemetry Ring:** Captures the entire timestep (deposit, ECsim-MG solve, push, MCC, Coulomb, SEE, cut-cell walls) with fixed-address device buffers and a monotonic device Philox step counter, slashing launch overhead (`2.75×–3.55×`) and host syncs (`5×` via `DeviceTelemetryRingBuffer`).
+2. **Hybrid Multi-SM Fused-`L0` + Single-Block Persistent Shared-Memory MG (`ecsim_mg_kernels.cu`):** Fuses `L0` Black RBGS + residual + restriction and prolong + add + Red (`2.05×` faster `L0`, bit-exact `0.00` V-cycle) while collapsing coarse levels `L1..L_last` ($\le 4{,}096$ nodes, `30.7 KB` dynamic smem) into one persistent 1,024-thread block (`-34.7%` graphed Poisson time, `9.7e-16` parity).
+3. **Single-Pass `.cu` Electron Super-Kernel + Mixed-Precision FP32 SoA (`super_particle_kernel.cu`):** Fuses CIC/TSC gather, push, local ECDI, up to 16-level MCC, and exact `int64` deposition with operator-split radix-hash Coulomb and FP32 SoA particle storage over strictly FP64 fields (`1.505×` step speedup, `4.55e-7` 100-step `φ` parity, `< 1e-13` charge conservation).
+4. **Multi-GPU NCCL/Gloo Scaling (`domain_decomp.py`):** Zero-copy Warp/DLPack `torch.distributed` / `cupy.cuda.nccl` halo exchange, 2-phase packed particle migration, and exact distributed Schur-complement / Additive-Schwarz 2D/3D Poisson (`< 1e-12` across 2/4/8 ranks).
+
+---
+
+## 4. Verification & Community Benchmarks
+
+### 4.1 Benchmark #1: 100,000-Step Energy Conservation & Finite-Grid Heating (H100)
+
+![Figure 1: 100,000-step Energy Conservation on H100](./figures/fig1_energy_conservation.png)
+
+| $\Delta x / \lambda_D$ | Explicit CIC (`T_e,end` / max `\|ΔE/E₀\|`) | Explicit TSC (`T_e,end` / max `\|ΔE/E₀\|`) | Lewis EC + TSC (`T_e,end` / max `\|ΔE/E₀\|`) | **Exact ECsim-MG (`T_e,end` / max `\|ΔE/E₀\|`)** |
+| :---: | :---: | :---: | :---: | :---: |
+| **5.0** | `8,707.8 eV` (`8.72e+03`) | `2,397.1 eV` (`2.41e+03`) | `1.013 eV` (`2.86e-02`) | **`0.990 eV` (`2.29e-12`)** |
+| **15.0** | `40,743.7 eV` (`4.09e+04`) | `11,254.9 eV` (`1.14e+04`) | `0.991 eV` (`3.33e-03`) | **`0.985 eV` (`2.87e-12`)** |
+| **30.0** | **`74,669.4 eV` (`7.52e+04`)** | **`28,793.2 eV` (`2.92e+04`)** | **`0.992 eV` (`2.67e-03`)** | **`0.988 eV` (`2.60e-12`)** |
+
+### 4.2 Benchmark #2: Turner et al. (2013) Helium RF-CCP Discharge (H100 Exact Table I)
+
+![Figure 2: Turner et al. (2013) Helium RF-CCP Profiles on H100](./figures/fig2_turner2013_profiles.png)
+
+| Case | Exact Table I Conditions | Open-CFT `n_i(L/2)` | Turner Ref | Rel Dev | Band (`≤ 3%`) | `T_e(L/2)` | `Q` Err | H100 Wall |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Case 1** | `30 mTorr, 450 V, N_x=128, 1,280 cyc, 512 ppc` | **`1.399e+14 m⁻³`** | `1.405e+14 m⁻³` | **`-0.40%`** | **PASS** | `9.00 eV` | `0.00 C` | `123.2 s` |
+| **Case 2** | `100 mTorr, 200 V, N_x=256, 5,120 cyc, 256 ppc` | **`8.232e+14 m⁻³`** | `8.300e+14 m⁻³` | **`-0.82%`** | **PASS** | `4.68 eV` | `0.00 C` | `932.5 s` |
+
+Full 127-node Case 1 spatial ion density profile vs. Turner et al. (2013) Fig. 7 supplemental dataset: **1.18% RMS relative error** (`+0.31%` at near-wall sheath node).
+
+### 4.3 Stretched-Mesh Sheath Convergence & Tier 2/3 Verification
+On H100 (`60 s`), `nr = 51, β = 2.5–3.5` cuts nonlinear cylindrical Poisson–Boltzmann sheath $L_2$ error by **`7.71×–25.56×`** (wall $E_r$ error `4.55% → 0.048%`) and cuts 2D GPU PIC sheath-drop error **`50×`** (`1.2885 V` vs `1.2880 V` ref) at `2.28×` lower runtime than `nr = 201` (`|ΔQ/Q| = 4.42e-15`).
+
+---
+
+## 5. Cross-GPU Performance Ablation (`RTX 5090`, `A100`, `H100`) & SOTA Literature Comparison
+
+![Figure 3: 3-GPU Ablation Ladder L0..L9](./figures/fig3_ablation_3gpu.png)
+
+| Rung | Layer (`1.50M–1.67M` particles, `51×205`, `dt = 4 ps`) | RTX 5090 (`st/s` · `ns/p-st`) | A100 40GB (`st/s` · `ns/p-st`) | H100 80GB (`st/s` · `ns/p-st`) |
+| :--- | :--- | :---: | :---: | :---: |
+| `L0` | Explicit CIC (ungraphed baseline) | `384.6` · `1.728` | `181.8` · `3.657` | `335.8` · `1.979` |
+| `L1` | Exact ECsim-MG + TSC (ungraphed) | `64.9` · `9.425` | `27.3` · `22.371` | `49.3` · `12.391` |
+| `L2` | + CUDA step graph capture | `180.3` · `3.392` | `97.1` · `6.295` | `135.6` · `4.511` |
+| `L3` | + T1.1/T3.2 hybrid `.cu` smem MG | `333.6` · `1.834` | `180.1` · `3.394` | `335.1` · `1.822` |
+| `L4` | + T1.3 async telemetry ring (`sync=250`) | `328.9` · `1.861` | `189.3` · `3.230` | `338.9` · `1.806` |
+| `L5` | + W7 radix-hash Coulomb shuffle | `370.7` · `1.649` | `208.6` · `2.930` | `364.1` · `1.678` |
+| `L6` | + T2.1 cut-cell EB walls | `365.3` · `1.638` | `205.1` · `2.916` | `359.4` · `1.663` |
+| `L7` | + T2.3 Darwin EM (full FP64 stack) | `366.7` · `1.630` | `204.8` · `2.921` | `364.3` · `1.641` |
+| **`L9`** | **+ T1.2 TSC + T3.1 FP32 SoA + T3.5 CutCell GPU** | **`459.9` · `1.359`** (`7.09× L1`) | **`278.6` · `2.243`** (`10.21× L1`) | **`467.6` · `1.337`** (`9.48× L1`) |
+| **`L8`** | **+ T1.2 `.cu` super-kernel (CIC/MCC/SEE/DSMC)** | **`631.5` · `0.965`** (`9.73× L1`) | **`428.8` · `1.422`** (`15.71× L1`) | **`637.9` · `0.954`** (`12.94× L1`) |
+
+Compared against Marks & Gorodetsky (2025) (WarpX explicit electrostatic 2D Hall benchmark taking `43.2 h` on 1× H100 for `20 µs` without MCC/Coulomb/DSMC/SEE), Open-CFT integrates `10 µs` of full implicit ECsim + MCC + Coulomb + DSMC + SEE + RLC on 1× H100 in `~1.4 h`, while matching collisionless explicit FDTD throughput (`~1.0 ns/p-step`, Myers et al. 2021) at `L8` (`0.954 ns/p-step`).
+
+---
+
+## 6. Application: 10 µs Brandt (2016) Micro-HEMPT Campaign on 4× H100
+
+![Figure 4: Stretched Sheath Convergence and 4x H100 10 us Brandt Micro-HEMPT Campaign](./figures/fig4_sheath_and_brandt10us.png)
+
+| Configuration (`2.5M` steps = `10.0 µs`, H100) | Thrust `F` (µN) | `I_d` (mA) | `θ_90` | Peak Erosion (mm/khr) | Peak `z` (mm) | 1 mm Life (hr) | Breathing `f` (mod.) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Straight `0°`, Al₂O₃ (`ε_r=9.8`) | `8.96 ± 0.41` | `8.91` | `61.6°` | `0.075` | `2.75` (C1) | `13,355` | `121.3 kHz` (`31.8%`) |
+| Converging `-6.1°`, Al₂O₃ | `5.05 ± 0.36` | `5.72` | `62.1°` | `0.078` | `2.75` (C1) | `12,892` | `114.9 kHz` (`59.2%`) |
+| Diverging `+8.1°`, Al₂O₃ | `3.88 ± 0.17` | `3.70` | `44.1°` | `0.170` | `12.75` (lip) | `5,888` | `148.4 kHz` (`51.6%`) |
+| Diverging `+8.1°`, BN (`ε_r=4.5`) | `4.62 ± 0.28` | `3.85` | `42.6°` | `0.211` | `13.55` (lip) | `4,746` | `128.3 kHz` (`55.4%`) |
+
+Companion `1.0 µs` H100 runs with T2.1 cut-cell embedded boundaries (`640.8` vs `643.5 st/s`, `0%` speed cost) revealed that conventional staircased meshes under-predict diverging exit-lip Al₂O₃ sputtering by **`~27%`** (`1.689 → 2.326 mm/khr`, `+37.7%`).
+
+---
+
+## 7. Discussion, Limitations & Conclusion
+
+Open-CFT demonstrates that exact energy-conserving semi-implicit PIC-MCC/DSMC can break the **sub-nanosecond-per-particle (`0.954 ns/p-step`, `1.05×10⁹ p-steps/s`)** barrier on a single GPU while delivering `10⁻¹²` energy conservation over `10⁵` steps, sub-1% Turner (2013) validation, and second-order curved-wall, stretched-mesh, Darwin-EM, and 3D3V azimuthal-spoke physics. Remaining engineering frontiers—extending the `.cu` super-kernel birth ledger to Xe(6s)/Xe²⁺/Xe³⁺ channels, migrating auxiliary neutral/resampling indices to stretched grids, and executing multi-GPU 3D3V azimuthal-spoke campaigns on 4×–8× H100—build directly on the verified T3.3/T3.4 foundation. All code, tests (`1,307` automated tests), and reproducible cloud scripts are openly available in `open-cft`.

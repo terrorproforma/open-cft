@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Generate publication-grade PDF and 300-DPI PNG figures for the Open-CFT PIC paper.
+
+Reads exact cloud H100/A100 and local RTX 5090 JSON outputs from scratch/ and writes
+vector PDF + 300-DPI PNG figures to modern/paper/figures/.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIG_DIR = REPO_ROOT / "modern" / "paper" / "figures"
+
+# Journal-grade matplotlib rcParams
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 9.5,
+    "axes.titlesize": 10.5,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 9.5,
+    "xtick.labelsize": 8.5,
+    "ytick.labelsize": 8.5,
+    "legend.fontsize": 8.2,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "grid.linestyle": "--",
+    "savefig.dpi": 300,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+})
+
+
+def _save(fig: plt.Figure, stem: str) -> None:
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+    fig.savefig(FIG_DIR / f"{stem}.pdf", bbox_inches="tight")
+    fig.savefig(FIG_DIR / f"{stem}.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[fig] wrote {FIG_DIR / (stem + '.pdf')} and .png")
+
+
+def make_fig1_energy_conservation() -> None:
+    src = REPO_ROOT / "scratch/gcp_paper_bench_wave1_results/p1_energy_100k_h100/p1_energy_100k.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    runs = data["runs"]
+
+    scheme_meta = {
+        "explicit_cic": ("Explicit CIC (MC)", "#d55e00", "-", "o"),
+        "explicit_tsc": ("Explicit TSC (MC)", "#e69f00", "--", "s"),
+        "lewis_ec_tsc": ("Lewis EC + TSC", "#0072b2", "-.", "^"),
+        "exact_ecsim_mg": ("Exact ECsim-MG (Open-CFT)", "#009e73", "-", "D"),
+    }
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 4.0), gridspec_kw={"width_ratios": [1.25, 1.0]})
+
+    # Panel (a): Time history at dx/lambda_D = 30
+    for scheme in ("explicit_cic", "explicit_tsc", "lewis_ec_tsc", "exact_ecsim_mg"):
+        run = next(r for r in runs if r["scheme"] == scheme and abs(r["dx_over_lambda_d"] - 30.0) < 0.1)
+        label, color, ls, _ = scheme_meta[scheme]
+        t = np.array([pt["omega_pe_t"] for pt in run["series"]], dtype=float)
+        drift = np.array([max(abs(pt["rel_energy_drift"]), 1e-16) for pt in run["series"]], dtype=float)
+        mask = t > 0
+        ax1.semilogy(t[mask] / 1000.0, drift[mask], label=label, color=color, linestyle=ls, linewidth=1.9)
+
+    ax1.set_xlabel(r"Normalized time $\omega_{pe} t \times 10^{-3}$ (100,000 steps)")
+    ax1.set_ylabel(r"Relative total energy drift $|\Delta E(t) / E_0|$")
+    ax1.set_title(r"(a) Energy Drift History at $\Delta x / \lambda_D = 30$ (H100)")
+    ax1.set_ylim(1e-16, 5e5)
+    ax1.annotate(
+        r"$10^{16}\times$ tighter" "\n" r"($2.6\times 10^{-12}$ max)",
+        xy=(11.0, 3.0e-12),
+        xytext=(2.5, 4e-8),
+        arrowprops={"arrowstyle": "->", "color": "#009e73", "lw": 1.3},
+        fontsize=8.3,
+        fontweight="bold",
+        color="#007a58",
+    )
+    ax1.legend(loc="center right", frameon=True, framealpha=0.9)
+
+    # Panel (b): Max |dE/E0| vs dx/lambda_D
+    dxs = [5.0, 15.0, 30.0]
+    for scheme in ("explicit_cic", "explicit_tsc", "lewis_ec_tsc", "exact_ecsim_mg"):
+        label, color, ls, marker = scheme_meta[scheme]
+        vals = [
+            next(r for r in runs if r["scheme"] == scheme and abs(r["dx_over_lambda_d"] - dx) < 0.1)[
+                "max_abs_rel_energy_drift"
+            ]
+            for dx in dxs
+        ]
+        ax2.semilogy(dxs, vals, label=label, color=color, linestyle=ls, marker=marker, markersize=6.5, linewidth=1.8)
+
+    ax2.set_xticks(dxs)
+    ax2.set_xlabel(r"Grid coarseness $\Delta x / \lambda_D$")
+    ax2.set_ylabel(r"Max $|\Delta E / E_0|$ over $10^5$ steps")
+    ax2.set_title(r"(b) Scaling Across $\Delta x / \lambda_D \in \{5, 15, 30\}$")
+    ax2.set_ylim(1e-14, 5e5)
+    ax2.legend(loc="center right", frameon=True, framealpha=0.9)
+
+    fig.tight_layout()
+    _save(fig, "fig1_energy_conservation")
+
+
+def make_fig2_turner2013() -> None:
+    src = REPO_ROOT / "scratch/gcp_p2_turner_v2_results/p2_turner2013_v2_full_h100/p2_turner2013_v2.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.0))
+    panel_titles = [
+        r"(a) Case 1: 30 mTorr, 450 V (1,280 cycles, $-0.40\%$)",
+        r"(b) Case 2: 100 mTorr, 200 V (5,120 cycles, $-0.82\%$)",
+    ]
+
+    for ax, case_res, title in zip(axes, data["cases"], panel_titles):
+        prof = case_res["profiles"]
+        x_cm = np.asarray(prof["x_m"], dtype=float) * 100.0
+        ni = np.asarray(prof["ni_m3"], dtype=float) / 1e14
+        ne = np.asarray(prof["ne_m3"], dtype=float) / 1e14
+        ref = case_res["case"]["ref_midplane_density_m3"] / 1e14
+        band_lo = case_res["case"]["ref_band_low_m3"] / 1e14
+        band_hi = case_res["case"]["ref_band_high_m3"] / 1e14
+
+        ax.plot(x_cm, ni, color="#0072b2", lw=2.0, label=r"Open-CFT $n_i(x)$")
+        ax.plot(x_cm, ne, color="#d55e00", lw=1.6, ls="--", label=r"Open-CFT $n_e(x)$")
+        ax.axhspan(band_lo, band_hi, xmin=0.35, xmax=0.65, color="#009e73", alpha=0.22, label=r"Turner (2013) $\pm 3\%$ band")
+        ax.plot([3.35], [ref], marker="*", markersize=9.5, color="#007a58", linestyle="None", label=f"Turner ref ({ref:.2f}e14)")
+
+        ax.set_xlabel("Axial position $x$ (cm)")
+        ax.set_ylabel(r"Phase-averaged density ($\times 10^{14}\;\mathrm{m}^{-3}$)")
+        ax.set_title(title)
+        ax.set_xlim(0.0, 6.7)
+        ax.set_ylim(0.0, max(ni.max(), band_hi) * 1.18)
+        ax.legend(loc="lower center", frameon=True, framealpha=0.92, fontsize=7.8)
+
+    fig.tight_layout()
+    _save(fig, "fig2_turner2013_profiles")
+
+
+def make_fig3_ablation_3gpu() -> None:
+    src = REPO_ROOT / "scratch/paper_ablation_3gpu_merged.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    rungs = data["rungs"]
+    short_ids = [r["short_id"] for r in rungs]
+    gpu_styles = [
+        ("RTX 5090", "#0072b2", "o"),
+        ("A100 40GB", "#e69f00", "s"),
+        ("H100 80GB HBM3", "#009e73", "D"),
+    ]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.2))
+    x = np.arange(len(short_ids))
+
+    # Panel (a): ns / particle-step (log scale)
+    for label, color, marker in gpu_styles:
+        ns_vals = [r["per_gpu"][label]["ns_per_particle_step"] for r in rungs]
+        ax1.semilogy(x, ns_vals, label=label, color=color, marker=marker, markersize=6.0, lw=1.9)
+
+    ax1.axhline(1.0, color="#b42318", ls=":", lw=1.4, label="1.0 ns/p-step barrier")
+    ax1.axvline(7.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
+    ax1.text(7.65, 5.2, "T1.2 / T3\nbare-metal", fontsize=7.8, color="#444444")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(short_ids)
+    ax1.set_xlabel("Optimization & Physics Ablation Rung")
+    ax1.set_ylabel("Latency per particle-step (ns / p-step)")
+    ax1.set_title("(a) 3-GPU Latency Ladder (1.50M–1.67M Particles)")
+    ax1.set_ylim(0.7, 30.0)
+    ax1.legend(loc="upper right", frameon=True, framealpha=0.92)
+
+    # Panel (b): Speedup vs L1 (ungraphed Exact ECsim-MG + TSC)
+    w = 0.26
+    for idx, (label, color, _) in enumerate(gpu_styles):
+        l1_sps = rungs[1]["per_gpu"][label]["steps_per_sec"]
+        speedups = [r["per_gpu"][label]["steps_per_sec"] / l1_sps for r in rungs[1:]]
+        ax2.bar(np.arange(len(rungs) - 1) + (idx - 1) * w, speedups, width=w, color=color, label=label, alpha=0.9)
+
+    ax2.set_xticks(np.arange(len(rungs) - 1))
+    ax2.set_xticklabels(short_ids[1:])
+    ax2.set_xlabel("ECsim Ablation Rung (Baseline L1 = 1.0x)")
+    ax2.set_ylabel("Speedup over Ungraphed ECsim-MG (×)")
+    ax2.set_title("(b) Cumulative Speedup vs. Ungraphed ECsim-MG (L1)")
+    ax2.legend(loc="upper left", frameon=True, framealpha=0.92)
+
+    fig.tight_layout()
+    _save(fig, "fig3_ablation_3gpu")
+
+
+def make_fig4_sheath_and_brandt() -> None:
+    p4_src = REPO_ROOT / "scratch/gcp_p4_sheath_conv_results/p4_sheath_conv_h100/p4_sheath_conv_h100.json"
+    b10_src = REPO_ROOT / "scratch/gcp_sota_10us_analysis.json"
+    p4 = json.loads(p4_src.read_text(encoding="utf-8"))
+    b10 = json.loads(b10_src.read_text(encoding="utf-8"))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.4, 4.1))
+
+    # Panel (a): Stretched-mesh sheath L2 error & wall E_r error
+    pb_rows = [r for r in p4["poisson_boltzmann_sheath"]["rows"] if r["case"] != "fine_uniform_ref"]
+    labels = ["Uniform\nnr=51", "Stretched\nnr=51, β=2.5", "Stretched\nnr=51, β=3.5", "Uniform\nnr=101"]
+    order = ["coarse_uniform", "stretched_beta_2.5", "stretched_beta_3.5", "medium_uniform"]
+    row_map = {r["case"]: r for r in pb_rows}
+    l2_mv = [row_map[k]["sheath_l2_err_v"] * 1000.0 for k in order]
+    er_pct = [row_map[k]["wall_efield_rel_err_pct"] for k in order]
+    xpos = np.arange(len(labels))
+
+    bars = ax1.bar(xpos - 0.18, l2_mv, width=0.35, color="#0072b2", label="Sheath L2 Error (mV)")
+    ax1.set_yscale("log")
+    ax1.set_ylim(4.0, 480.0)
+    ax1.set_ylabel("Sheath Potential L2 Error (mV)", color="#0072b2")
+    ax1.set_xticks(xpos)
+    ax1.set_xticklabels(labels, fontsize=8.0)
+    ax1.set_title("(a) T2.2 Stretched-Mesh Sheath Convergence (H100)")
+    for b, val in zip(bars, l2_mv):
+        ax1.text(b.get_x() + b.get_width() / 2, val * 1.15, f"{val:.1f}", ha="center", va="bottom", fontsize=7.5, color="#005082")
+
+    ax1b = ax1.twinx()
+    ax1b.spines["top"].set_visible(False)
+    ax1b.grid(False)
+    bars2 = ax1b.bar(xpos + 0.18, er_pct, width=0.35, color="#d55e00", alpha=0.88, label=r"Wall $E_r$ Error (%)")
+    ax1b.set_yscale("log")
+    ax1b.set_ylim(0.025, 13.0)
+    ax1b.set_ylabel(r"Wall Electric Field $E_r$ Error (%)", color="#d55e00")
+    for b, val in zip(bars2, er_pct):
+        ax1b.text(b.get_x() + b.get_width() / 2, val * 1.15, f"{val:.2f}%", ha="center", va="bottom", fontsize=7.5, color="#9e4300")
+
+    h1, l1 = ax1.get_legend_handles_labels()
+    h2, l2 = ax1b.get_legend_handles_labels()
+    ax1.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.9, fontsize=7.6)
+
+    # Panel (b): Brandt 2016 4x H100 10 us geometry/ceramic Pareto (divergence vs thrust, sized by lifetime)
+    case_labels = {
+        "sota_straight_10us": ("Straight 0° Al₂O₃", "#0072b2", "o"),
+        "sota_converging_10us": ("Converging -6.1° Al₂O₃", "#e69f00", "s"),
+        "sota_diverging_10us": ("Diverging +8.1° Al₂O₃", "#d55e00", "^"),
+        "sota_diverging_bn_10us": ("Diverging +8.1° BN", "#009e73", "D"),
+    }
+    for c in b10["cases"]:
+        cid = c["case_id"]
+        ss = c["steady_state"]
+        bm = c["breathing_mode"]["i_anode_ma"]
+        lbl, col, mk = case_labels[cid]
+        ax2.scatter(
+            ss["div90_deg"],
+            ss["thrust_un"],
+            s=max(70, ss["lifetime_hr"] / 65.0),
+            color=col,
+            marker=mk,
+            edgecolors="#111111",
+            linewidths=0.9,
+            zorder=4,
+            label=f"{lbl} ({ss['lifetime_hr']:,.0f} hr, {bm['dominant_freq_khz']:.0f} kHz)",
+        )
+        if cid == "sota_converging_10us":
+            tx, ty = ss["div90_deg"] - 4.8, ss["thrust_un"] - 0.95
+        elif cid == "sota_straight_10us":
+            tx, ty = ss["div90_deg"] - 3.6, ss["thrust_un"] + 0.55
+        elif cid == "sota_diverging_10us":
+            tx, ty = ss["div90_deg"] + 1.4, ss["thrust_un"] - 0.45
+        else:
+            tx, ty = ss["div90_deg"] + 1.4, ss["thrust_un"] + 0.35
+        ax2.annotate(
+            f"{ss['thrust_un']:.2f} µN\n{ss['div90_deg']:.1f}°",
+            xy=(ss["div90_deg"], ss["thrust_un"]),
+            xytext=(tx, ty),
+            fontsize=7.6,
+            color=col,
+            fontweight="bold",
+        )
+
+    ax2.set_xlabel(r"90% Ion Beam Divergence Half-Angle $\theta_{90}$ (deg)")
+    ax2.set_ylabel(r"Steady-State Thrust $F$ ($\mu$N)")
+    ax2.set_title(r"(b) Brandt (2016) 4× H100 10 $\mu$s Sweep (2.5M Steps Each)")
+    ax2.set_xlim(39.0, 68.0)
+    ax2.set_ylim(2.8, 11.2)
+    ax2.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=7.4, markerscale=0.65)
+
+    fig.tight_layout()
+    _save(fig, "fig4_sheath_and_brandt10us")
+
+
+def main() -> None:
+    make_fig1_energy_conservation()
+    make_fig2_turner2013()
+    make_fig3_ablation_3gpu()
+    make_fig4_sheath_and_brandt()
+    print("[done] all 4 publication figures generated.")
+
+
+if __name__ == "__main__":
+    main()
