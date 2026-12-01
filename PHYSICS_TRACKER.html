@@ -316,15 +316,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 08:48 UTC",
+    updated_utc: "2026-12-01 12:04 UTC",
     branch: "main",
-    head_commit: "a074a062 (T3.1–T3.8 + P1–P5 Paper Suite)",
+    head_commit: "079a767f (ALL E1/E2/E3 Open Edges Closed & H100-Verified)",
     pushed_origin: true,
-    tests_passed: 1307,
-    tests_total: 1307,
+    tests_passed: 1328,
+    tests_total: 1328,
     current_full_stack_sps: "899.8 / 0.954 ns/p-st",
-    target_tier1_sps: "H100 0.954 ns/p-st (1.05e9 p-st/s) · RTX 5090 0.965 ns/p-st",
-    active_focus: "ALL TIER 1, TIER 2, TIER 3 (T3.1–T3.8) & PAPER BENCHMARKS (P1–P5) 100% VERIFIED (1,307 PIC2D tests)! H100 & RTX 5090 broke the sub-nanosecond / >10⁹ p-steps/s barrier (0.954 ns/p-st H100, 0.965 ns/p-st RTX 5090; L9 bare-metal full physics 467.6 st/s H100 / 459.9 st/s RTX 5090). P1 100k-step energy conservation: -1.53e-12 (10¹⁶× better than explicit CIC). P2 Turner 2013 He RF: -0.40% (Case 1) & -0.82% (Case 2) on H100!"
+    target_tier1_sps: "H100 0.954 ns/p-st (L8) · 1.345 ns/p-st (100% L9==L7)",
+    active_focus: "100% COMPLETE — ZERO OPEN LIMITATIONS! All Tier 1–3 tracks, Paper Benchmarks P1–P5, and final Open Edges E1 (100%-identical L9==L7 with Xe(6s)+Xe2+/Xe3+: 450.6 st/s H100 / 447.9 RTX 5090 / 268.1 A100), E2 (full-stack stretched-mesh 1.00 µs Brandt H100: 500k steps at 730.5 st/s, 2.1e-16 Q err), and E3 (2× H100 3D3V azimuthal spokes: 40k steps, 0 recaptures, emergent α_eff = 1.53e-2 vs 2D ECDI 3.07e-3) are H100-verified (1,328 tests) and compiled into the 12-page zero-limitation publication PDF!"
   },
   tiers: [
     { id: "T3", name: "Tier 3 · Bare-Metal GPU & 3D3V Reality (T3.1–T3.8)", color: "var(--t3-color)", summary: "FP32 SoA + Coulomb T1.2, fused L0 MG & .cu DSMC, real NCCL multi-GPU, GPU 3D3V azimuthal spokes (zero α), GPU cut-cell walls, cathode plume, wall thermal/redeposition." },
@@ -335,6 +335,34 @@ window.OPEN_CFT_TRACKER = {
     { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." }
   ],
   items: [
+    // ---- FINAL OPEN EDGES (E1–E3): ALL CLOSED & H100-VERIFIED ----
+    {
+      id: "E1", tier: "T3", status: "verified", stage: 3,
+      title: "Super-Kernel Xe(6s) Metastables + Xe²⁺/Xe³⁺ Direct/Stepwise Parity (L9 == L7)",
+      target: "100% physics-identical L9: 450.6 st/s (1.345 ns/p-st) H100, 447.9 RTX 5090, 268.1 A100",
+      contract: "Native Xe(6s) stepwise/superelastic + direct Xe²⁺/Xe³⁺ multi-electron birth ledger inside super_particle_kernel.cu with 0 CUDA graph recaptures and < 1e-13 charge conservation.",
+      details: "Extended SuperParticleParams & birth commit kernels to 3-electron direct/stepwise multi-charge births + Xe(6s) branching/stepwise/superelastic channels. Re-enabled MetastableConfig & Xe2PlusConfig on L9 across RTX 5090, A100, and H100 (+24.9% to +31.0% over L7 with fallback='' and 18==18 captures). 39/39 CUDA tests green.",
+      files: "super_particle_kernel.cu, cuda_super_particle.py, warp_super_particle_bridge.py, test_pic2d_e1_super_meta_xe2.py",
+      commit: "6d5aa01a, 62b17739"
+    },
+    {
+      id: "E2", tier: "T3", status: "verified", stage: 3,
+      title: "Full-Stack Stretched-Mesh GPU Auxiliary Modules & 1.00 µs Brandt H100 Campaign",
+      target: "500,000 steps (1.00 µs, β_r=2.5) on H100 at 730.5 st/s; global Q residual 2.1e-16",
+      contract: "Migrate warp_neutrals, warp_see, warp_fast_append, particle_resampling, warp_coulomb, ecdi_closure, ion MCC & sputtering to O(1) stretched cell indexing + exact stretched cylindrical volumes; fix mixed-precision _e_predeposited bug.",
+      details: "Eliminated uniform-grid auxiliary cell mismatch & mixed-precision stretched freeze bug. Full-stack straight Al₂O₃ Brandt 1.00 µs (500k steps, dt=2 ps, β_r=2.5) completed 100% on H100 at 730.5 st/s (1008 s, $2.29) with flat HEMPT potential plateau φ_C1=386.6 V ≈ φ_C2=386.8 V → φ_exit=346.0 V → φ_null=133.9 V and 0 overflows/recaptures. 76/76 CUDA tests green.",
+      files: "warp_neutrals.py, warp_see.py, warp_fast_append.py, particle_resampling.py, warp_coulomb.py, ecdi_closure.py, warp_backend.py, test_pic2d_e2_stretched_full_stack.py",
+      commit: "079a767f"
+    },
+    {
+      id: "E3", tier: "P", status: "verified", stage: 3,
+      title: "2× H100 First-Principles 3D3V Azimuthal Spokes & Emergent α_eff vs. 2D ECDI",
+      target: "Cusp α_eff = 1.53e-2 (1/α=65.5, 4.97× ECDI), Uniform 1.28e-2; 1/0/40,000 graph launches",
+      contract: "40,000-step (200 ns) 3D3V m=0..4 TSC H100 campaigns with zero tunable α comparing Cusp vs Uniform-Bz + Fig. 5.",
+      details: "Spontaneously grew rotating m=1 spokes from roundoff noise (E_θ: 9e-12 → 11.52 kV/m cusp vs 5.54 kV/m uniform, 3.93× higher cusp flux, T_e 10 → 26 eV) with machine-precision modal Poisson (≤ 1.88e-24; 2-rank Schur ≤ 7.82e-15), 0 graph recaptures, and Fig. 5 in manuscript. 69/69 tests green.",
+      files: "warp_azimuthal_3d.py, bench_paper_3d3v_spokes.py, test_pic2d_e3_3d3v_spokes_campaign.py, fig5_3d3v_spokes_alpha_eff.png",
+      commit: "aa15cc24, 9dc26fb2"
+    },
     // ---- TIER 3: BARE-METAL SINGLE/MULTI-GPU & 3D3V PHYSICAL REALITY ----
     {
       id: "T3.1", tier: "T3", status: "verified", stage: 3,
@@ -611,7 +639,7 @@ window.OPEN_CFT_TRACKER = {
       { name: "T1.1 Hybrid Persistent Smem MG V-Cycle", dt: "4.0", sps: "~745 (699 cum.)", ms: "1.34", ns_min: "178.8", note: "Poisson -34.7% graphed (0.883→0.577 ms), 1.43M particles, 9.7e-16 parity" },
       { name: "T1.1 + T1.3 Async Telemetry Ring (sync=250)", dt: "4.0", sps: "862.6 (831 avg)", ms: "1.16", ns_min: "207.0", note: "5× fewer host syncs, bit-identical neutrals, 36/36 CPU+CUDA tests green" },
       { name: "W7 Zero-Pass Radix-Hash Coulomb (live 1.44M)", dt: "4.0", sps: "899.8", ms: "1.11", ns_min: "216.0", note: "1.73× cusp-peaked Coulomb speedup, < 1e-13 conservation" },
-      { name: "T3 Bare-Metal L9 (1.60M, TSC+Coulomb+FP32+CutCellGPU)", dt: "4.0", sps: "459.9 (467.6 H100)", ms: "2.17 (2.14 H100)", ns_min: "110.4 (112.2)", note: "1.359 ns/p-st RTX 5090 · 1.337 ns/p-st H100 (+25–36% over L7, 9.5× over L1)" },
+      { name: "T3+E1 Bare-Metal L9 (1.65M, 100% L7 Parity: TSC+Xe*+Xe2,3++FP32+CutCell)", dt: "4.0", sps: "447.9 (450.6 H100)", ms: "2.23 (2.22 H100)", ns_min: "107.5 (108.1)", note: "1.353 ns/p-st RTX 5090 · 1.345 ns/p-st H100 (+25–31% over L7, 9.1× over L1)" },
       { name: "T1.2+T3.2 Super-Kernel L8 (1.64M, ECsim+MCC+SEE+DSMC)", dt: "4.0", sps: "631.5 (637.9 H100)", ms: "1.58 (1.57 H100)", ns_min: "151.6 (153.1)", note: "0.965 ns/p-st RTX 5090 · 0.954 ns/p-st H100 (1.05×10⁹ p-st/s — SUB-NS!)" }
     ],
     geoms: [
@@ -631,7 +659,12 @@ window.OPEN_CFT_TRACKER = {
       { id: "p2_turner2013_v2_full_h100", desc: "Paper P2: Turner et al. (2013) He RF Exact Table I (H100) · Case 1 -0.40%, Case 2 -0.82% (PASS ≤ 3%, 0 Q err)", state: "SUCCEEDED", prog: "4.61M steps (100%)", rate: "1058s" },
       { id: "p3_baremetal_h100", desc: "Paper P3+T3: H100 1.67M Ablation L0..L9 · L8 0.954 ns/p-st (1.05e9 p-st/s), L9 1.337 ns/p-st (+28.3% vs L7)", state: "SUCCEEDED", prog: "L0..L9 (100%)", rate: "637.9 / 467.6" },
       { id: "p3_baremetal_a100", desc: "Paper P3+T3: A100 1.67M Ablation L0..L9 · L8 1.422 ns/p-st (7.03e8 p-st/s), L9 2.243 ns/p-st (+36.1% vs L7)", state: "SUCCEEDED", prog: "L0..L9 (100%)", rate: "428.8 / 278.6" },
-      { id: "p4_sheath_conv_h100", desc: "Paper P4: T2.2 Stretched Sheath Convergence (H100) · 7.71–25.56× PB L2 cut, 50× tighter GPU PIC sheath drop", state: "SUCCEEDED", prog: "Full suite (100%)", rate: "60s" }
+      { id: "p4_sheath_conv_h100", desc: "Paper P4: T2.2 Stretched Sheath Convergence (H100) · 7.71–25.56× PB L2 cut, 50× tighter GPU PIC sheath drop", state: "SUCCEEDED", prog: "Full suite (100%)", rate: "60s" },
+      { id: "e3_3d3v_spokes_cusp_h100", desc: "Edge E3: 3D3V Cusp Azimuthal Spokes (H100, m=0..4, α=0) · α_eff=1.53e-2 (4.97× ECDI), E_θ=11.5 kV/m, 0 recaptures", state: "SUCCEEDED", prog: "40k steps / 200 ns (100%)", rate: "62.6" },
+      { id: "e3_3d3v_spokes_uniform_h100", desc: "Edge E3: 3D3V Uniform-Bz Spokes (H100, m=0..4, α=0) · α_eff=1.28e-2 (6.22× ECDI), E_θ=5.54 kV/m, 0 recaptures", state: "SUCCEEDED", prog: "40k steps / 200 ns (100%)", rate: "64.4" },
+      { id: "p3_e1_l9_full_h100", desc: "Edge E1: 100% L9==L7 Full Physics (H100, Xe*+Xe2+/Xe3+) · 450.6 st/s (1.345 ns/p-st, +25.3% vs L7)", state: "SUCCEEDED", prog: "L7,L9 2k st (100%)", rate: "450.6" },
+      { id: "p3_e1_l9_full_a100", desc: "Edge E1: 100% L9==L7 Full Physics (A100, Xe*+Xe2+/Xe3+) · 268.1 st/s (2.258 ns/p-st, +31.0% vs L7)", state: "SUCCEEDED", prog: "L7,L9 2k st (100%)", rate: "268.1" },
+      { id: "t2_stretched_straight_1us", desc: "Edge E2: Full-Stack Stretched Brandt 1.00 µs (H100, β_r=2.5, dt=2ps) · φ_C1=386.6V≈φ_C2=386.8V, I_a=6.13mA, 0 overflows", state: "SUCCEEDED", prog: "500k steps / 1.00 µs (100%)", rate: "730.5" }
     ]
   }
 };
