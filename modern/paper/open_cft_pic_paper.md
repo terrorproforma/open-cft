@@ -132,6 +132,8 @@ Companion `1.0 µs` H100 runs with second-order cut-cell embedded boundaries (`6
 
 ![Figure 5: 2x H100 First-Principles 3D3V Azimuthal Spokes and Emergent alpha_eff](./figures/fig5_3d3v_spokes_alpha_eff.png)
 
+![Figure 6: Exact 3D Cartesian Cutaway and End-On Slices of the H100 Cusp Spoke](./figures/fig6_3d_cartesian_spoke.png)
+
 | Magnetic Topology (`40k` steps = `200 ns`, `131k` TSC p, `m=0..4`, `α_prescribed = 0`) | 3D3V `α_eff` (`1/α`) | 2D `α_ECDI` (`1/α`) | Ratio `α_eff / α_ECDI` | Dom. Mode / `\|v_ph\|/v_ExB` | Late `E_θ,rms` | Flux `\|<δn_e δE_θ>/B\|` | CUDA Graph (`cap/recap/run`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Cusp (`B₀ = 0.05 T`)** | **`1.53e-02`** (`65.5`) | `3.07e-03` (`325`) | **`4.97×`** (`r = -0.018`) | `m = 1` / `0.357` | **`11.52 kV/m`** | **`8.04e+20 m⁻² s⁻¹`** | `1 / 0 / 40,000` (`62.6 st/s`) |

@@ -368,13 +368,171 @@ def make_fig5_3d3v_spokes() -> None:
     _save(fig, "fig5_3d3v_spokes_alpha_eff")
 
 
+def make_fig6_3d_cartesian_spoke() -> None:
+    cusp_n = REPO_ROOT / "scratch/gcp_e3_3d3v_spokes_results/e3_3d3v_spokes_cusp_h100/e3_cusp_snapshot.npz"
+    if not cusp_n.exists():
+        print("[fig] skipping fig6_3d_cartesian_spoke (missing H100 cusp snapshot)")
+        return
+
+    from matplotlib import cm
+    from matplotlib.colors import Normalize
+    from scipy.interpolate import RegularGridInterpolator
+
+    zc = np.load(cusp_n)
+    r_mm = np.asarray(zc["r_m"], dtype=float) * 1e3
+    z_mm = np.asarray(zc["z_m"], dtype=float) * 1e3
+    phi_c = np.asarray(zc["phi_cos"], dtype=float)  # (nm, nr, nz)
+    phi_s = np.asarray(zc["phi_sin"], dtype=float)
+    nm = phi_c.shape[0]
+    rmax = float(r_mm[-1])
+    zmax = float(z_mm[-1])
+
+    # Build smooth interpolators for m=1..M_max non-axisymmetric spoke potential
+    ic = [RegularGridInterpolator((r_mm, z_mm), phi_c[m], bounds_error=False, fill_value=0.0) for m in range(1, nm)]
+    is_ = [RegularGridInterpolator((r_mm, z_mm), phi_s[m], bounds_error=False, fill_value=0.0) for m in range(1, nm)]
+
+    def eval_dphi(r_arr: np.ndarray, th_arr: np.ndarray, z_arr: np.ndarray) -> np.ndarray:
+        pts = np.stack([np.clip(r_arr, 0.0, rmax), np.clip(z_arr, 0.0, zmax)], axis=-1)
+        out = np.zeros_like(r_arr, dtype=float)
+        for idx, m in enumerate(range(1, nm)):
+            out += ic[idx](pts) * np.cos(m * th_arr) + is_[idx](pts) * np.sin(m * th_arr)
+        return out
+
+    vmin, vmax = -20.0, 20.0
+    norm = Normalize(vmin=vmin, vmax=vmax)
+    cmap = cm.coolwarm
+
+    fig = plt.figure(figsize=(12.4, 4.15))
+
+    # Explicit non-overlapping axes layout for crisp alignment between 3D and 2D panels
+    ax3d = fig.add_axes([0.00, 0.20, 0.37, 0.72], projection="3d")
+    ax3d.set_facecolor("none")
+
+    # 1) Outer shell (r = 3.7 mm) with front-facing 95-deg cutaway aimed directly at camera (azim=-52)
+    # Camera looks from (-x, +y) toward origin along +z; cutaway opens theta in [-0.82*pi, -0.30*pi]
+    th_open_lo, th_open_hi = -0.82 * np.pi, -0.28 * np.pi
+    th_shell = np.linspace(th_open_hi, th_open_lo + 2.0 * np.pi, 108)
+    z_shell = np.linspace(0.25, zmax - 0.25, 72)
+    TH_s, Z_s = np.meshgrid(th_shell, z_shell)
+    R_s = np.full_like(TH_s, 3.72)
+    V_s = eval_dphi(R_s, TH_s, Z_s)
+    ax3d.plot_surface(
+        Z_s, R_s * np.cos(TH_s), R_s * np.sin(TH_s),
+        facecolors=cmap(norm(V_s)),
+        rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.96,
+    )
+
+    # 2) Two internal cutaway meridional wedges exposed to the viewer
+    r_cut = np.linspace(0.0, 3.72, 36)
+    z_cut = np.linspace(0.25, zmax - 0.25, 64)
+    R_c, Z_c = np.meshgrid(r_cut, z_cut)
+    for th0 in (th_open_lo, th_open_hi):
+        TH_c = np.full_like(R_c, th0)
+        V_c = eval_dphi(R_c, TH_c, Z_c)
+        ax3d.plot_surface(
+            Z_c, R_c * np.cos(TH_c), R_c * np.sin(TH_c),
+            facecolors=cmap(norm(V_c)),
+            rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.99,
+        )
+
+    # 3) Exit-end circular disk slice at z = 7.75 mm
+    r_cap = np.linspace(0.0, 3.72, 36)
+    th_cap = np.linspace(0.0, 2.0 * np.pi, 96)
+    R_e, TH_e = np.meshgrid(r_cap, th_cap)
+    Z_e = np.full_like(R_e, zmax - 0.25)
+    V_e = eval_dphi(R_e, TH_e, Z_e)
+    ax3d.plot_surface(
+        Z_e, R_e * np.cos(TH_e), R_e * np.sin(TH_e),
+        facecolors=cmap(norm(V_e)),
+        rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.96,
+    )
+
+    # 4) Outer bore wireframe rings (anode, cusp midplane z=4mm highlighted, exit)
+    th_ring = np.linspace(0.0, 2.0 * np.pi, 120)
+    for zr, col, lw, ls in [
+        (0.25, "#333333", 1.1, "-"),
+        (4.0, "#111111", 1.9, "--"),
+        (zmax - 0.25, "#333333", 1.1, "-"),
+    ]:
+        ax3d.plot(
+            np.full_like(th_ring, zr),
+            rmax * np.cos(th_ring),
+            rmax * np.sin(th_ring),
+            color=col, lw=lw, ls=ls, zorder=10,
+        )
+    ax3d.text2D(0.49, 0.90, "Cusp ($z=4$ mm)", transform=ax3d.transAxes,
+                fontsize=7.8, fontweight="bold", color="#111111", ha="center")
+
+    ax3d.set_xlabel("$z$ (mm)", labelpad=3, fontsize=8.3)
+    ax3d.set_ylabel("$x$ (mm)", labelpad=3, fontsize=8.3)
+    ax3d.set_zlabel("$y$ (mm)", labelpad=1, fontsize=8.3)
+    ax3d.set_xlim(0.0, zmax)
+    ax3d.set_ylim(-4.2, 4.2)
+    ax3d.set_zlim(-4.2, 4.2)
+    ax3d.set_yticks([-4, 0, 4])
+    ax3d.set_zticks([-4, 0, 4])
+    ax3d.set_box_aspect((1.72, 1.0, 1.0))
+    ax3d.view_init(elev=22, azim=-52)
+    ax3d.tick_params(labelsize=7.2, pad=0.5)
+    ax3d.xaxis.pane.fill = False
+    ax3d.yaxis.pane.fill = False
+    ax3d.zaxis.pane.fill = False
+    fig.text(0.185, 0.915, r"(a) 3D Cartesian Cutaway $\delta\phi(x,y,z)$ ($t=200\,$ns)",
+             ha="center", va="bottom", fontsize=9.8, fontweight="bold")
+
+    # Panels (b)-(d): End-on Cartesian (x, y) slices at z = 2.0, 4.0, 6.0 mm
+    xg = np.linspace(-rmax, rmax, 180)
+    yg = np.linspace(-rmax, rmax, 180)
+    XG, YG = np.meshgrid(xg, yg)
+    RG = np.hypot(XG, YG)
+    THG = np.arctan2(YG, XG)
+    mask_out = RG > rmax
+
+    slices = [
+        (2.0, "(b) Upstream ($z=2.0$ mm)"),
+        (4.0, "(c) Cusp Plane ($z=4.0$ mm)"),
+        (6.0, "(d) Downstream ($z=6.0$ mm)"),
+    ]
+    x_starts = [0.415, 0.610, 0.805]
+    for idx, (z0, title) in enumerate(slices):
+        ax = fig.add_axes([x_starts[idx], 0.26, 0.18, 0.62])
+        vals = eval_dphi(RG, THG, np.full_like(RG, z0))
+        vals = np.ma.masked_where(mask_out, vals)
+        ax.pcolormesh(XG, YG, vals, shading="auto", cmap=cmap, norm=norm)
+        ax.contour(XG, YG, vals, levels=[0.0], colors="#222222", linewidths=0.7, linestyles="--", alpha=0.65)
+        circ = plt.Circle((0.0, 0.0), rmax, fill=False, edgecolor="#111111", lw=1.3)
+        ax.add_patch(circ)
+        ax.set_aspect("equal", "box")
+        ax.set_xlim(-4.25, 4.25)
+        ax.set_ylim(-4.25, 4.25)
+        ax.set_xticks([-4, -2, 0, 2, 4])
+        ax.set_yticks([-4, -2, 0, 2, 4])
+        ax.set_xlabel("$x$ (mm)", fontsize=8.5)
+        if idx == 0:
+            ax.set_ylabel("$y$ (mm)", fontsize=8.5)
+        else:
+            ax.set_yticklabels([])
+        ax.set_title(title, fontsize=9.4, pad=7)
+        ax.grid(False)
+        ax.spines["top"].set_visible(True)
+        ax.spines["right"].set_visible(True)
+
+    cax = fig.add_axes([0.14, 0.11, 0.74, 0.042])
+    cbar = fig.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
+    cbar.set_label(r"Non-Axisymmetric Spoke Potential $\delta\phi(x,y,z) = \sum_{m=1}^{4}\left[\phi_m^{\cos}\cos(m\theta)+\phi_m^{\sin}\sin(m\theta)\right]$ (V)", fontsize=8.8)
+    cbar.ax.tick_params(labelsize=8.0)
+
+    _save(fig, "fig6_3d_cartesian_spoke")
+
+
 def main() -> None:
     make_fig1_energy_conservation()
     make_fig2_turner2013()
     make_fig3_ablation_3gpu()
     make_fig4_sheath_and_brandt()
     make_fig5_3d3v_spokes()
-    print("[done] all 5 publication figures generated.")
+    make_fig6_3d_cartesian_spoke()
+    print("[done] all 6 publication figures generated.")
 
 
 if __name__ == "__main__":
