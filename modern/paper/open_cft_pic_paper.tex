@@ -181,7 +181,7 @@ $\Delta x/\lambda_D$ & Scheme & $T_{e,\mathrm{end}}$ (eV) & Final $\Delta E/E_0$
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.96\textwidth]{figures/fig1_energy_conservation.pdf}
+  \includegraphics[width=0.96\textwidth]{figures/fig1_energy_conservation}
   \caption{Community Benchmark \#1 on NVIDIA H100 ($100{,}000$ steps, $\omega_{pe}\Delta t = 0.2$): (a) relative total energy drift $|\Delta E(t)/E_0|$ at $\Delta x/\lambda_D = 30$; (b) maximum drift across $\Delta x/\lambda_D \in \{5,15,30\}$. \textsc{Open-CFT} Exact ECsim-MG maintains $|\Delta E/E_0| \le 2.60\times 10^{-12}$, $10^{16}\times$ tighter than Explicit CIC.}
   \label{fig:energy}
 \end{figure*}
@@ -210,7 +210,7 @@ Case 2 & 100\,mTorr, 200\,V, $N_x{=}256$, 5,120\,cyc, 256\,ppc & $8.232\times 10
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.96\textwidth]{figures/fig2_turner2013_profiles.pdf}
+  \includegraphics[width=0.96\textwidth]{figures/fig2_turner2013_profiles}
   \caption{Phase-averaged ion and electron density profiles for Turner et al.\ (2013)~\cite{Turner2013} Cases~1 and~2 on NVIDIA H100, matching published midplane targets within $-0.40\%$ and $-0.82\%$ (inside the $\pm 3\%$ benchmark band) with zero charge-conservation error.}
   \label{fig:turner}
 \end{figure*}
@@ -279,7 +279,7 @@ L8 & + T1.2 `.cu` super-kernel (CIC/MCC/SEE/DSMC) & \textbf{631.5} & \textbf{0.9
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig3_ablation_3gpu.pdf}
+  \includegraphics[width=0.98\textwidth]{figures/fig3_ablation_3gpu}
   \caption{Cross-GPU performance ablation (`L0`--`L9`, $1.50\times 10^6$--$1.67\times 10^6$ live particles) on RTX~5090, A100, and H100: (a) per-particle-step latency crossing the $1.0\,\mathrm{ns/p\text{-}step}$ barrier at `L8` ($0.954\,\mathrm{ns}$ H100, $0.965\,\mathrm{ns}$ RTX~5090); (b) cumulative speedup over ungraphed Exact ECsim-MG (`L1`), reaching $9.5\times$--$10.2\times$ at `L9` and $12.9\times$--$15.7\times$ at `L8`.}
   \label{fig:ablation}
 \end{figure*}
@@ -343,7 +343,7 @@ Diverging $+8.1^\circ$, BN ($\varepsilon_r{=}4.5$) & $4.62 \pm 0.28$ & 3.85 & $4
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig4_sheath_and_brandt10us.pdf}
+  \includegraphics[width=0.98\textwidth]{figures/fig4_sheath_and_brandt10us}
   \caption{(a) H100 stretched-mesh wall-sheath convergence showing $7.71\times$--$25.56\times$ L2 error reduction and $0.048\%$ wall $E_r$ error at $N_r=51, \beta=3.5$; (b) 4$\times$ H100 $10\,\mu\mathrm{s}$ Brandt~(2016) micro-HEMPT Pareto trade-off between beam divergence $\theta_{90}$, thrust $F$, 1\,mm wall breakthrough lifetime (marker area), and breathing-mode frequency.}
   \label{fig:brandt}
 \end{figure*}
