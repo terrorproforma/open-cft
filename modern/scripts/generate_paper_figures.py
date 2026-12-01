@@ -617,6 +617,104 @@ def make_fig7_2d_thruster_fields() -> None:
     _save(fig, "fig7_2d_thruster_fields")
 
 
+def make_fig8_charoy2019_hall() -> None:
+    """Charoy et al. (2019) LANDMARK 2D Hall thruster: 2D ECDI wave maps + 1D steady-state axial overlays."""
+    src_npz = REPO_ROOT / "scratch/gcp_h1_charoy2019_results/h1_charoy2019_steady_20us_h100/charoy_20us_explicit_h100.npz"
+    if not src_npz.exists():
+        print("[fig] skipping fig8_charoy2019_hall (missing H100 20 us Charoy snapshot)")
+        return
+
+    z = np.load(src_npz)
+    x_cm = np.asarray(z["x_m"], dtype=float) * 100.0
+    y_cm = np.asarray(z["y_m"], dtype=float) * 100.0
+    X, Y = np.meshgrid(x_cm, y_cm, indexing="ij")  # (nx+1, ny)
+
+    ey_kv = np.asarray(z["e_y_xy"], dtype=float) * 1e-3
+    ni_2d = np.asarray(z["ni_xy"], dtype=float) * 1e-17
+    ni_x = np.asarray(z["ni_x"], dtype=float) * 1e-17
+    ex_x = np.asarray(z["ex_x"], dtype=float) * 1e-3
+    te_x = np.asarray(z["te_x"], dtype=float)
+    vix_x = np.asarray(z["vix_x"], dtype=float) * 1e-3
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.4, 6.2))
+
+    # Panel (a): 2D azimuthal ECDI wave field E_y(x, y)
+    ax = axes[0, 0]
+    vmax_ey = float(np.percentile(np.abs(ey_kv), 98.5))
+    im_ey = ax.pcolormesh(X, Y, ey_kv, shading="auto", cmap="coolwarm", vmin=-vmax_ey, vmax=vmax_ey)
+    ax.axvline(0.75, color="#111111", lw=1.1, ls="--", alpha=0.8)
+    ax.text(0.79, 1.13, r"$x_{B_{\max}}$", fontsize=8.0, fontweight="bold", color="#111111")
+    ax.set_ylabel("Azimuthal $y$ (cm)")
+    ax.set_xlabel("Axial $x$ (cm)")
+    ax.set_title(r"(a) Azimuthal ECDI Wave Field $E_y(x,y)$ at $t = 20\,\mu\mathrm{s}$ (H100)")
+    ax.grid(False)
+    cb1 = fig.colorbar(im_ey, ax=ax, pad=0.02, fraction=0.048)
+    cb1.set_label(r"$E_y$ (kV/m)", fontsize=8.2)
+    cb1.ax.tick_params(labelsize=7.5)
+
+    # Panel (b): 2D ion density n_i(x, y) showing ionization peak & ECDI striations
+    ax = axes[0, 1]
+    im_ni = ax.pcolormesh(X, Y, ni_2d, shading="auto", cmap="inferno", vmin=0.0, vmax=float(np.percentile(ni_2d, 99.5)))
+    ax.axvline(0.75, color="#ffffff", lw=1.1, ls="--", alpha=0.75)
+    ax.text(0.79, 1.13, r"$x_{B_{\max}}$", fontsize=8.0, fontweight="bold", color="#ffffff")
+    ax.set_ylabel("Azimuthal $y$ (cm)")
+    ax.set_xlabel("Axial $x$ (cm)")
+    ax.set_title(r"(b) Ion Density $n_i(x,y)$ at $t = 20\,\mu\mathrm{s}$ ($7.68\times 10^6$ Particles)")
+    ax.grid(False)
+    cb2 = fig.colorbar(im_ni, ax=ax, pad=0.02, fraction=0.048)
+    cb2.set_label(r"$n_i$ ($\times 10^{17}\,\mathrm{m}^{-3}$)", fontsize=8.2)
+    cb2.ax.tick_params(labelsize=7.5)
+
+    # Panel (c): Axial steady-state n_i(x) & E_x(x) vs Charoy 2019 7-code bands
+    ax = axes[1, 0]
+    ax.plot(x_cm, ni_x, color="#0072b2", lw=2.1, label=r"$n_i(x)$ (peak $3.70\times 10^{17}\,\mathrm{m}^{-3}$)")
+    ax.axhspan(3.4, 4.0, xmin=0.18, xmax=0.35, color="#0072b2", alpha=0.18, label=r"Charoy 7-code $n_{i,\max}$ band")
+    ax.set_xlabel("Axial position $x$ (cm)")
+    ax.set_ylabel(r"Ion density $n_i$ ($\times 10^{17}\,\mathrm{m}^{-3}$)", color="#0072b2")
+    ax.set_xlim(0.0, 2.5)
+    ax.set_ylim(0.0, 4.5)
+    ax.set_title("(c) Steady-State (16–20 $\\mu$s) $n_i(x)$ & $E_x(x)$ vs. LANDMARK")
+
+    ax_r = ax.twinx()
+    ax_r.spines["top"].set_visible(False)
+    ax_r.grid(False)
+    # Mask 1-cell anode/cathode sheath spikes when plotting bulk E_x
+    ex_bulk = ex_x.copy()
+    ex_bulk[:3] = np.nan
+    ex_bulk[-3:] = np.nan
+    ax_r.plot(x_cm, ex_bulk, color="#d55e00", lw=1.9, ls="--", label=r"$E_x(x)$ (peak $46.9\,$kV/m)")
+    ax_r.axhspan(52.0, 58.0, xmin=0.25, xmax=0.45, color="#d55e00", alpha=0.16, label=r"Charoy 7-code $E_{x,\max}$ band")
+    ax_r.set_ylabel(r"Axial electric field $E_x$ (kV/m)", color="#d55e00")
+    ax_r.set_ylim(-5.0, 68.0)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_r.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, fontsize=7.3)
+
+    # Panel (d): Axial steady-state T_e(x) & v_ix(x) vs Charoy 2019 7-code bands
+    ax = axes[1, 1]
+    ax.plot(x_cm, te_x, color="#009e73", lw=2.1, label=r"$T_e(x)$ (peak $52.6\,$eV)")
+    ax.axhspan(52.0, 58.0, xmin=0.22, xmax=0.42, color="#009e73", alpha=0.18, label=r"Charoy 7-code $T_{e,\max}$ band")
+    ax.set_xlabel("Axial position $x$ (cm)")
+    ax.set_ylabel(r"Electron temperature $T_e$ (eV)", color="#009e73")
+    ax.set_xlim(0.0, 2.5)
+    ax.set_ylim(0.0, 66.0)
+    ax.set_title("(d) Steady-State (16–20 $\\mu$s) $T_e(x)$ & $v_{i,x}(x)$ vs. LANDMARK")
+
+    ax_r2 = ax.twinx()
+    ax_r2.spines["top"].set_visible(False)
+    ax_r2.grid(False)
+    ax_r2.plot(x_cm, vix_x, color="#cc79a7", lw=2.0, ls="-.", label=r"$v_{i,x}(x)$ (exit $15.0\,$km/s)")
+    ax_r2.axhspan(15.8, 17.2, xmin=0.80, xmax=1.0, color="#cc79a7", alpha=0.20, label=r"Charoy 7-code $v_{i,\mathrm{exit}}$ band")
+    ax_r2.set_ylabel(r"Axial ion velocity $v_{i,x}$ (km/s)", color="#a84a7d")
+    ax_r2.set_ylim(-4.0, 20.0)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_r2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="lower right", frameon=True, framealpha=0.92, fontsize=7.3)
+
+    fig.tight_layout()
+    _save(fig, "fig8_charoy2019_hall")
+
+
 def main() -> None:
     make_fig1_energy_conservation()
     make_fig2_turner2013()
@@ -625,7 +723,8 @@ def main() -> None:
     make_fig5_3d3v_spokes()
     make_fig6_3d_cartesian_spoke()
     make_fig7_2d_thruster_fields()
-    print("[done] all 7 publication figures generated.")
+    make_fig8_charoy2019_hall()
+    print("[done] all 8 publication figures generated.")
 
 
 if __name__ == "__main__":
