@@ -292,9 +292,9 @@ RUNG_SPECS: tuple[RungSpec, ...] = (
         short_id="L9",
         label="+ T3 bare-metal full physics (T1.2 TSC + FP32)",
         description=(
-            "Optional Tier 3 bare-metal full-physics rung: Exact ECsim-MG + TSC shape_order=2 + "
-            "4-level xe_collision_set_v2 + LocalECDI + Coulomb radix-hash + Cut-Cell + Darwin + "
-            "T1.2 super-kernel + particle_fp32 + fp32_compute"
+            "Tier 3 bare-metal full-physics rung (100% identical physics to L7): Exact ECsim-MG + TSC shape_order=2 + "
+            "4-level xe_collision_set_v2 + Xe(6s) metastables + Xe2+/Xe3+ + LocalECDI + Coulomb radix-hash + "
+            "Cut-Cell + Darwin + T1.2 super-kernel + particle_fp32 + fp32_compute"
         ),
         exact_ecsim=True,
         shape_order=2,
@@ -777,7 +777,7 @@ def build_rung_config(
             wall_recycling=True,
             initial_profile="knudsen",
             max_ceiling_violation_fraction=5.0e-2,
-            metastables=None if spec.use_baremetal_fp32 else MetastableConfig(branching=(0.45, 0.35, 0.50, 0.35)),
+            metastables=MetastableConfig(branching=(0.45, 0.35, 0.50, 0.35)),
             neutral_neutral_collisions=True,
         )
         coulomb_mode = "radix-hash" if spec.use_w7_radix_hash else legacy_coulomb_mode
@@ -786,15 +786,11 @@ def build_rung_config(
             cycle_steps=5,
             ordering_mode=coulomb_mode,  # type: ignore[arg-type]
         )
-        xe2_cfg = (
-            None
-            if spec.use_baremetal_fp32
-            else Xe2PlusConfig(
-                enabled=True,
-                include_direct_double=True,
-                include_stepwise_xe_plus=True,
-                include_xe3=True,
-            )
+        xe2_cfg = Xe2PlusConfig(
+            enabled=True,
+            include_direct_double=True,
+            include_stepwise_xe_plus=True,
+            include_xe3=True,
         )
         if spec.use_baremetal_fp32:
             super_cfg = SuperParticleBridgeConfig(
