@@ -1,4 +1,4 @@
-# Open-CFT Multi-GPU Performance Ablation Ladder (Publication Summary)
+# GraPHIC Multi-GPU Performance Ablation Ladder (Publication Summary)
 
 Merged UTC: `2026-12-01T08:46:44Z` | Reference workload: `brandt_1.4m` (`brandt2016-divergent`, `51x205`, `~1,440,000` particles, `dt = 4.0 ps`, `500` warmup / `2000` measured steps).
 
@@ -30,7 +30,7 @@ Merged UTC: `2026-12-01T08:46:44Z` | Reference workload: `brandt_1.4m` (`brandt2
 ```latex
 \begin{table*}[t]
 \centering
-\caption{Standardized Open-CFT PIC2D performance ablation ladder across GPUs on the Brandt~(2016) micro-HEMPT workload ($N_r \times N_z = 51 \times 205$, $\approx 1.44\times 10^6$ macro-particles, $\Delta t = 4.0\,\mathrm{ps}$).}
+\caption{Standardized GraPHIC PIC2D performance ablation ladder across GPUs on the Brandt~(2016) micro-HEMPT workload ($N_r \times N_z = 51 \times 205$, $\approx 1.44\times 10^6$ macro-particles, $\Delta t = 4.0\,\mathrm{ps}$).}
 \label{tab:ablation_ladder}
 \footnotesize
 \begin{tabular}{@{}llrrrrrrrrr@{}}

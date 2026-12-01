@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate publication-grade PDF and 300-DPI PNG figures for the Open-CFT PIC paper.
+"""Generate publication-grade PDF and 300-DPI PNG figures for the GraPHIC PIC paper.
 
 Reads exact cloud H100/A100 and local RTX 5090 JSON outputs from scratch/ and writes
 vector PDF + 300-DPI PNG figures to modern/paper/figures/.
@@ -57,7 +57,7 @@ def make_fig1_energy_conservation() -> None:
         "explicit_cic": ("Explicit CIC (MC)", "#d55e00", "-", "o"),
         "explicit_tsc": ("Explicit TSC (MC)", "#e69f00", "--", "s"),
         "lewis_ec_tsc": ("Lewis EC + TSC", "#0072b2", "-.", "^"),
-        "exact_ecsim_mg": ("Exact ECsim-MG (Open-CFT)", "#009e73", "-", "D"),
+        "exact_ecsim_mg": ("Exact ECsim-MG (GraPHIC)", "#009e73", "-", "D"),
     }
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 4.0), gridspec_kw={"width_ratios": [1.25, 1.0]})
@@ -128,8 +128,8 @@ def make_fig2_turner2013() -> None:
         band_lo = case_res["case"]["ref_band_low_m3"] / 1e14
         band_hi = case_res["case"]["ref_band_high_m3"] / 1e14
 
-        ax.plot(x_cm, ni, color="#0072b2", lw=2.0, label=r"Open-CFT $n_i(x)$")
-        ax.plot(x_cm, ne, color="#d55e00", lw=1.6, ls="--", label=r"Open-CFT $n_e(x)$")
+        ax.plot(x_cm, ni, color="#0072b2", lw=2.0, label=r"GraPHIC $n_i(x)$")
+        ax.plot(x_cm, ne, color="#d55e00", lw=1.6, ls="--", label=r"GraPHIC $n_e(x)$")
         ax.axhspan(band_lo, band_hi, xmin=0.35, xmax=0.65, color="#009e73", alpha=0.22, label=r"Turner (2013) $\pm 3\%$ band")
         ax.plot([3.35], [ref], marker="*", markersize=9.5, color="#007a58", linestyle="None", label=f"Turner ref ({ref:.2f}e14)")
 
@@ -715,6 +715,131 @@ def make_fig8_charoy2019_hall() -> None:
     _save(fig, "fig8_charoy2019_hall")
 
 
+def make_fig9_spt100_annular_hall() -> None:
+    """Figure 9: SPT-100 annular Hall thruster 2D-rz full-stack H100 fields & LIF comparison."""
+    from matplotlib.patches import Rectangle
+
+    candidates = [
+        REPO_ROOT / "scratch" / "gcp_h2_spt100_v2_results" / "h2_spt100_fine_10us_h100" / "spt100_fine_h100.npz",
+        REPO_ROOT / "scratch" / "gcp_h2_spt100_v2_results" / "h2_spt100_12us_h100" / "spt100_12us_h100.npz",
+    ]
+    snap_path = next((p for p in candidates if p.exists()), None)
+    if snap_path is None:
+        print("[skip] fig9: SPT-100 H100 snapshot not yet available")
+        return
+
+    d = np.load(snap_path)
+    r_mm = np.asarray(d["r_mm"], dtype=float)
+    z_mm = np.asarray(d["z_mm"], dtype=float)
+    phi_v = np.asarray(d["phi_v"], dtype=float)
+    ne_m3 = np.asarray(d["n_e_m3"], dtype=float)
+    viz_kms = np.asarray(d["v_iz_kms"], dtype=float)
+    psi = np.asarray(d["psi"], dtype=float)
+    plasma_mask = np.asarray(d["plasma_mask"], dtype=int) > 0
+    cl_z = np.asarray(d["centerline_z_mm"], dtype=float)
+    cl_viz = np.asarray(d["centerline_viz_kms"], dtype=float)
+    cl_phi = np.asarray(d["centerline_phi_v"], dtype=float)
+    lif_z = np.asarray(d["lif_z_mm"], dtype=float)
+    lif_v = np.asarray(d["lif_viz_kms"], dtype=float)
+
+    # Mirror axisymmetric (r >= 0) fields across r = 0 for a full thruster cross-section
+    r_full = np.concatenate((-r_mm[:0:-1], r_mm))
+    Z, R = np.meshgrid(z_mm, r_full)
+
+    def _mirror(arr: np.ndarray) -> np.ndarray:
+        return np.vstack((arr[:0:-1, :], arr))
+
+    phi_full = _mirror(phi_v)
+    pm_full = _mirror(plasma_mask.astype(float)) > 0.5
+    log_ne = np.where(plasma_mask, np.log10(np.maximum(ne_m3, 1.0e14)), np.nan)
+    log_ne_full = _mirror(log_ne)
+    viz_masked = np.where(plasma_mask, viz_kms, np.nan)
+    viz_full = _mirror(viz_masked)
+    psi_full = _mirror(psi)
+
+    def _draw_annular_geometry(ax: plt.Axes) -> None:
+        # Center iron magnetic pole (r in [-30, +30] mm, z in [0, 25] mm)
+        ax.add_patch(Rectangle((0.0, -30.0), 25.0, 60.0, facecolor="#475569", edgecolor="#0f172a", lw=0.9, zorder=5))
+        # Inner BN ceramic liners (r in [30, 35] and [-35, -30] mm)
+        for r0 in (30.0, -35.0):
+            ax.add_patch(Rectangle((0.0, r0), 25.0, 5.0, facecolor="#e2e8f0", edgecolor="#1e293b", hatch="////", lw=0.8, zorder=6))
+        # Outer BN ceramic liners (r in [50, 55] and [-55, -50] mm)
+        for r0 in (50.0, -55.0):
+            ax.add_patch(Rectangle((0.0, r0), 25.0, 5.0, facecolor="#e2e8f0", edgecolor="#1e293b", hatch="////", lw=0.8, zorder=6))
+        # Outer iron backing / pole (r in [55, 60] and [-60, -55] mm)
+        for r0 in (55.0, -60.0):
+            ax.add_patch(Rectangle((0.0, r0), 25.0, 5.0, facecolor="#475569", edgecolor="#0f172a", lw=0.8, zorder=5))
+        ax.axvline(25.0, color="#ffffff", lw=0.9, ls="--", alpha=0.65, zorder=7)
+        ax.set_xlim(0.0, float(z_mm[-1]))
+        ax.set_ylim(-60.0, 60.0)
+        ax.set_xlabel("Axial $z$ (mm)")
+        ax.set_ylabel("Radial $r$ (mm)")
+        ax.grid(False)
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.4, 6.6))
+
+    # Panel (a): Plasma potential phi(r,z) + magnetic flux contours psi
+    ax = axes[0, 0]
+    phi_plot = np.where(pm_full, phi_full, np.nan)
+    im1 = ax.pcolormesh(Z, R, phi_plot, shading="auto", cmap="turbo", vmin=0.0, vmax=340.0)
+    psi_levels = np.linspace(float(np.min(psi_full)) * 0.9, float(np.max(psi_full)) * 0.9, 13)
+    ax.contour(Z, R, psi_full, levels=psi_levels, colors="white", linewidths=0.65, alpha=0.65, zorder=4)
+    _draw_annular_geometry(ax)
+    ax.text(12.5, 0.0, "Center\nPole", ha="center", va="center", color="#f8fafc", fontsize=7.8, fontweight="bold", zorder=8)
+    ax.set_title(r"(a) Plasma Potential $\phi(r,z)$ & Magnetic Flux $\psi$ (H100)")
+    cb1 = fig.colorbar(im1, ax=ax, pad=0.02, fraction=0.048)
+    cb1.set_label(r"$\phi$ (V)", fontsize=8.2)
+    cb1.ax.tick_params(labelsize=7.5)
+
+    # Panel (b): Electron density log10(n_e)
+    ax = axes[0, 1]
+    im2 = ax.pcolormesh(Z, R, log_ne_full, shading="auto", cmap="inferno", vmin=15.5, vmax=18.2)
+    _draw_annular_geometry(ax)
+    ax.text(12.5, 0.0, "Center\nPole", ha="center", va="center", color="#f8fafc", fontsize=7.8, fontweight="bold", zorder=8)
+    ax.set_title(r"(b) Electron Density $\log_{10}(n_e/\mathrm{m}^{-3})$")
+    cb2 = fig.colorbar(im2, ax=ax, pad=0.02, fraction=0.048)
+    cb2.set_label(r"$\log_{10} n_e$", fontsize=8.2)
+    cb2.ax.tick_params(labelsize=7.5)
+
+    # Panel (c): Axial Xe+ exhaust velocity v_iz(r,z)
+    ax = axes[1, 0]
+    im3 = ax.pcolormesh(Z, R, viz_full, shading="auto", cmap="viridis", vmin=0.0, vmax=17.5)
+    _draw_annular_geometry(ax)
+    ax.set_title(r"(c) Axial $\mathrm{Xe}^+$ Velocity $v_{iz}(r,z)$ (Annular Exhaust)")
+    cb3 = fig.colorbar(im3, ax=ax, pad=0.02, fraction=0.048)
+    cb3.set_label(r"$v_{iz}$ (km/s)", fontsize=8.2)
+    cb3.ax.tick_params(labelsize=7.5)
+
+    # Panel (d): Centerline v_iz(z) vs experimental LIF + centerline phi(z)
+    ax = axes[1, 1]
+    ax.axvspan(0.0, 25.0, color="#64748b", alpha=0.09, label="BN channel ($0$–$25$ mm)")
+    ax.axvline(25.0, color="#475569", lw=1.1, ls=":", alpha=0.85)
+    ax.plot(cl_z, cl_viz, color="#0072b2", lw=2.2, label=r"GraPHIC $v_{iz}(z)$ ($r=42.5$ mm)")
+    ax.scatter(
+        lif_z, lif_v, color="#d55e00", edgecolor="#ffffff", s=44, zorder=6, linewidth=0.7,
+        label="Exp. LIF (Hargus & Cappelli 2001)",
+    )
+    ax.set_xlabel("Axial position $z$ (mm)")
+    ax.set_ylabel(r"Axial $\mathrm{Xe}^+$ velocity $v_{iz}$ (km/s)", color="#0072b2")
+    ax.set_xlim(0.0, float(cl_z[-1]))
+    ax.set_ylim(-2.0, 20.5)
+    ax.set_title(r"(d) Channel-Centerline $v_{iz}(z)$ & $\phi(z)$ vs. SPT-100 LIF")
+
+    ax_r = ax.twinx()
+    ax_r.spines["top"].set_visible(False)
+    ax_r.grid(False)
+    ax_r.plot(cl_z, cl_phi, color="#009e73", lw=1.8, ls="--", label=r"GraPHIC $\phi(z)$ (V)")
+    ax_r.set_ylabel(r"Plasma potential $\phi$ (V)", color="#009e73")
+    ax_r.set_ylim(-20.0, 360.0)
+
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_r.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="center left", bbox_to_anchor=(0.01, 0.50), frameon=True, framealpha=0.94, fontsize=7.2)
+
+    fig.tight_layout()
+    _save(fig, "fig9_spt100_annular_hall")
+
+
 def main() -> None:
     make_fig1_energy_conservation()
     make_fig2_turner2013()
@@ -724,7 +849,8 @@ def main() -> None:
     make_fig6_3d_cartesian_spoke()
     make_fig7_2d_thruster_fields()
     make_fig8_charoy2019_hall()
-    print("[done] all 8 publication figures generated.")
+    make_fig9_spt100_annular_hall()
+    print("[done] all publication figures generated.")
 
 
 if __name__ == "__main__":

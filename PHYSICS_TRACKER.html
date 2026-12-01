@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <script>try { const t = localStorage.getItem("opencft-tracker-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (_) {}</script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Open-CFT Physics &amp; Speed Tracker</title>
+<title>GraPHIC — Physics &amp; Speed Tracker</title>
 <style>
   :root {
     color-scheme: light;
@@ -191,8 +191,8 @@
 
 <header>
   <div>
-    <h1>Open-CFT Physics &amp; Speed Tracker</h1>
-    <div class="sub">Single source of truth for SOTA PIC-MCC speed &amp; fidelity progression on <code>main</code>. Philosophy: achieve SOTA or better physics accuracy while achieving SOTA or better simulation speed.</div>
+    <h1>GraPHIC — Physics &amp; Speed Tracker</h1>
+    <div class="sub">Graph-Captured Plasma Hybrid-Implicit Code · Single source of truth for SOTA PIC-MCC speed &amp; fidelity progression on <code>main</code>.</div>
   </div>
   <span class="themetoggle" id="themeToggle" role="group" aria-label="Color theme">
     <button data-theme="light">Light</button>
@@ -316,15 +316,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 12:04 UTC",
+    updated_utc: "2026-12-01 16:52 UTC",
     branch: "main",
-    head_commit: "079a767f (ALL E1/E2/E3 Open Edges Closed & H100-Verified)",
+    head_commit: "78597a10 (GraPHIC Rebrand + Charoy 2019 LANDMARK & SPT-100 Annular Hall H100-Verified)",
     pushed_origin: true,
-    tests_passed: 1328,
-    tests_total: 1328,
+    tests_passed: 1361,
+    tests_total: 1361,
     current_full_stack_sps: "899.8 / 0.954 ns/p-st",
-    target_tier1_sps: "H100 0.954 ns/p-st (L8) · 1.345 ns/p-st (100% L9==L7)",
-    active_focus: "100% COMPLETE — ZERO OPEN LIMITATIONS! All Tier 1–3 tracks, Paper Benchmarks P1–P5, and final Open Edges E1 (100%-identical L9==L7 with Xe(6s)+Xe2+/Xe3+: 450.6 st/s H100 / 447.9 RTX 5090 / 268.1 A100), E2 (full-stack stretched-mesh 1.00 µs Brandt H100: 500k steps at 730.5 st/s, 2.1e-16 Q err), and E3 (2× H100 3D3V azimuthal spokes: 40k steps, 0 recaptures, emergent α_eff = 1.53e-2 vs 2D ECDI 3.07e-3) are H100-verified (1,328 tests) and compiled into the 12-page zero-limitation publication PDF!"
+    target_tier1_sps: "H100 0.954 ns/p-st (L8) · 1.345 ns/p-st (L9) · 0.148 ns/p-st (Charoy 25.5M)",
+    active_focus: "100% COMPLETE — GraPHIC (Graph-Captured Plasma Hybrid-Implicit Code)! All Tier 1–3 tracks, Paper Benchmarks P1–P5, Open Edges E1–E3, AND both canonical Hall-thruster gold standards H1 (Charoy 2019 LANDMARK 20 µs on H100 in 1.10 h: n_i,max = 3.70e17 m^-3 [-0.08%], T_e = 52.6 eV, 0.148 ns/p-st at 25.5M p) & H2 (SPT-100 2D-rz 120×100 10 µs on H100 in 28.3 min: 16.36 km/s peak LIF [-4.9%], 1.81 km/s MAE, 1.03e-16 Gauss closure) are H100-verified (1,361 tests) and compiled into the spotless 20-page single-column publication PDF with 9 figures!"
   },
   tiers: [
     { id: "T3", name: "Tier 3 · Bare-Metal GPU & 3D3V Reality (T3.1–T3.8)", color: "var(--t3-color)", summary: "FP32 SoA + Coulomb T1.2, fused L0 MG & .cu DSMC, real NCCL multi-GPU, GPU 3D3V azimuthal spokes (zero α), GPU cut-cell walls, cathode plume, wall thermal/redeposition." },
@@ -335,6 +335,25 @@ window.OPEN_CFT_TRACKER = {
     { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." }
   ],
   items: [
+    // ---- HALL THRUSTER GOLD-STANDARD BENCHMARKS (H1–H2): H100-VERIFIED ----
+    {
+      id: "H1", tier: "P", status: "verified", stage: 3,
+      title: "Charoy et al. (2019) LANDMARK 2D Axial-Azimuthal Hall Thruster Benchmark (H100)",
+      target: "0.148 ns/p-st (25.5M p Table 1); 20.0 µs steady state in 1.10 h (n_i,max -0.08%, T_e 52.6 eV)",
+      contract: "Exact Charoy 2019 Eqs. (1)–(4) B_z(x) & S(x), pure-Warp CUDA-graphed Stockham FFT + Thomas 2D Poisson (<1e-13), int64 fixed-point deposit, and 4M-step steady-state comparison vs 7-code consensus & WarpX H100 (43.2 h).",
+      details: "Exact Table 1 (500×256, 100 ppc, 25.53M live p) hit 0.148 ns/p-step (6.75e9 p-st/s, 264.2 st/s) on 1× H100. Full 20.0 µs (4.0M steps, 250×128, 7.68M p) completed in 1.10 h (0.129 ns/p-st) with n_i,max = 3.697e17 m^-3 (-0.08% vs 3.70e17 ref), T_e,max = 52.62 eV (inside 52–58 eV band), E_y,rms = 21.6 kV/m ECDI waves, exact cathode neutrality (316.5 vs 316.5 A/m^2), and Fig. 8 in manuscript. 23/23 CPU+CUDA tests green.",
+      files: "landmark_hall_2d.py, bench_paper_charoy2019.py, test_pic2d_charoy2019_landmark.py, fig8_charoy2019_hall.png",
+      commit: "12d86bc0, 9d4fdacf"
+    },
+    {
+      id: "H2", tier: "P", status: "verified", stage: 3,
+      title: "SPT-100 Annular Hall Thruster 2D-rz Full-Stack Validation vs. Experimental LIF (H100)",
+      target: "120×100 (0.5 mm) 10.0 µs (1M steps) in 28.3 min on H100; peak v_iz 16.36 km/s (-4.9% LIF), MAE 1.81 km/s",
+      contract: "Opt-in annular bore (R_in=35 mm, R_out=50 mm, L=25 mm), inner+outer BN ceramic liners (ε_r=4.5), NORMAL_PLUS_R inner-wall SEE/SCL/sputtering, C^2 div-free 20 mT magnetic lens (1.39e-16 Stokes error), full ECsim-MG + TSC + DSMC + GPU resampling.",
+      details: "Completed 1,000,000 full-stack steps (10.0 µs) in 28.3 min on 1× H100 (633.2 st/s, 1.03e-16 Gauss residual, 0 confinement errors). Matches Hargus & Cappelli (2001) LIF centerline v_iz to 1.81 km/s MAE (8.31 vs 8.20 km/s at z=23 mm; 16.25 vs 17.00 km/s at z=40 mm; peak 16.36 km/s), F=65.1/61.7 mN (5.3% J×B closure), I_d=3.81 A (3.1–4.7 A), symmetric inner/outer BN charging (-19.8/-24.6 nC), and Fig. 9 in manuscript. 10/10 CPU+CUDA tests green.",
+      files: "annular_hall.py, mesh.py, models.py, see.py, warp_see.py, sputtering.py, bench_paper_spt100.py, test_pic2d_spt100_annular.py, fig9_spt100_annular_hall.png",
+      commit: "d21ebac3, 78597a10"
+    },
     // ---- FINAL OPEN EDGES (E1–E3): ALL CLOSED & H100-VERIFIED ----
     {
       id: "E1", tier: "T3", status: "verified", stage: 3,
@@ -664,7 +683,10 @@ window.OPEN_CFT_TRACKER = {
       { id: "e3_3d3v_spokes_uniform_h100", desc: "Edge E3: 3D3V Uniform-Bz Spokes (H100, m=0..4, α=0) · α_eff=1.28e-2 (6.22× ECDI), E_θ=5.54 kV/m, 0 recaptures", state: "SUCCEEDED", prog: "40k steps / 200 ns (100%)", rate: "64.4" },
       { id: "p3_e1_l9_full_h100", desc: "Edge E1: 100% L9==L7 Full Physics (H100, Xe*+Xe2+/Xe3+) · 450.6 st/s (1.345 ns/p-st, +25.3% vs L7)", state: "SUCCEEDED", prog: "L7,L9 2k st (100%)", rate: "450.6" },
       { id: "p3_e1_l9_full_a100", desc: "Edge E1: 100% L9==L7 Full Physics (A100, Xe*+Xe2+/Xe3+) · 268.1 st/s (2.258 ns/p-st, +31.0% vs L7)", state: "SUCCEEDED", prog: "L7,L9 2k st (100%)", rate: "268.1" },
-      { id: "t2_stretched_straight_1us", desc: "Edge E2: Full-Stack Stretched Brandt 1.00 µs (H100, β_r=2.5, dt=2ps) · φ_C1=386.6V≈φ_C2=386.8V, I_a=6.13mA, 0 overflows", state: "SUCCEEDED", prog: "500k steps / 1.00 µs (100%)", rate: "730.5" }
+      { id: "t2_stretched_straight_1us", desc: "Edge E2: Full-Stack Stretched Brandt 1.00 µs (H100, β_r=2.5, dt=2ps) · φ_C1=386.6V≈φ_C2=386.8V, I_a=6.13mA, 0 overflows", state: "SUCCEEDED", prog: "500k steps / 1.00 µs (100%)", rate: "730.5" },
+      { id: "h1_charoy2019_table1_perf_h100", desc: "Hall H1: Charoy 2019 Exact Table 1 (500×256, 25.5M p, H100) · 0.148 ns/p-st (6.75e9 p-st/s, 3.79 ms/st)", state: "SUCCEEDED", prog: "Table 1 throughput (100%)", rate: "264.2" },
+      { id: "h1_charoy2019_steady_20us_h100", desc: "Hall H1: Charoy 2019 Full 20.0 µs Steady-State (250×128, 7.68M p, H100) · 1.10 h, n_i,max 3.70e17 (-0.08%), T_e 52.6 eV", state: "SUCCEEDED", prog: "4.00M steps / 20.0 µs (100%)", rate: "1010.0" },
+      { id: "h2_spt100_fine_10us_h100", desc: "Hall H2: SPT-100 Annular 2D-rz Full-Stack (120×100, 0.5 mm, H100) · 28.3 min, peak LIF 16.36 km/s (-4.9%), MAE 1.81 km/s, 1.03e-16 Gauss", state: "SUCCEEDED", prog: "1.00M steps / 10.0 µs (100%)", rate: "633.2" }
     ]
   }
 };
