@@ -17,10 +17,12 @@ Design invariants:
 * :meth:`WarpSuperParticleBridge.can_accelerate` explicitly validates every
   active physics/discretization feature on ``backend`` and returns a clear
   fallback reason when an unsupported mode (e.g. non-Boris magnetized pusher,
-  Coulomb collisions, metastables, multi-species Xe2+/Xe3+, or variable-weight
-  resampling) is enabled. Both CIC (``shape_order == 1``) and 2nd-order
-  quadratic B-spline TSC (``shape_order == 2``) as well as multi-level
-  excitation MCC sets (e.g. ``xe_collision_set_v2``) are supported natively.
+  or variable-weight resampling) is enabled. CIC (``shape_order == 1``),
+  2nd-order quadratic B-spline TSC (``shape_order == 2``), multi-level
+  excitation MCC sets (``xe_collision_set_v2``), Xe(6s) metastables
+  (``meta_on=True``), multiply-charged Xe2+/Xe3+ direct & stepwise ionization
+  (``multispecies is not None``), operator-split Coulomb collisions, and
+  persistent FP32 electron SoA are all supported natively.
 * :meth:`WarpSuperParticleBridge.accumulate_stats_to_backend` checks all
   fail-closed overflow and stability guards (``birth_overflow``,
   ``wall_overflow``, ``species_overflow``, ``invalid``) and merges interval
@@ -49,6 +51,7 @@ from .cuda_super_particle import (
     SUPER_STAT_EXIT_COUNT,
     SUPER_STAT_EXIT_ENERGY,
     SUPER_STAT_INVALID,
+    SUPER_STAT_ION_PLUME,
     SUPER_STAT_MAX_SPEED2,
     SUPER_STAT_MCC_CANDIDATES,
     SUPER_STAT_MCC_ELASTIC,
@@ -56,6 +59,14 @@ from .cuda_super_particle import (
     SUPER_STAT_MCC_INELASTIC_J,
     SUPER_STAT_MCC_IONIZATION,
     SUPER_STAT_MCC_NULL,
+    SUPER_STAT_META_STEPWISE,
+    SUPER_STAT_META_SUPERELASTIC,
+    SUPER_STAT_MI_DIRECT_XE2,
+    SUPER_STAT_MI_DIRECT_XE3,
+    SUPER_STAT_MI_E_BORN,
+    SUPER_STAT_MI_I_BORN,
+    SUPER_STAT_MI_INELASTIC_EV,
+    SUPER_STAT_MI_PZ_COLL,
     SUPER_STAT_PZ_COLLISIONS,
     SUPER_STAT_PZ_IMPULSE,
     SUPER_STAT_SURVIVING,
@@ -73,6 +84,7 @@ from .kernels import FIXED_POINT_SCALE
 from .mcc import MAX_EXCITATION_LEVELS, VAHEDI_SURENDRA_B_EV
 from .models import (
     BOLTZMANN_J_PER_K,
+    ELECTRON_MASS_KG,
     ELEMENTARY_CHARGE_C,
     PIC2DDeviceError,
     PIC2DStabilityError,
@@ -86,15 +98,34 @@ from .warp_backend import (
     STATS_E_WCOUNTS,
     STATS_EXC_LEVELS,
     STATS_INVALID,
+    STATS_ION_PLUME,
     STATS_KE_BORN,
     STATS_MAX_SPEED2,
     STATS_MCC,
     STATS_PZ_BORN,
     STATS_PZ_COLLISIONS,
     STATS_PZ_IMPULSE,
+    STATS_STEPWISE,
+    STATS_SUPERELASTIC,
     STATS_WORK,
     wall_int_to_charge_kernel,
 )
+from .warp_multispecies import (
+    MI_DIRECT_XE2,
+    MI_DIRECT_XE3,
+    MI_E_BORN,
+    MI_I_BORN,
+    MI_INELASTIC_EV,
+    MI_KE_BORN,
+    MI_OVERFLOW,
+    MI_PZ_BORN,
+    MI_PZ_COLL,
+    MI_STATS_SIZE,
+    TE_LUT_MAX_EV,
+    TE_LUT_POINTS,
+    TE_LUT_STEP_EV,
+)
+from .xe2_physics import XE3_DIRECT_THRESHOLD_EV, XE3_STEPWISE_THRESHOLD_EV
 
 try:
     import warp as wp
@@ -178,6 +209,7 @@ class SuperParticleBridgeConfig:
 
 if wp is not None:
     _F64 = wp.float64
+    _F32 = wp.float32
 
     from .bspline_tsc import tsc_indices_1d, tsc_weights_vec
 
@@ -189,12 +221,77 @@ if wp is not None:
         gm1 = b2 / (_F64(1.0) + wp.sqrt(_F64(1.0) - b2))
         return gm1 * mass_weight * c2
 
+    @wp.func
+    def _bridge_deposit_single_e_acc(
+        rp: _F64,
+        zp: _F64,
+        w_p: _F64,
+        q_mult: wp.int64,
+        dr: _F64,
+        dz: _F64,
+        z_min: _F64,
+        nr: int,
+        nz: int,
+        scale: _F64,
+        fold_map: wp.array(dtype=wp.int32),
+        shape_order: int,
+        acc: wp.array(dtype=wp.int64),
+    ):
+        stride = nz + 1
+        q_tot = wp.int64(wp.rint(w_p * scale))
+        wp_scale = _F64(q_tot)
+        if shape_order == 2:
+            ur = wp.clamp(rp / dr, _F64(0.0), _F64(nr))
+            uz = wp.clamp((zp - z_min) / dz, _F64(0.0), _F64(nz))
+            kr = wp.clamp(int(wp.floor(ur + _F64(0.5))), 0, nr)
+            kz = wp.clamp(int(wp.floor(uz + _F64(0.5))), 0, nz)
+            dr_off = ur - _F64(kr)
+            dz_off = uz - _F64(kz)
+            ir = tsc_indices_1d(kr, nr + 1, 1)
+            jz = tsc_indices_1d(kz, nz + 1, 0)
+            wr = tsc_weights_vec(dr_off)
+            wz = tsc_weights_vec(dz_off)
+            sum_outer = wp.int64(0)
+            for a in range(3):
+                row = ir[a] * stride
+                wra = wr[a]
+                for b in range(3):
+                    if not (a == 1 and b == 1):
+                        cv = wp.int64(wp.rint((wra * wz[b]) * wp_scale))
+                        sum_outer = sum_outer + cv
+                        if cv != wp.int64(0):
+                            wp.atomic_add(acc, fold_map[row + jz[b]], cv * q_mult)
+            c_center = q_tot - sum_outer
+            if c_center != wp.int64(0):
+                wp.atomic_add(acc, fold_map[ir[1] * stride + jz[1]], c_center * q_mult)
+        else:
+            fr = rp / dr
+            fz = (zp - z_min) / dz
+            i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+            j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+            s = fr - _F64(i)
+            t = fz - _F64(j)
+            w00 = (_F64(1.0) - s) * (_F64(1.0) - t)
+            w10 = s * (_F64(1.0) - t)
+            w01 = (_F64(1.0) - s) * t
+            base = i * stride + j
+            c00 = wp.int64(wp.rint(w00 * wp_scale))
+            c10 = wp.int64(wp.rint(w10 * wp_scale))
+            c01 = wp.int64(wp.rint(w01 * wp_scale))
+            c11 = q_tot - (c00 + c10 + c01)
+            wp.atomic_add(acc, base, c00 * q_mult)
+            wp.atomic_add(acc, base + stride, c10 * q_mult)
+            wp.atomic_add(acc, base + 1, c01 * q_mult)
+            wp.atomic_add(acc, base + stride + 1, c11 * q_mult)
+
     @wp.kernel
     def _reset_step_queue_counts_kernel(
         birth_count: wp.array(dtype=wp.int32),
+        birth_e_count: wp.array(dtype=wp.int32),
         wall_queue_count: wp.array(dtype=wp.int32),
     ):
         birth_count[0] = 0
+        birth_e_count[0] = 0
         wall_queue_count[0] = 0
 
     @wp.kernel
@@ -208,9 +305,13 @@ if wp is not None:
         slots: wp.array(dtype=wp.int32),
         e_capacity: int,
         i_capacity: int,
+        birth_e_offset: wp.array(dtype=wp.int32),
+        birth_charge_state: wp.array(dtype=wp.int32),
         birth_r: wp.array(dtype=_F64),
         birth_z: wp.array(dtype=_F64),
         birth_e_vz: wp.array(dtype=_F64),
+        birth_e2_vz: wp.array(dtype=_F64),
+        birth_e3_vz: wp.array(dtype=_F64),
         birth_i_vr: wp.array(dtype=_F64),
         birth_i_vt: wp.array(dtype=_F64),
         birth_i_vz: wp.array(dtype=_F64),
@@ -226,9 +327,6 @@ if wp is not None:
         deposit_e: int,
         acc_e: wp.array(dtype=wp.int64),
         acc_i: wp.array(dtype=wp.int64),
-        spatial_on: int,
-        sink_iz: wp.array(dtype=wp.int64),
-        sink_unit: int,
         birth_stats: wp.array(dtype=_F64),
         fold_map: wp.array(dtype=wp.int32),
         shape_order: int,
@@ -238,75 +336,136 @@ if wp is not None:
         n_queued = wp.min(raw_births, birth_capacity)
         if k >= n_queued:
             return
-        de = slots[0] + k
+        q_m = wp.max(birth_charge_state[k], 1)
+        e_off = birth_e_offset[k]
+        de0 = slots[0] + e_off
         di = slots[1] + k
-        if de >= e_capacity or di >= i_capacity:
+        if de0 + q_m > e_capacity or di >= i_capacity:
             return
         rp = birth_r[k]
         zp = birth_z[k]
         w_p = birth_weight[k]
-        stride = nz + 1
-        wp_scale = w_p * scale
-        if shape_order == 2:
-            ur = wp.clamp(rp / dr, _F64(0.0), _F64(nr))
-            uz = wp.clamp((zp - z_min) / dz, _F64(0.0), _F64(nz))
-            kr = wp.clamp(int(wp.floor(ur + _F64(0.5))), 0, nr)
-            kz = wp.clamp(int(wp.floor(uz + _F64(0.5))), 0, nz)
-            dr_off = ur - _F64(kr)
-            dz_off = uz - _F64(kz)
-            ir = tsc_indices_1d(kr, nr + 1, 1)
-            jz = tsc_indices_1d(kz, nz + 1, 0)
-            wr = tsc_weights_vec(dr_off)
-            wz = tsc_weights_vec(dz_off)
-            for a in range(3):
-                row = ir[a] * stride
-                wra = wr[a]
-                for b in range(3):
-                    counts = wp.int64(wp.rint((wra * wz[b]) * wp_scale))
-                    if counts != wp.int64(0):
-                        dst = fold_map[row + jz[b]]
-                        wp.atomic_add(acc_i, dst, counts)
-                        if deposit_e != 0:
-                            wp.atomic_add(acc_e, dst, counts)
-            if spatial_on != 0:
-                ci = wp.clamp(int(wp.floor(rp / dr)), 0, nr - 1)
-                cj = wp.clamp(int(wp.floor((zp - z_min) / dz)), 0, nz - 1)
-                wp.atomic_add(sink_iz, ci * nz + cj, wp.int64(wp.rint(_F64(sink_unit) * w_p)))
-        else:
-            fr = rp / dr
-            fz = (zp - z_min) / dz
-            i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
-            j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
-            s = fr - _F64(i)
-            t = fz - _F64(j)
-            w00 = (_F64(1.0) - s) * (_F64(1.0) - t)
-            w10 = s * (_F64(1.0) - t)
-            w01 = (_F64(1.0) - s) * t
-            w11 = s * t
-            base = i * stride + j
-            c00 = wp.int64(wp.rint(w00 * wp_scale))
-            c10 = wp.int64(wp.rint(w10 * wp_scale))
-            c01 = wp.int64(wp.rint(w01 * wp_scale))
-            c11 = wp.int64(wp.rint(w11 * wp_scale))
-            wp.atomic_add(acc_i, base, c00)
-            wp.atomic_add(acc_i, base + stride, c10)
-            wp.atomic_add(acc_i, base + 1, c01)
-            wp.atomic_add(acc_i, base + stride + 1, c11)
-            if deposit_e != 0:
-                wp.atomic_add(acc_e, base, c00)
-                wp.atomic_add(acc_e, base + stride, c10)
-                wp.atomic_add(acc_e, base + 1, c01)
-                wp.atomic_add(acc_e, base + stride + 1, c11)
-            if spatial_on != 0:
-                wp.atomic_add(sink_iz, i * nz + j, wp.int64(wp.rint(_F64(sink_unit) * w_p)))
+        q_i64 = wp.int64(q_m)
+        _bridge_deposit_single_e_acc(
+            rp, zp, w_p, q_i64, dr, dz, z_min, nr, nz, scale, fold_map, shape_order, acc_i,
+        )
+        if deposit_e != 0:
+            _bridge_deposit_single_e_acc(
+                rp, zp, w_p, q_i64, dr, dz, z_min, nr, nz, scale, fold_map, shape_order, acc_e,
+            )
         ivr = birth_i_vr[k]
         ivt = birth_i_vt[k]
         ivz = birth_i_vz[k]
-        evz = birth_e_vz[k]
         ke_born = _bridge_kinetic_energy(ivr, ivt, ivz, i_mass_weight * w_p)
-        pz_born = (i_mass_weight * ivz + e_mass_weight * evz) * w_p
-        wp.atomic_add(birth_stats, 0, ke_born)
-        wp.atomic_add(birth_stats, 1, pz_born)
+        if q_m == 1:
+            pz_born = (i_mass_weight * ivz + e_mass_weight * birth_e_vz[k]) * w_p
+            wp.atomic_add(birth_stats, 0, ke_born)
+            wp.atomic_add(birth_stats, 1, pz_born)
+        else:
+            pz_sec = birth_e_vz[k] + birth_e2_vz[k]
+            if q_m >= 3:
+                pz_sec = pz_sec + birth_e3_vz[k]
+            pz_born = (i_mass_weight * ivz + e_mass_weight * pz_sec) * w_p
+            wp.atomic_add(birth_stats, 2, ke_born)
+            wp.atomic_add(birth_stats, 3, pz_born)
+
+    @wp.kernel
+    def _cell_electron_te_f32_kernel(
+        r: wp.array(dtype=_F32), z: wp.array(dtype=_F32),
+        vr: wp.array(dtype=_F32), vt: wp.array(dtype=_F32), vz: wp.array(dtype=_F32),
+        alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32),
+        dr: _F64, dz: _F64, z_min: _F64, nr: int, nz: int,
+        cell_cnt: wp.array(dtype=_F64), cell_ke_ev: wp.array(dtype=_F64),
+        e_weight: wp.array(dtype=_F64), weighted: int,
+    ):
+        p = wp.tid()
+        if p >= slots[0] or alive[p] == 0:
+            return
+        ci = wp.clamp(int(wp.floor(_F64(r[p]) / dr)), 0, nr - 1)
+        cj = wp.clamp(int(wp.floor((_F64(z[p]) - z_min) / dz)), 0, nz - 1)
+        cell = ci * nz + cj
+        vr_d = _F64(vr[p])
+        vt_d = _F64(vt[p])
+        vz_d = _F64(vz[p])
+        v2 = vr_d * vr_d + vt_d * vt_d + vz_d * vz_d
+        ke_ev = _F64(0.5) * _F64(9.1093837139e-31) * v2 / _F64(1.602176634e-19)
+        w_p = e_weight[p] if weighted != 0 else _F64(1.0)
+        wp.atomic_add(cell_cnt, cell, w_p)
+        wp.atomic_add(cell_ke_ev, cell, w_p * ke_ev)
+
+    @wp.kernel
+    def _stepwise_spawn_e_and_deposit_f64_kernel(
+        step_flag: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), e_capacity: int, flag_bound: int,
+        i_r: wp.array(dtype=_F64), i_z: wp.array(dtype=_F64),
+        sec_vr: wp.array(dtype=_F64), sec_vt: wp.array(dtype=_F64), sec_vz: wp.array(dtype=_F64),
+        e_r: wp.array(dtype=_F64), e_z: wp.array(dtype=_F64),
+        e_vr: wp.array(dtype=_F64), e_vt: wp.array(dtype=_F64), e_vz: wp.array(dtype=_F64),
+        e_alive: wp.array(dtype=wp.int32), e_charge: wp.array(dtype=wp.int32),
+        mi_stats: wp.array(dtype=_F64),
+        i_weight: wp.array(dtype=_F64), e_weight: wp.array(dtype=_F64), weighted: int,
+        dr: _F64, dz: _F64, z_min: _F64, nr: int, nz: int, scale: _F64,
+        fold_map: wp.array(dtype=wp.int32), shape_order: int, acc_e: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        n = wp.min(slots[1], flag_bound)
+        if p >= n or step_flag[p] == 0:
+            return
+        de = slots[0] + offsets[p]
+        if de >= e_capacity:
+            wp.atomic_add(mi_stats, MI_OVERFLOW, _F64(1.0))
+            return
+        rp = i_r[p]
+        zp = i_z[p]
+        w_p = i_weight[p] if weighted != 0 else _F64(1.0)
+        e_r[de] = rp
+        e_z[de] = zp
+        e_vr[de] = sec_vr[p]
+        e_vt[de] = sec_vt[p]
+        e_vz[de] = sec_vz[p]
+        e_alive[de] = 1
+        e_charge[de] = 1
+        e_weight[de] = w_p
+        _bridge_deposit_single_e_acc(
+            rp, zp, w_p, wp.int64(1), dr, dz, z_min, nr, nz, scale, fold_map, shape_order, acc_e,
+        )
+
+    @wp.kernel
+    def _stepwise_spawn_e_and_deposit_f32_kernel(
+        step_flag: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), e_capacity: int, flag_bound: int,
+        i_r: wp.array(dtype=_F64), i_z: wp.array(dtype=_F64),
+        sec_vr: wp.array(dtype=_F64), sec_vt: wp.array(dtype=_F64), sec_vz: wp.array(dtype=_F64),
+        e_r_f32: wp.array(dtype=_F32), e_z_f32: wp.array(dtype=_F32),
+        e_vr_f32: wp.array(dtype=_F32), e_vt_f32: wp.array(dtype=_F32), e_vz_f32: wp.array(dtype=_F32),
+        e_alive: wp.array(dtype=wp.int32), e_charge: wp.array(dtype=wp.int32),
+        mi_stats: wp.array(dtype=_F64),
+        i_weight: wp.array(dtype=_F64), e_weight: wp.array(dtype=_F64), weighted: int,
+        dr: _F64, dz: _F64, z_min: _F64, nr: int, nz: int, scale: _F64,
+        fold_map: wp.array(dtype=wp.int32), shape_order: int, acc_e: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        n = wp.min(slots[1], flag_bound)
+        if p >= n or step_flag[p] == 0:
+            return
+        de = slots[0] + offsets[p]
+        if de >= e_capacity:
+            wp.atomic_add(mi_stats, MI_OVERFLOW, _F64(1.0))
+            return
+        rp = i_r[p]
+        zp = i_z[p]
+        w_p = i_weight[p] if weighted != 0 else _F64(1.0)
+        e_r_f32[de] = _F32(rp)
+        e_z_f32[de] = _F32(zp)
+        e_vr_f32[de] = _F32(sec_vr[p])
+        e_vt_f32[de] = _F32(sec_vt[p])
+        e_vz_f32[de] = _F32(sec_vz[p])
+        e_alive[de] = 1
+        e_charge[de] = 1
+        e_weight[de] = w_p
+        _bridge_deposit_single_e_acc(
+            rp, zp, w_p, wp.int64(1), dr, dz, z_min, nr, nz, scale, fold_map, shape_order, acc_e,
+        )
 
     @wp.kernel
     def _merge_super_stats_kernel(
@@ -316,6 +475,11 @@ if wp is not None:
         idx_e_wcounts: int,
         idx_exc_levels: int,
         n_exc_levels: int,
+        idx_stepwise: int,
+        idx_superelastic: int,
+        idx_ion_plume: int,
+        has_mi: int,
+        mi_stats: wp.array(dtype=_F64),
     ):
         backend_stats[STATS_WORK] = backend_stats[STATS_WORK] + super_stats[SUPER_STAT_WORK]
         backend_stats[STATS_MAX_SPEED2] = wp.max(backend_stats[STATS_MAX_SPEED2], super_stats[SUPER_STAT_MAX_SPEED2])
@@ -335,10 +499,22 @@ if wp is not None:
             backend_stats[idx_exc_levels + k] = (
                 backend_stats[idx_exc_levels + k] + super_stats[SUPER_STAT_EXC_LEVELS + k]
             )
+        backend_stats[idx_stepwise] = backend_stats[idx_stepwise] + super_stats[SUPER_STAT_META_STEPWISE]
+        backend_stats[idx_superelastic] = backend_stats[idx_superelastic] + super_stats[SUPER_STAT_META_SUPERELASTIC]
+        backend_stats[idx_ion_plume] = backend_stats[idx_ion_plume] + super_stats[SUPER_STAT_ION_PLUME]
         backend_stats[STATS_PZ_IMPULSE] = backend_stats[STATS_PZ_IMPULSE] + super_stats[SUPER_STAT_PZ_IMPULSE]
         backend_stats[STATS_PZ_COLLISIONS] = backend_stats[STATS_PZ_COLLISIONS] + super_stats[SUPER_STAT_PZ_COLLISIONS]
         backend_stats[STATS_KE_BORN] = backend_stats[STATS_KE_BORN] + birth_stats[0]
         backend_stats[STATS_PZ_BORN] = backend_stats[STATS_PZ_BORN] + birth_stats[1]
+        if has_mi != 0:
+            mi_stats[MI_DIRECT_XE2] = mi_stats[MI_DIRECT_XE2] + super_stats[SUPER_STAT_MI_DIRECT_XE2]
+            mi_stats[MI_DIRECT_XE3] = mi_stats[MI_DIRECT_XE3] + super_stats[SUPER_STAT_MI_DIRECT_XE3]
+            mi_stats[MI_E_BORN] = mi_stats[MI_E_BORN] + super_stats[SUPER_STAT_MI_E_BORN]
+            mi_stats[MI_I_BORN] = mi_stats[MI_I_BORN] + super_stats[SUPER_STAT_MI_I_BORN]
+            mi_stats[MI_INELASTIC_EV] = mi_stats[MI_INELASTIC_EV] + super_stats[SUPER_STAT_MI_INELASTIC_EV]
+            mi_stats[MI_KE_BORN] = mi_stats[MI_KE_BORN] + birth_stats[2]
+            mi_stats[MI_PZ_BORN] = mi_stats[MI_PZ_BORN] + birth_stats[3]
+            mi_stats[MI_PZ_COLL] = mi_stats[MI_PZ_COLL] + super_stats[SUPER_STAT_MI_PZ_COLL]
 
 
 class WarpSuperParticleBridge:
@@ -365,9 +541,11 @@ class WarpSuperParticleBridge:
         self.kernels: CudaSuperParticleKernels = kernels
 
         # Pre-load Warp helper modules so first wp.ScopedCapture never triggers JIT compilation
-        from . import bspline_tsc
+        from . import bspline_tsc, warp_multispecies
 
         wp.load_module(module=bspline_tsc, device=dev)
+        if getattr(backend, "multispecies", None) is not None:
+            wp.load_module(module=warp_multispecies, device=dev)
         wp.load_module(module=sys.modules[__name__], device=dev)
 
         # Persistent fixed-address device buffers (never reallocated during stepping -> CUDA-graph-safe)
@@ -378,8 +556,10 @@ class WarpSuperParticleBridge:
         )
         self._species_overflow = wp.zeros(1, dtype=wp.int32, device=dev)
         self._rng_step_counter = wp.zeros(1, dtype=wp.int32, device=dev)
-        self._birth_stats = wp.zeros(2, dtype=wp.float64, device=dev)
+        # [0]=mcc_ke_born, [1]=mcc_pz_born, [2]=mi_ke_born, [3]=mi_pz_born
+        self._birth_stats = wp.zeros(4, dtype=wp.float64, device=dev)
         self._dummy_i64 = wp.zeros(1, dtype=wp.int64, device=dev)
+        self._dummy_mi_stats = wp.zeros(MI_STATS_SIZE, dtype=wp.float64, device=dev)
 
         # If 1D axial alpha(z) is configured without 2D local ECDI, broadcast once to a 2D nodal array
         self._alpha_2d_from_z: Any | None = None
@@ -393,13 +573,139 @@ class WarpSuperParticleBridge:
             )
             self._alpha_2d_from_z = wp.array(alpha_2d_host, dtype=wp.float64, device=dev)
 
-        self._super_cfg_cache: dict[tuple[bool, int, int, bool], SuperParticleConfig] = {}
+        self._super_cfg_cache: dict[tuple[bool, int, int, bool, bool, bool], SuperParticleConfig] = {}
         if self.uses_fp32_soa(backend):
             ensure_f32 = getattr(backend, "_ensure_electron_fp32_buffers", None)
             if callable(ensure_f32):
                 ensure_f32()
+        self._install_multispecies_hook(backend)
         self.super_config: SuperParticleConfig = self.build_super_config(backend, fuse_deposit=True)
         self.last_kernel_variant: str = "noop"
+
+    def _install_multispecies_hook(self, backend: Any) -> None:
+        """Hook ``backend.multispecies.launch`` so direct Xe2+/Xe3+ runs fused in the super-kernel
+        while stepwise ``Xe+ -> Xe2+`` / ``Xe2+ -> Xe3+`` runs cleanly with FP32 SoA + ``acc_e`` support.
+        """
+        ms = getattr(backend, "multispecies", None)
+        if ms is None or getattr(ms, "_super_bridge_hooked", False):
+            return
+        bridge = self
+
+        def _launch_stepwise_only(
+            backend_arg: Any,
+            electrons: Any,
+            ions: Any,
+            e_dim: int,
+            i_dim: int,
+            *,
+            ion_step: bool,
+            accumulate: bool,
+        ) -> None:
+            if not ion_step:
+                return
+            cfg = ms.config
+            if not (cfg.include_stepwise_xe_plus and e_dim and i_dim):
+                return
+            from .warp_multispecies import (
+                cell_electron_te_kernel,
+                stepwise_commit_kernel,
+                stepwise_promote_kernel,
+            )
+
+            dev = ms.device
+            grid = ms.grid
+            geom = grid.geometry
+            weighted = 1 if getattr(backend_arg, "weighted_particles", False) else 0
+            use_fp32 = bridge.uses_fp32_soa(backend_arg) and getattr(electrons, "r_f32", None) is not None
+            shape_order = int(getattr(backend_arg, "shape_order", 1))
+
+            ms.cell_cnt.zero_()
+            ms.cell_ke_ev.zero_()
+            if use_fp32:
+                wp.launch(
+                    _cell_electron_te_f32_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                        electrons.alive_flags, backend_arg.slots,
+                        grid.dr_m, grid.dz_m, geom.z_min_m, ms.nr, ms.nz,
+                        ms.cell_cnt, ms.cell_ke_ev,
+                        electrons.weight_mult, weighted,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    cell_electron_te_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                        electrons.alive_flags, backend_arg.slots,
+                        grid.dr_m, grid.dz_m, geom.z_min_m, ms.nr, ms.nz,
+                        ms.cell_cnt, ms.cell_ke_ev,
+                        electrons.weight_mult, weighted,
+                    ],
+                    device=dev,
+                )
+            wp.launch(
+                stepwise_promote_kernel,
+                dim=i_dim,
+                inputs=[
+                    ions.r, ions.z, ions.alive_flags, ions.charge_state, backend_arg.slots,
+                    ms.seed_table, 1, 0, backend_arg.step_counter,
+                    ms.cell_cnt, ms.cell_ke_ev, ms.cell_vol,
+                    ms.macro_weight, ms.dt_s * ms.ion_subcycle,
+                    ms.k12_lut, ms.k23_lut, TE_LUT_POINTS, TE_LUT_STEP_EV, TE_LUT_MAX_EV,
+                    1 if cfg.include_xe3 else 0,
+                    cfg.stepwise_threshold_ev, XE3_STEPWISE_THRESHOLD_EV,
+                    grid.dr_m, grid.dz_m, geom.z_min_m, ms.nr, ms.nz, FIXED_POINT_SCALE,
+                    backend_arg.acc_i, ms.step_flag,
+                    ms.step_sec[0], ms.step_sec[1], ms.step_sec[2],
+                    ELECTRON_MASS_KG * ms.macro_weight, ms.stats, i_dim,
+                    ions.weight_mult, weighted,
+                ],
+                device=dev,
+            )
+            wp.utils.array_scan(ms.step_flag[:i_dim], ms.step_offsets[:i_dim], inclusive=False)
+            if use_fp32:
+                wp.launch(
+                    _stepwise_spawn_e_and_deposit_f32_kernel,
+                    dim=i_dim,
+                    inputs=[
+                        ms.step_flag, ms.step_offsets, backend_arg.slots, electrons.capacity, i_dim,
+                        ions.r, ions.z, ms.step_sec[0], ms.step_sec[1], ms.step_sec[2],
+                        electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                        electrons.alive_flags, electrons.charge_state, ms.stats,
+                        ions.weight_mult, electrons.weight_mult, weighted,
+                        grid.dr_m, grid.dz_m, geom.z_min_m, ms.nr, ms.nz, FIXED_POINT_SCALE,
+                        backend_arg.tsc_fold_map, shape_order, backend_arg.acc_e,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    _stepwise_spawn_e_and_deposit_f64_kernel,
+                    dim=i_dim,
+                    inputs=[
+                        ms.step_flag, ms.step_offsets, backend_arg.slots, electrons.capacity, i_dim,
+                        ions.r, ions.z, ms.step_sec[0], ms.step_sec[1], ms.step_sec[2],
+                        electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                        electrons.alive_flags, electrons.charge_state, ms.stats,
+                        ions.weight_mult, electrons.weight_mult, weighted,
+                        grid.dr_m, grid.dz_m, geom.z_min_m, ms.nr, ms.nz, FIXED_POINT_SCALE,
+                        backend_arg.tsc_fold_map, shape_order, backend_arg.acc_e,
+                    ],
+                    device=dev,
+                )
+            wp.launch(
+                stepwise_commit_kernel,
+                dim=1,
+                inputs=[ms.step_flag, ms.step_offsets, backend_arg.slots, electrons.capacity, i_dim],
+                device=dev,
+            )
+
+        ms.launch = _launch_stepwise_only
+        ms._super_bridge_hooked = True
 
     def uses_fp32_soa(self, backend: Any) -> bool:
         """Return True when the bridge should execute directly on persistent FP32 electron SoA buffers."""
@@ -430,15 +736,11 @@ class WarpSuperParticleBridge:
                 False,
                 f"pusher_mode={mode_name!r} is not supported by the super-kernel (requires 'boris' or ECsim midpoint)",
             )
-        if bool(getattr(backend, "meta_on", False)):
-            return False, "metastables_v1 channels are not supported by the super-kernel"
         if getattr(backend, "coulomb", None) is not None:
             sp_cfg = config if config is not None else getattr(getattr(backend, "config", None), "super_particle", None)
             allow_coulomb = True if sp_cfg is None else bool(getattr(sp_cfg, "allow_operator_split_coulomb", True))
             if not allow_coulomb:
                 return False, "Coulomb collisions disabled for super-kernel (allow_operator_split_coulomb=False)"
-        if getattr(backend, "multispecies", None) is not None:
-            return False, "multi-species Xe2+/Xe3+ ionization is not supported by the super-kernel"
         if bool(getattr(backend, "weighted_particles", False)):
             return False, "variable-weight macro-particle resampling is not supported by the super-kernel"
         mcc = getattr(backend, "mcc", None)
@@ -477,6 +779,13 @@ class WarpSuperParticleBridge:
         spatial_on = bool(getattr(backend, "spatial_on", False)) and (getattr(backend, "neutral_model", None) is not None)
         has_plume = bool(getattr(backend, "has_plume", False))
 
+        ms = getattr(backend, "multispecies", None)
+        mi_direct_enabled = bool(
+            ms is not None
+            and (ms.config.include_direct_double or ms.config.include_xe3)
+            and float(ms.nu_max) > 0.0
+        )
+
         if mcc_enabled:
             table = mcc.table
             nu_max = float(mcc.nu_max)
@@ -487,6 +796,17 @@ class WarpSuperParticleBridge:
             threshold_exc = float(table.excitation_thresholds_ev[0])
             threshold_ion = float(table.thresholds_ev[table.ionization_row])
             ion_thermal = sqrt(BOLTZMANN_J_PER_K * float(cfg.mcc.neutral_temperature_k) / float(backend.ion.mass_kg))
+        else:
+            nu_max = 0.0
+            n_energy_bins = 0
+            dlog_e = 0.05
+            e_max = 2000.0
+            n_exc = 1
+            threshold_exc = 8.32
+            threshold_ion = 12.13
+            ion_thermal = float(ms.ion_thermal) if ms is not None else 137.0
+
+        if mcc_enabled or mi_direct_enabled:
             if spatial_on:
                 # Per-cell absolute neutral density lives in backend.neutral_model.density
                 neutral_layout = 1
@@ -500,16 +820,49 @@ class WarpSuperParticleBridge:
                 neutral_layout = 0
                 n_neutral_scalar = 1.0
         else:
-            nu_max = 0.0
-            n_energy_bins = 0
-            dlog_e = 0.05
-            e_max = 2000.0
-            n_exc = 1
-            threshold_exc = 8.32
-            threshold_ion = 12.13
-            ion_thermal = 137.0
             neutral_layout = 0
             n_neutral_scalar = 0.0
+
+        meta_on = bool(
+            getattr(backend, "meta_on", False)
+            and mcc_enabled
+            and getattr(mcc, "metastables", None) is not None
+            and spatial_on
+        )
+        if meta_on:
+            meta = mcc.metastables
+            meta_points = int(meta.table.point_count)
+            meta_step_ev = float(meta.table.energy_step_ev)
+            meta_max_ev = float(meta.table.energy_max_ev)
+            meta_threshold = float(meta.stepwise_threshold_ev)
+            meta_energy = float(meta.pool_energy_ev)
+        else:
+            meta_points = 0
+            meta_step_ev = 0.05
+            meta_max_ev = 2000.0
+            meta_threshold = 3.815
+            meta_energy = 8.315
+
+        if mi_direct_enabled and ms is not None:
+            mi_include_d2 = bool(ms.config.include_direct_double)
+            mi_include_d3 = bool(ms.config.include_xe3)
+            mi_nu_max = float(ms.nu_max)
+            mi_points = int(ms.table_points)
+            mi_step_ev = float(ms.table_step_ev)
+            mi_max_ev = float(ms.table_max_ev)
+            mi_th_d2 = float(ms.config.direct_threshold_ev)
+            mi_th_d3 = float(XE3_DIRECT_THRESHOLD_EV)
+            mi_ion_thermal = float(ms.ion_thermal)
+        else:
+            mi_include_d2 = False
+            mi_include_d3 = False
+            mi_nu_max = 0.0
+            mi_points = 0
+            mi_step_ev = 0.1
+            mi_max_ev = 2000.0
+            mi_th_d2 = 33.34
+            mi_th_d3 = float(XE3_DIRECT_THRESHOLD_EV)
+            mi_ion_thermal = float(ion_thermal)
 
         ec_gather = 2 if bool(getattr(backend, "exact_ecsim_active", False)) else (
             1 if bool(getattr(backend, "ec_gather_active", False)) else 0
@@ -565,6 +918,24 @@ class WarpSuperParticleBridge:
             weighted=weighted,
             rng_seed=int(cfg.seed),
             shape_order=int(getattr(backend, "shape_order", 1)),
+            spatial_on=spatial_on,
+            sink_unit=float(SINK_FIXED_POINT),
+            meta_on=meta_on,
+            meta_points=meta_points,
+            meta_step_ev=meta_step_ev,
+            meta_max_ev=meta_max_ev,
+            meta_threshold=meta_threshold,
+            meta_energy=meta_energy,
+            mi_direct_enabled=mi_direct_enabled,
+            mi_include_d2=mi_include_d2,
+            mi_include_d3=mi_include_d3,
+            mi_nu_max=mi_nu_max,
+            mi_points=mi_points,
+            mi_step_ev=mi_step_ev,
+            mi_max_ev=mi_max_ev,
+            mi_th_d2=mi_th_d2,
+            mi_th_d3=mi_th_d3,
+            mi_ion_thermal=mi_ion_thermal,
         )
 
     def _get_cached_config(self, backend: Any, fuse_deposit: bool) -> SuperParticleConfig:
@@ -573,7 +944,9 @@ class WarpSuperParticleBridge:
         )
         shape_order = int(getattr(backend, "shape_order", 1))
         use_fp32 = self.uses_fp32_soa(backend)
-        key = (bool(fuse_deposit), ec_gather, shape_order, use_fp32)
+        meta_on = bool(getattr(backend, "meta_on", False))
+        has_ms = getattr(backend, "multispecies", None) is not None
+        key = (bool(fuse_deposit), ec_gather, shape_order, use_fp32, meta_on, has_ms)
         sp_cfg = self._super_cfg_cache.get(key)
         if sp_cfg is None:
             sp_cfg = self.build_super_config(backend, fuse_deposit=fuse_deposit)
@@ -590,9 +963,10 @@ class WarpSuperParticleBridge:
     ) -> None:
         """Launch the 100% CUDA-graph-capturable fused electron step on ``backend``.
 
-        Replaces ``push_e + bohm + mcc + spawn + deposit_e`` in a single
-        register-resident pass followed (when MCC is enabled) by device-side
-        birth deposition, ``commit_births``, and ``advance_slots``.
+        Replaces ``push_e + bohm + mcc(+meta) + direct_xe2/xe3 + spawn + deposit_e``
+        in a single register-resident pass followed (when MCC or direct multi-species
+        ionization is enabled) by device-side birth deposition, ``commit_births``,
+        and ``advance_slots``.
         """
         supported, reason = self.can_accelerate(backend, self.config)
         if not supported:
@@ -623,7 +997,7 @@ class WarpSuperParticleBridge:
         wp.launch(
             _reset_step_queue_counts_kernel,
             dim=1,
-            inputs=[self.buffers.birth_count, self.buffers.wall_queue_count],
+            inputs=[self.buffers.birth_count, self.buffers.birth_e_count, self.buffers.wall_queue_count],
             device=dev,
         )
         if fuse_deposit:
@@ -634,12 +1008,22 @@ class WarpSuperParticleBridge:
         alpha_2d = local_ecdi.d_alpha_node if local_ecdi is not None else self._alpha_2d_from_z
 
         mcc = getattr(backend, "mcc", None)
-        spatial_on = bool(getattr(backend, "spatial_on", False)) and (getattr(backend, "neutral_model", None) is not None)
+        ms = getattr(backend, "multispecies", None)
+        model = getattr(backend, "neutral_model", None)
+        spatial_on = bool(getattr(backend, "spatial_on", False)) and (model is not None)
+        meta_on = bool(sp_cfg.meta_on)
+        mi_direct_active = bool(sp_cfg.mi_direct_enabled and ms is not None)
+
         if mcc is not None:
             sigma_tables = backend.table
             exc_thresholds = backend.exc_thresholds
+        else:
+            sigma_tables = None
+            exc_thresholds = None
+
+        if mcc is not None or mi_direct_active:
             if spatial_on:
-                n_neutral = backend.neutral_model.density
+                n_neutral = model.density
                 neutral_scale = None
             elif bool(getattr(backend, "has_plume", False)):
                 n_neutral = backend.neutral_shape
@@ -648,10 +1032,38 @@ class WarpSuperParticleBridge:
                 n_neutral = None
                 neutral_scale = backend.neutral_density_ctrl
         else:
-            sigma_tables = None
-            exc_thresholds = None
             n_neutral = None
             neutral_scale = None
+
+        if spatial_on:
+            sink_iz = model.sink_iz
+            gas_drift_r = model.drift_r
+            gas_drift_t = model.drift_t
+            gas_drift_z = model.drift_z
+            gas_thermal = model.thermal
+        else:
+            sink_iz = None
+            gas_drift_r = None
+            gas_drift_t = None
+            gas_drift_z = None
+            gas_thermal = None
+
+        if meta_on and model is not None:
+            meta_density = model.meta_density
+            meta_table = backend.meta_table
+            branching_units = model.branching_units
+            sink_exc = model.sink_exc
+            sink_miz = model.sink_miz
+            sink_msuper = model.sink_msuper
+        else:
+            meta_density = None
+            meta_table = None
+            branching_units = None
+            sink_exc = None
+            sink_miz = None
+            sink_msuper = None
+
+        mi_table = ms.table if mi_direct_active and ms is not None else None
 
         need_wall_flags = bool(getattr(backend, "see_active", False)) or (
             getattr(backend, "cut_cell_wall", None) is not None
@@ -684,6 +1096,18 @@ class WarpSuperParticleBridge:
             exc_thresholds=exc_thresholds,
             n_neutral=n_neutral,
             neutral_scale=neutral_scale,
+            meta_density=meta_density,
+            meta_table=meta_table,
+            branching_units=branching_units,
+            sink_iz=sink_iz,
+            sink_exc=sink_exc,
+            sink_miz=sink_miz,
+            sink_msuper=sink_msuper,
+            gas_drift_r=gas_drift_r,
+            gas_drift_t=gas_drift_t,
+            gas_drift_z=gas_drift_z,
+            gas_thermal=gas_thermal,
+            mi_table=mi_table,
             next_charge_acc=backend.acc_e if fuse_deposit else None,
             wall_acc=backend.acc_wall,
             wall_hit_flags=wall_hit_flags,
@@ -691,9 +1115,8 @@ class WarpSuperParticleBridge:
             prefer_smem_tile=self.config.prefer_smem_tile,
         )
 
-        if mcc is not None:
+        if mcc is not None or mi_direct_active:
             grid = backend.masks.grid
-            sink_iz = backend.neutral_model.sink_iz if spatial_on else self._dummy_i64
             wp.launch(
                 _deposit_births_and_tally_kernel,
                 dim=int(self.buffers.birth_capacity),
@@ -703,9 +1126,13 @@ class WarpSuperParticleBridge:
                     backend.slots,
                     int(electrons.capacity),
                     int(ions.capacity),
+                    self.buffers.birth_e_offset,
+                    self.buffers.birth_charge_state,
                     self.buffers.birth_r,
                     self.buffers.birth_z,
                     self.buffers.birth_e_vz,
+                    self.buffers.birth_e2_vz,
+                    self.buffers.birth_e3_vz,
                     self.buffers.birth_i_vr,
                     self.buffers.birth_i_vt,
                     self.buffers.birth_i_vz,
@@ -721,9 +1148,6 @@ class WarpSuperParticleBridge:
                     1 if fuse_deposit else 0,
                     backend.acc_e,
                     backend.acc_i,
-                    1 if spatial_on else 0,
-                    sink_iz,
-                    int(SINK_FIXED_POINT),
                     self._birth_stats,
                     backend.tsc_fold_map,
                     int(sp_cfg.shape_order),
@@ -749,6 +1173,8 @@ class WarpSuperParticleBridge:
                 i_alive=ions.alive_flags,
                 e_weight=electrons.weight_mult,
                 i_weight=ions.weight_mult,
+                e_charge=electrons.charge_state,
+                i_charge=ions.charge_state,
                 species_overflow=self._species_overflow,
                 advance_slots=True,
             )
@@ -782,7 +1208,7 @@ class WarpSuperParticleBridge:
 
         record_d2h = getattr(backend, "_record_d2h_bytes", None)
         if callable(record_d2h):
-            record_d2h(SUPER_STAT_COUNT * 8 + 2 * 8 + 3 * 4)
+            record_d2h(SUPER_STAT_COUNT * 8 + 4 * 8 + 3 * 4)
 
         birth_ovf = max(float(st[SUPER_STAT_BIRTH_OVERFLOW]), float(birth_ovf_dev))
         wall_ovf = max(float(st[SUPER_STAT_WALL_OVERFLOW]), float(wall_ovf_dev))
@@ -818,6 +1244,10 @@ class WarpSuperParticleBridge:
                 f"do not sum to total excitation tally {float(st[SUPER_STAT_MCC_EXCITATION])}"
             )
 
+        ms = getattr(backend, "multispecies", None)
+        has_mi = 1 if ms is not None else 0
+        mi_stats = ms.stats if ms is not None else self._dummy_mi_stats
+
         wp.launch(
             _merge_super_stats_kernel,
             dim=1,
@@ -828,6 +1258,11 @@ class WarpSuperParticleBridge:
                 int(STATS_E_WCOUNTS),
                 int(STATS_EXC_LEVELS),
                 int(n_exc_merge),
+                int(STATS_STEPWISE),
+                int(STATS_SUPERELASTIC),
+                int(STATS_ION_PLUME),
+                int(has_mi),
+                mi_stats,
             ],
             device=self.device,
         )
@@ -850,6 +1285,17 @@ class WarpSuperParticleBridge:
             "mcc_ionization": float(st[SUPER_STAT_MCC_IONIZATION]),
             "mcc_null": float(st[SUPER_STAT_MCC_NULL]),
             "mcc_inelastic_j": float(st[SUPER_STAT_MCC_INELASTIC_J]),
+            "meta_stepwise": float(st[SUPER_STAT_META_STEPWISE]),
+            "meta_superelastic": float(st[SUPER_STAT_META_SUPERELASTIC]),
+            "ion_plume": float(st[SUPER_STAT_ION_PLUME]),
+            "mi_direct_xe2": float(st[SUPER_STAT_MI_DIRECT_XE2]),
+            "mi_direct_xe3": float(st[SUPER_STAT_MI_DIRECT_XE3]),
+            "mi_e_born": float(st[SUPER_STAT_MI_E_BORN]),
+            "mi_i_born": float(st[SUPER_STAT_MI_I_BORN]),
+            "mi_inelastic_ev": float(st[SUPER_STAT_MI_INELASTIC_EV]),
+            "mi_ke_born_j": float(bst[2]),
+            "mi_pz_born": float(bst[3]),
+            "mi_pz_coll": float(st[SUPER_STAT_MI_PZ_COLL]),
             "ke_born_ions_j": float(bst[0]),
             "pz_born": float(bst[1]),
             "birth_overflow": birth_ovf,

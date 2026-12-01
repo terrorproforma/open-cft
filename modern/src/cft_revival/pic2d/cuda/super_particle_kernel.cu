@@ -59,13 +59,22 @@ static constexpr int SUPER_STAT_WALL_OVERFLOW = 17;
 static constexpr int SUPER_STAT_SURVIVING = 18;
 static constexpr int SUPER_STAT_PZ_IMPULSE = 19;
 static constexpr int SUPER_STAT_PZ_COLLISIONS = 20;
+static constexpr int SUPER_STAT_META_STEPWISE = 21;
+static constexpr int SUPER_STAT_META_SUPERELASTIC = 22;
+static constexpr int SUPER_STAT_ION_PLUME = 23;
 static constexpr int SUPER_MAX_EXC_LEVELS = 16;
 static constexpr int SUPER_STAT_EXC_LEVELS = 24;  // slots 24..39: per-level excitation tallies (up to 16 levels)
-static constexpr int SUPER_STAT_COUNT = 40;
+static constexpr int SUPER_STAT_MI_DIRECT_XE2 = 40;
+static constexpr int SUPER_STAT_MI_DIRECT_XE3 = 41;
+static constexpr int SUPER_STAT_MI_E_BORN = 42;
+static constexpr int SUPER_STAT_MI_I_BORN = 43;
+static constexpr int SUPER_STAT_MI_INELASTIC_EV = 44;
+static constexpr int SUPER_STAT_MI_PZ_COLL = 45;
+static constexpr int SUPER_STAT_COUNT = 48;
 
 // Strictly 8-byte aligned POD parameter struct (exact byte layout matched by Python ctypes.Structure).
 struct alignas(8) SuperParticleParams {
-    // --- 10 x 64-bit device pointers (80 bytes) ---
+    // --- 32 x 64-bit device pointers (256 bytes) ---
     const double* alpha_2d_ptr;
     const double* sigma_tables;
     const double* exc_thresholds_ptr;
@@ -76,8 +85,30 @@ struct alignas(8) SuperParticleParams {
     const int32_t* step_counter_ptr;
     const double* weight_mult_ptr;
     const int32_t* slots_ptr;
+    const double* meta_density_ptr;
+    const double* meta_table_ptr;
+    const int64_t* branching_units_ptr;
+    int64_t* sink_iz_ptr;
+    int64_t* sink_exc_ptr;
+    int64_t* sink_miz_ptr;
+    int64_t* sink_msuper_ptr;
+    const double* gas_drift_r_ptr;
+    const double* gas_drift_t_ptr;
+    const double* gas_drift_z_ptr;
+    const double* gas_thermal_ptr;
+    const double* mi_table_ptr;
+    int32_t* birth_e_count_ptr;
+    int32_t* birth_e_offset_ptr;
+    int32_t* birth_charge_state_ptr;
+    double* birth_e2_vr_ptr;
+    double* birth_e2_vt_ptr;
+    double* birth_e2_vz_ptr;
+    double* birth_e3_vr_ptr;
+    double* birth_e3_vt_ptr;
+    double* birth_e3_vz_ptr;
+    int32_t* birth_origin_ptr;
 
-    // --- 32 x 64-bit scalars (256 bytes) ---
+    // --- 44 x 64-bit scalars (352 bytes) ---
     double dr;
     double dz;
     double inv_dr;
@@ -110,8 +141,20 @@ struct alignas(8) SuperParticleParams {
     double r_outer;
     double r_exit;
     double ecsim_mass_coeff;
+    double meta_step_ev;
+    double meta_max_ev;
+    double meta_threshold;
+    double meta_energy;
+    double sink_unit;
+    double mi_nu_max;
+    double mi_prob;
+    double mi_step_ev;
+    double mi_max_ev;
+    double mi_th_d2;
+    double mi_th_d3;
+    double mi_ion_thermal;
 
-    // --- 26 x 32-bit ints (104 bytes; total = 440 bytes, 8-byte aligned) ---
+    // --- 34 x 32-bit ints (136 bytes; total = 744 bytes, 8-byte aligned) ---
     int32_t nr;
     int32_t nz;
     int32_t node_count;
@@ -138,9 +181,17 @@ struct alignas(8) SuperParticleParams {
     int32_t rng_seed;
     int32_t step_index;
     int32_t shape_order;  // 1 = CIC bilinear (default), 2 = TSC 2nd-order quadratic B-spline (3x3)
+    int32_t meta_on;
+    int32_t meta_points;
+    int32_t spatial_on;
+    int32_t mi_direct_enabled;
+    int32_t mi_include_d2;
+    int32_t mi_include_d3;
+    int32_t mi_points;
+    int32_t _pad0;
 };
 
-static_assert(sizeof(SuperParticleParams) == 440, "SuperParticleParams ABI size mismatch");
+static_assert(sizeof(SuperParticleParams) == 744, "SuperParticleParams ABI size mismatch");
 static_assert(alignof(SuperParticleParams) == 8, "SuperParticleParams ABI alignment mismatch");
 
 // ---------------------------------------------------------------------------
@@ -604,7 +655,544 @@ struct ParticleStepStats {
     double birth_ovf;
     double wall_ovf;
     double survived;
+    double meta_stepwise;
+    double meta_superelastic;
+    double ion_plume;
+    double mi_d2;
+    double mi_d3;
+    double mi_e_born;
+    double mi_i_born;
+    double mi_inel_ev;
+    double mi_dpz_coll;
 };
+
+__device__ __forceinline__ void accum_step_stats(ParticleStepStats& dst, const ParticleStepStats& src) {
+    dst.work += src.work;
+    if (src.speed2 > dst.speed2) dst.speed2 = src.speed2;
+    dst.dpz_push += src.dpz_push;
+    dst.dpz_coll += src.dpz_coll;
+    dst.bohm_hit += src.bohm_hit;
+    dst.mcc_cand += src.mcc_cand;
+    dst.mcc_el += src.mcc_el;
+    dst.mcc_exc += src.mcc_exc;
+    dst.mcc_ion += src.mcc_ion;
+    dst.mcc_null += src.mcc_null;
+    dst.mcc_inel_j += src.mcc_inel_j;
+    dst.birth_ovf += src.birth_ovf;
+    dst.wall_ovf += src.wall_ovf;
+    dst.survived += src.survived;
+    dst.meta_stepwise += src.meta_stepwise;
+    dst.meta_superelastic += src.meta_superelastic;
+    dst.ion_plume += src.ion_plume;
+    dst.mi_d2 += src.mi_d2;
+    dst.mi_d3 += src.mi_d3;
+    dst.mi_e_born += src.mi_e_born;
+    dst.mi_i_born += src.mi_i_born;
+    dst.mi_inel_ev += src.mi_inel_ev;
+    dst.mi_dpz_coll += src.mi_dpz_coll;
+}
+
+__device__ __forceinline__ double sample_neutral_density_f64(
+    const SuperParticleParams& params,
+    int in_c,
+    int jn_c,
+    int dep_base,
+    double dep_w00,
+    double dep_w10,
+    double dep_w01,
+    double dep_w11
+) {
+    double n_n = params.n_neutral_scalar;
+    if (params.n_neutral_ptr != nullptr) {
+        if (params.neutral_layout == 1) {
+            n_n = params.n_neutral_ptr[in_c * params.nz + jn_c];
+        } else if (params.neutral_layout == 2) {
+            int stride = params.nz + 1;
+            int bn10 = dep_base + stride;
+            n_n = dep_w00 * params.n_neutral_ptr[dep_base]
+                + dep_w10 * params.n_neutral_ptr[bn10]
+                + dep_w01 * params.n_neutral_ptr[dep_base + 1]
+                + dep_w11 * params.n_neutral_ptr[bn10 + 1];
+        }
+    }
+    if (params.neutral_scale_ptr != nullptr) {
+        n_n *= params.neutral_scale_ptr[0];
+    }
+    return n_n;
+}
+
+// Shared FP64 MCC + Xe(6s) metastable stepwise/superelastic collision handler
+// (called on the rare colliding path from both FP64 and FP32 super-steps).
+__device__ __forceinline__ void apply_mcc_and_metastables_f64(
+    const SuperParticleParams& params,
+    uint32_t pid_u,
+    uint32_t key0,
+    uint32_t key1,
+    const Philox4& r_mcc0,
+    int in_c,
+    int jn_c,
+    int dep_base,
+    double dep_w00,
+    double dep_w10,
+    double dep_w01,
+    double dep_w11,
+    double r_new,
+    double z_new,
+    double w_p,
+    double mass_weight,
+    double& vr_new,
+    double& vt_new,
+    double& vz_new,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    double& out_el,
+    double& out_exc,
+    double& out_ion,
+    double& out_null,
+    double& out_inel_j,
+    double& out_bovf,
+    double& out_dpz_coll,
+    double& out_meta_step,
+    double& out_meta_super,
+    double& out_ion_plume
+) {
+    double speed2_c = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new;
+    double speed = sqrt(speed2_c);
+    double energy_ev = 0.5 * params.mass * speed2_c / SUPER_EV_J;
+
+    int cell = in_c * params.nz + jn_c;
+    double n_n = sample_neutral_density_f64(params, in_c, jn_c, dep_base, dep_w00, dep_w10, dep_w01, dep_w11);
+
+    const int n_bins = params.n_energy_bins;
+    const int n_exc = params.n_exc > 0 ? params.n_exc : 1;
+    double nu_el = n_n * sigma_lookup_f64(
+        params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 0
+    ) * speed;
+
+    double nu_exc = 0.0;
+    for (int k = 0; k < n_exc; ++k) {
+        double thr_k = (params.exc_thresholds_ptr != nullptr)
+            ? params.exc_thresholds_ptr[k]
+            : params.threshold_exc;
+        if (energy_ev >= thr_k) {
+            nu_exc += n_n * sigma_lookup_f64(
+                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
+            ) * speed;
+        }
+    }
+
+    double nu_ion = 0.0;
+    if (energy_ev >= params.threshold_ion) {
+        nu_ion = n_n * sigma_lookup_f64(
+            params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + n_exc
+        ) * speed;
+    }
+
+    double c1 = nu_el;
+    double c2 = c1 + nu_exc;
+    double c3 = c2 + nu_ion;
+    double c4 = c3;
+    double c5 = c3;
+    if (params.meta_on != 0 && params.meta_density_ptr != nullptr && params.meta_table_ptr != nullptr) {
+        double n_m = params.meta_density_ptr[cell];
+        double nu_step = 0.0;
+        if (energy_ev >= params.meta_threshold) {
+            nu_step = n_m * sigma_lookup_f64(
+                params.meta_table_ptr, params.meta_points, 0.0, params.meta_step_ev, params.meta_max_ev, 0, energy_ev, 0
+            ) * speed;
+        }
+        double nu_super = n_m * sigma_lookup_f64(
+            params.meta_table_ptr, params.meta_points, 0.0, params.meta_step_ev, params.meta_max_ev, 0, energy_ev, 1
+        ) * speed;
+        c4 = c3 + nu_step;
+        c5 = c4 + nu_super;
+    }
+
+    double selector = u32_to_unit_f64(r_mcc0.v[1]) * params.nu_max;
+    double u2 = u32_to_unit_f64(r_mcc0.v[2]);
+    double u3 = u32_to_unit_f64(r_mcc0.v[3]);
+    double vz_pre = vz_new;
+
+    if (selector < c1) {
+        // Elastic isotropic scatter (speed preserved)
+        double or_, ot_, oz_;
+        isotropic_scatter_f64(speed, u2, u3, or_, ot_, oz_);
+        vr_new = or_;
+        vt_new = ot_;
+        vz_new = oz_;
+        out_el = 1.0;
+        out_dpz_coll += mass_weight * (vz_new - vz_pre);
+    } else if (selector < c2) {
+        // Excitation (pick level across 1..n_exc levels, record per-level tally & metastable branching)
+        int level = 0;
+        if (n_exc > 1) {
+            double acc = c1;
+            int chosen = -1;
+            int last_active = 0;
+            for (int k = 0; k < n_exc; ++k) {
+                double thr_k = (params.exc_thresholds_ptr != nullptr)
+                    ? params.exc_thresholds_ptr[k]
+                    : params.threshold_exc;
+                double nuk = 0.0;
+                if (energy_ev >= thr_k) {
+                    nuk = n_n * sigma_lookup_f64(
+                        params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
+                    ) * speed;
+                }
+                if (nuk > 0.0) {
+                    last_active = k;
+                }
+                acc += nuk;
+                if (chosen < 0 && selector < acc) {
+                    chosen = k;
+                }
+            }
+            level = (chosen < 0) ? last_active : chosen;
+        }
+        if (stats != nullptr && level >= 0 && level < SUPER_MAX_EXC_LEVELS) {
+            atomicAdd(&stats[SUPER_STAT_EXC_LEVELS + level], 1.0);
+        }
+        if (params.meta_on != 0 && params.sink_exc_ptr != nullptr && params.branching_units_ptr != nullptr) {
+            atomic_add_i64(
+                &params.sink_exc_ptr[cell],
+                rint_i64(static_cast<double>(params.branching_units_ptr[level]) * w_p)
+            );
+        }
+        double thr = (params.exc_thresholds_ptr != nullptr)
+            ? params.exc_thresholds_ptr[level]
+            : params.threshold_exc;
+        double rem = fmax(energy_ev - thr, 0.0);
+        double new_speed = sqrt(2.0 * rem * SUPER_EV_J / params.mass);
+        double or_, ot_, oz_;
+        isotropic_scatter_f64(new_speed, u2, u3, or_, ot_, oz_);
+        vr_new = or_;
+        vt_new = ot_;
+        vz_new = oz_;
+        out_exc = 1.0;
+        out_inel_j = thr * SUPER_EV_J * w_p;
+        out_dpz_coll += mass_weight * (vz_new - vz_pre);
+    } else if (selector < c5) {
+        if (selector >= c4) {
+            // Superelastic de-excitation: e + Xe* -> e + Xe + E_meta
+            double gained = energy_ev + params.meta_energy;
+            double new_speed = sqrt(2.0 * gained * SUPER_EV_J / params.mass);
+            double or_, ot_, oz_;
+            isotropic_scatter_f64(new_speed, u2, u3, or_, ot_, oz_);
+            vr_new = or_;
+            vt_new = ot_;
+            vz_new = oz_;
+            if (params.sink_msuper_ptr != nullptr) {
+                atomic_add_i64(&params.sink_msuper_ptr[cell], rint_i64(params.sink_unit * w_p));
+            }
+            out_meta_super = 1.0;
+            out_inel_j = -params.meta_energy * SUPER_EV_J * w_p;
+            out_dpz_coll += mass_weight * (vz_new - vz_pre);
+        } else {
+            // Ground ionization (selector < c3) or metastable stepwise ionization (c3 <= selector < c4)
+            const bool is_stepwise = (selector >= c3);
+            const double thr_iz = is_stepwise ? params.meta_threshold : params.threshold_ion;
+
+            Philox4 r_ion1 = philox4x32_10(pid_u, 3u, 0u, 0u, key0, key1);
+            Philox4 r_ion2 = philox4x32_10(pid_u, 4u, 0u, 0u, key0, key1);
+
+            double avail = fmax(energy_ev - thr_iz, 0.0);
+            double u4 = u32_to_unit_f64(r_ion1.v[0]);
+            double b_ev = params.vahedi_b_ev;
+            double e_sec = clamp_d(b_ev * tan(u4 * atan(avail / (2.0 * b_ev))), 0.0, avail);
+            double e_pri = avail - e_sec;
+
+            double pri_speed = sqrt(2.0 * e_pri * SUPER_EV_J / params.mass);
+            double or_, ot_, oz_;
+            isotropic_scatter_f64(pri_speed, u2, u3, or_, ot_, oz_);
+            vr_new = or_;
+            vt_new = ot_;
+            vz_new = oz_;
+
+            double sec_speed = sqrt(2.0 * e_sec * SUPER_EV_J / params.mass);
+            double u5 = u32_to_unit_f64(r_ion1.v[1]);
+            double u6 = u32_to_unit_f64(r_ion1.v[2]);
+            double svr, svt, svz;
+            isotropic_scatter_f64(sec_speed, u5, u6, svr, svt, svz);
+
+            // Newborn ion Maxwellian via Box-Muller (local gas moments when spatial_on)
+            double u7 = fmax(u32_to_unit_f64(r_ion2.v[0]), 1.0e-30);
+            double u8 = u32_to_unit_f64(r_ion2.v[1]);
+            double u9 = fmax(u32_to_unit_f64(r_ion2.v[2]), 1.0e-30);
+            double u10 = u32_to_unit_f64(r_ion2.v[3]);
+            double rad1 = sqrt(-2.0 * log(u7));
+            double rad2 = sqrt(-2.0 * log(u9));
+            double s8, c8;
+            sincos(SUPER_TWO_PI * u8, &s8, &c8);
+            double th_gas = params.ion_thermal;
+            double ur_gas = 0.0, ut_gas = 0.0, uz_gas = 0.0;
+            if (params.spatial_on != 0 && params.gas_drift_r_ptr != nullptr) {
+                ur_gas = params.gas_drift_r_ptr[cell];
+                ut_gas = params.gas_drift_t_ptr[cell];
+                uz_gas = params.gas_drift_z_ptr[cell];
+                if (params.gas_thermal_ptr != nullptr && params.gas_thermal_ptr[cell] > 0.0) {
+                    th_gas = params.gas_thermal_ptr[cell];
+                }
+            }
+            double ivr = ur_gas + th_gas * rad1 * c8;
+            double ivt = ut_gas + th_gas * rad1 * s8;
+            double ivz = uz_gas + th_gas * rad2 * cos(SUPER_TWO_PI * u10);
+
+            // Book neutral or metastable atom sink at the event cell (exact match to mcc_kernel)
+            if (is_stepwise) {
+                if (params.sink_miz_ptr != nullptr) {
+                    atomic_add_i64(&params.sink_miz_ptr[cell], rint_i64(params.sink_unit * w_p));
+                }
+            } else if (params.spatial_on != 0 && params.sink_iz_ptr != nullptr) {
+                atomic_add_i64(&params.sink_iz_ptr[cell], rint_i64(params.sink_unit * w_p));
+            }
+
+            // Append to device birth queue via atomic counter (strictly fail-closed on overflow)
+            if (birth_count != nullptr) {
+                int bidx = atomicAdd(birth_count, 1);
+                if (bidx < params.birth_capacity) {
+                    int e_off = (params.birth_e_count_ptr != nullptr)
+                        ? atomicAdd(params.birth_e_count_ptr, 1)
+                        : bidx;
+                    if (params.birth_e_offset_ptr != nullptr) params.birth_e_offset_ptr[bidx] = e_off;
+                    if (params.birth_charge_state_ptr != nullptr) params.birth_charge_state_ptr[bidx] = 1;
+                    if (params.birth_origin_ptr != nullptr) params.birth_origin_ptr[bidx] = is_stepwise ? 1 : 0;
+                    if (birth_r != nullptr) birth_r[bidx] = r_new;
+                    if (birth_z != nullptr) birth_z[bidx] = z_new;
+                    if (birth_e_vr != nullptr) birth_e_vr[bidx] = svr;
+                    if (birth_e_vt != nullptr) birth_e_vt[bidx] = svt;
+                    if (birth_e_vz != nullptr) birth_e_vz[bidx] = svz;
+                    if (birth_i_vr != nullptr) birth_i_vr[bidx] = ivr;
+                    if (birth_i_vt != nullptr) birth_i_vt[bidx] = ivt;
+                    if (birth_i_vz != nullptr) birth_i_vz[bidx] = ivz;
+                    if (birth_weight != nullptr) birth_weight[bidx] = w_p;
+                } else {
+                    if (birth_overflow != nullptr) {
+                        atomicAdd(birth_overflow, 1);
+                    }
+                    out_bovf = 1.0;
+                }
+            }
+
+            out_ion = 1.0;
+            if (is_stepwise) {
+                out_meta_step = 1.0;
+            }
+            if (params.has_plume != 0 && z_new >= params.z_exit) {
+                out_ion_plume = w_p;
+            }
+            out_inel_j = thr_iz * SUPER_EV_J * w_p;
+            out_dpz_coll += mass_weight * (vz_new - vz_pre);
+        }
+    } else {
+        out_null = 1.0;
+    }
+}
+
+// Shared FP64 direct multi-ionization handler: e + Xe -> 3e + Xe2+ and e + Xe -> 4e + Xe3+.
+__device__ __forceinline__ void apply_direct_multispecies_f64(
+    const SuperParticleParams& params,
+    uint32_t pid_u,
+    uint32_t key0,
+    uint32_t key1,
+    const Philox4& r_mi0,
+    int in_c,
+    int jn_c,
+    int dep_base,
+    double dep_w00,
+    double dep_w10,
+    double dep_w01,
+    double dep_w11,
+    double r_new,
+    double z_new,
+    double w_p,
+    double mass_weight,
+    double& vr_new,
+    double& vt_new,
+    double& vz_new,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double& out_bovf,
+    double& out_mi_d2,
+    double& out_mi_d3,
+    double& out_mi_e_born,
+    double& out_mi_i_born,
+    double& out_mi_inel_ev,
+    double& out_mi_dpz_coll
+) {
+    double speed2_m = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new;
+    double speed_m = sqrt(speed2_m);
+    double energy_ev = 0.5 * params.mass * speed2_m / SUPER_EV_J;
+    double min_th = (params.mi_include_d2 != 0) ? params.mi_th_d2 : params.mi_th_d3;
+    if (energy_ev < min_th) {
+        return;
+    }
+
+    int cell = in_c * params.nz + jn_c;
+    double n_n = sample_neutral_density_f64(params, in_c, jn_c, dep_base, dep_w00, dep_w10, dep_w01, dep_w11);
+
+    double nu2 = 0.0;
+    if (params.mi_include_d2 != 0 && energy_ev >= params.mi_th_d2) {
+        nu2 = n_n * sigma_lookup_f64(
+            params.mi_table_ptr, params.mi_points, 0.0, params.mi_step_ev, params.mi_max_ev, 0, energy_ev, 0
+        ) * speed_m;
+    }
+    double nu3 = 0.0;
+    if (params.mi_include_d3 != 0 && energy_ev >= params.mi_th_d3) {
+        nu3 = n_n * sigma_lookup_f64(
+            params.mi_table_ptr, params.mi_points, 0.0, params.mi_step_ev, params.mi_max_ev, 0, energy_ev, 1
+        ) * speed_m;
+    }
+
+    double sel = u32_to_unit_f64(r_mi0.v[1]) * params.mi_nu_max;
+    int q_born = 0;
+    double th_mi = 0.0;
+    if (sel < nu2) {
+        q_born = 2;
+        th_mi = params.mi_th_d2;
+    } else if (sel < nu2 + nu3) {
+        q_born = 3;
+        th_mi = params.mi_th_d3;
+    } else {
+        return;
+    }
+
+    Philox4 r_mi1 = philox4x32_10(pid_u, 6u, 0u, 0u, key0, key1);
+    Philox4 r_mi2 = philox4x32_10(pid_u, 7u, 0u, 0u, key0, key1);
+    Philox4 r_mi3 = philox4x32_10(pid_u, 8u, 0u, 0u, key0, key1);
+    Philox4 r_mi4 = philox4x32_10(pid_u, 9u, 0u, 0u, key0, key1);
+
+    // Partition remaining kinetic energy across primary + q_born secondary electrons (matches warp_multispecies.py)
+    double avail = fmax(energy_ev - th_mi, 0.0);
+    double e_rem = avail;
+    double e_s1 = u32_to_unit_f64(r_mi0.v[2]) * e_rem * 0.5;
+    e_rem = fmax(e_rem - e_s1, 0.0);
+    double e_s2 = u32_to_unit_f64(r_mi0.v[3]) * e_rem * 0.5;
+    e_rem = fmax(e_rem - e_s2, 0.0);
+    double e_s3 = 0.0;
+    if (q_born == 3) {
+        e_s3 = u32_to_unit_f64(r_mi1.v[0]) * e_rem * 0.5;
+        e_rem = fmax(e_rem - e_s3, 0.0);
+    }
+    double e_prim = e_rem;
+
+    double vz_pre = vz_new;
+    double pvr, pvt, pvz;
+    isotropic_scatter_f64(
+        sqrt(2.0 * e_prim * SUPER_EV_J / params.mass),
+        u32_to_unit_f64(r_mi1.v[1]), u32_to_unit_f64(r_mi1.v[2]),
+        pvr, pvt, pvz
+    );
+    vr_new = pvr;
+    vt_new = pvt;
+    vz_new = pvz;
+
+    double s1r, s1t, s1z;
+    isotropic_scatter_f64(
+        sqrt(2.0 * e_s1 * SUPER_EV_J / params.mass),
+        u32_to_unit_f64(r_mi1.v[3]), u32_to_unit_f64(r_mi2.v[0]),
+        s1r, s1t, s1z
+    );
+    double s2r, s2t, s2z;
+    isotropic_scatter_f64(
+        sqrt(2.0 * e_s2 * SUPER_EV_J / params.mass),
+        u32_to_unit_f64(r_mi2.v[1]), u32_to_unit_f64(r_mi2.v[2]),
+        s2r, s2t, s2z
+    );
+    double s3r = 0.0, s3t = 0.0, s3z = 0.0;
+    if (q_born == 3) {
+        isotropic_scatter_f64(
+            sqrt(2.0 * e_s3 * SUPER_EV_J / params.mass),
+            u32_to_unit_f64(r_mi2.v[3]), u32_to_unit_f64(r_mi3.v[0]),
+            s3r, s3t, s3z
+        );
+    }
+
+    // Thermal born Xe^{q+} ion (Box-Muller, local gas moments if spatial_on)
+    double u7 = fmax(u32_to_unit_f64(r_mi4.v[0]), 1.0e-30);
+    double u8 = u32_to_unit_f64(r_mi4.v[1]);
+    double u9 = fmax(u32_to_unit_f64(r_mi4.v[2]), 1.0e-30);
+    double u10 = u32_to_unit_f64(r_mi4.v[3]);
+    double rad1 = sqrt(-2.0 * log(u7));
+    double rad2 = sqrt(-2.0 * log(u9));
+    double s8, c8;
+    sincos(SUPER_TWO_PI * u8, &s8, &c8);
+    double th_gas = params.mi_ion_thermal > 0.0 ? params.mi_ion_thermal : params.ion_thermal;
+    double ur_gas = 0.0, ut_gas = 0.0, uz_gas = 0.0;
+    if (params.spatial_on != 0 && params.gas_drift_r_ptr != nullptr) {
+        ur_gas = params.gas_drift_r_ptr[cell];
+        ut_gas = params.gas_drift_t_ptr[cell];
+        uz_gas = params.gas_drift_z_ptr[cell];
+        if (params.gas_thermal_ptr != nullptr && params.gas_thermal_ptr[cell] > 0.0) {
+            th_gas = params.gas_thermal_ptr[cell];
+        }
+    }
+    double ivr = ur_gas + th_gas * rad1 * c8;
+    double ivt = ut_gas + th_gas * rad1 * s8;
+    double ivz = uz_gas + th_gas * rad2 * cos(SUPER_TWO_PI * u10);
+
+    if (birth_count != nullptr) {
+        int bidx = atomicAdd(birth_count, 1);
+        if (bidx < params.birth_capacity) {
+            int e_off = (params.birth_e_count_ptr != nullptr)
+                ? atomicAdd(params.birth_e_count_ptr, q_born)
+                : bidx;
+            if (params.birth_e_offset_ptr != nullptr) params.birth_e_offset_ptr[bidx] = e_off;
+            if (params.birth_charge_state_ptr != nullptr) params.birth_charge_state_ptr[bidx] = q_born;
+            if (params.birth_origin_ptr != nullptr) params.birth_origin_ptr[bidx] = q_born;
+            if (birth_r != nullptr) birth_r[bidx] = r_new;
+            if (birth_z != nullptr) birth_z[bidx] = z_new;
+            if (birth_e_vr != nullptr) birth_e_vr[bidx] = s1r;
+            if (birth_e_vt != nullptr) birth_e_vt[bidx] = s1t;
+            if (birth_e_vz != nullptr) birth_e_vz[bidx] = s1z;
+            if (params.birth_e2_vr_ptr != nullptr) params.birth_e2_vr_ptr[bidx] = s2r;
+            if (params.birth_e2_vt_ptr != nullptr) params.birth_e2_vt_ptr[bidx] = s2t;
+            if (params.birth_e2_vz_ptr != nullptr) params.birth_e2_vz_ptr[bidx] = s2z;
+            if (q_born == 3) {
+                if (params.birth_e3_vr_ptr != nullptr) params.birth_e3_vr_ptr[bidx] = s3r;
+                if (params.birth_e3_vt_ptr != nullptr) params.birth_e3_vt_ptr[bidx] = s3t;
+                if (params.birth_e3_vz_ptr != nullptr) params.birth_e3_vz_ptr[bidx] = s3z;
+            }
+            if (birth_i_vr != nullptr) birth_i_vr[bidx] = ivr;
+            if (birth_i_vt != nullptr) birth_i_vt[bidx] = ivt;
+            if (birth_i_vz != nullptr) birth_i_vz[bidx] = ivz;
+            if (birth_weight != nullptr) birth_weight[bidx] = w_p;
+        } else {
+            if (birth_overflow != nullptr) {
+                atomicAdd(birth_overflow, 1);
+            }
+            out_bovf += 1.0;
+        }
+    }
+
+    if (q_born == 2) {
+        out_mi_d2 = 1.0;
+    } else {
+        out_mi_d3 = 1.0;
+    }
+    out_mi_e_born = static_cast<double>(q_born);
+    out_mi_i_born = 1.0;
+    out_mi_inel_ev = th_mi * w_p;
+    out_mi_dpz_coll = mass_weight * (vz_new - vz_pre);
+}
 
 template <int SHAPE_ORDER, bool FP32_FAST = false>
 __device__ __forceinline__ bool super_step_single_electron(
@@ -990,183 +1578,48 @@ __device__ __forceinline__ bool super_step_single_electron(
     }
 
     // -----------------------------------------------------------------------
-    // (e) In-register MCC null-collision check against spatially varying n_neutral(r, z)
+    // (e) In-register MCC + Xe(6s) metastable stepwise/superelastic null-collision check
     // -----------------------------------------------------------------------
     if (params.mcc_enabled != 0 && params.mcc_prob > 0.0 && params.nu_max > 0.0) {
         Philox4 r_mcc0 = philox4x32_10(pid_u, 2u, 0u, 0u, key0, key1);
         double u0 = u32_to_unit_f64(r_mcc0.v[0]);
         if (u0 < params.mcc_prob) {
             st.mcc_cand = 1.0;
-            double speed2_c = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new;
-            double speed = sqrt(speed2_c);
-            double energy_ev = 0.5 * params.mass * speed2_c / SUPER_EV_J;
+            apply_mcc_and_metastables_f64(
+                params, pid_u, key0, key1, r_mcc0,
+                in_c, jn_c, dep_base, dep_w00, dep_w10, dep_w01, dep_w11,
+                r_new, z_new, w_p, mass_weight,
+                vr_new, vt_new, vz_new,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                st.mcc_el, st.mcc_exc, st.mcc_ion, st.mcc_null,
+                st.mcc_inel_j, st.birth_ovf, st.dpz_coll,
+                st.meta_stepwise, st.meta_superelastic, st.ion_plume
+            );
+        }
+    }
 
-            // Sample spatially varying neutral density n_neutral(r, z)
-            double n_n = params.n_neutral_scalar;
-            if (params.n_neutral_ptr != nullptr) {
-                if (params.neutral_layout == 1) {
-                    n_n = params.n_neutral_ptr[in_c * nz + jn_c];
-                } else if (params.neutral_layout == 2) {
-                    int bn10 = dep_base + stride;
-                    n_n = dep_w00 * params.n_neutral_ptr[dep_base]
-                        + dep_w10 * params.n_neutral_ptr[bn10]
-                        + dep_w01 * params.n_neutral_ptr[dep_base + 1]
-                        + dep_w11 * params.n_neutral_ptr[bn10 + 1];
-                }
-            }
-            if (params.neutral_scale_ptr != nullptr) {
-                n_n *= params.neutral_scale_ptr[0];
-            }
-
-            const int n_bins = params.n_energy_bins;
-            const int n_exc = params.n_exc > 0 ? params.n_exc : 1;
-            double nu_el = n_n * sigma_lookup_f64(
-                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 0
-            ) * speed;
-
-            double nu_exc = 0.0;
-            for (int k = 0; k < n_exc; ++k) {
-                double thr_k = (params.exc_thresholds_ptr != nullptr)
-                    ? params.exc_thresholds_ptr[k]
-                    : params.threshold_exc;
-                if (energy_ev >= thr_k) {
-                    nu_exc += n_n * sigma_lookup_f64(
-                        params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
-                    ) * speed;
-                }
-            }
-
-            double nu_ion = 0.0;
-            if (energy_ev >= params.threshold_ion) {
-                nu_ion = n_n * sigma_lookup_f64(
-                    params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + n_exc
-                ) * speed;
-            }
-
-            double selector = u32_to_unit_f64(r_mcc0.v[1]) * params.nu_max;
-            double u2 = u32_to_unit_f64(r_mcc0.v[2]);
-            double u3 = u32_to_unit_f64(r_mcc0.v[3]);
-            double c1 = nu_el;
-            double c2 = c1 + nu_exc;
-            double c3 = c2 + nu_ion;
-            double vz_pre = vz_new;
-
-            if (selector < c1) {
-                // Elastic isotropic scatter (speed preserved)
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(speed, u2, u3, or_, ot_, oz_);
-                vr_new = or_;
-                vt_new = ot_;
-                vz_new = oz_;
-                st.mcc_el = 1.0;
-                st.dpz_coll += mass_weight * (vz_new - vz_pre);
-            } else if (selector < c2) {
-                // Excitation (pick level across 1..n_exc levels and record per-level tally)
-                int level = 0;
-                if (n_exc > 1) {
-                    double acc = c1;
-                    int chosen = -1;
-                    int last_active = 0;
-                    for (int k = 0; k < n_exc; ++k) {
-                        double thr_k = (params.exc_thresholds_ptr != nullptr)
-                            ? params.exc_thresholds_ptr[k]
-                            : params.threshold_exc;
-                        double nuk = 0.0;
-                        if (energy_ev >= thr_k) {
-                            nuk = n_n * sigma_lookup_f64(
-                                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
-                            ) * speed;
-                        }
-                        if (nuk > 0.0) {
-                            last_active = k;
-                        }
-                        acc += nuk;
-                        if (chosen < 0 && selector < acc) {
-                            chosen = k;
-                        }
-                    }
-                    level = (chosen < 0) ? last_active : chosen;
-                }
-                if (stats != nullptr && level >= 0 && level < SUPER_MAX_EXC_LEVELS) {
-                    atomicAdd(&stats[SUPER_STAT_EXC_LEVELS + level], 1.0);
-                }
-                double thr = (params.exc_thresholds_ptr != nullptr)
-                    ? params.exc_thresholds_ptr[level]
-                    : params.threshold_exc;
-                double rem = fmax(energy_ev - thr, 0.0);
-                double new_speed = sqrt(2.0 * rem * SUPER_EV_J / params.mass);
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(new_speed, u2, u3, or_, ot_, oz_);
-                vr_new = or_;
-                vt_new = ot_;
-                vz_new = oz_;
-                st.mcc_exc = 1.0;
-                st.mcc_inel_j = thr * SUPER_EV_J * w_p;
-                st.dpz_coll += mass_weight * (vz_new - vz_pre);
-            } else if (selector < c3) {
-                // Ionization: Vahedi-Surendra energy split + newborn ion & secondary electron queued
-                Philox4 r_ion1 = philox4x32_10(pid_u, 3u, 0u, 0u, key0, key1);
-                Philox4 r_ion2 = philox4x32_10(pid_u, 4u, 0u, 0u, key0, key1);
-
-                double avail = fmax(energy_ev - params.threshold_ion, 0.0);
-                double u4 = u32_to_unit_f64(r_ion1.v[0]);
-                double b_ev = params.vahedi_b_ev;
-                double e_sec = clamp_d(b_ev * tan(u4 * atan(avail / (2.0 * b_ev))), 0.0, avail);
-                double e_pri = avail - e_sec;
-
-                double pri_speed = sqrt(2.0 * e_pri * SUPER_EV_J / params.mass);
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(pri_speed, u2, u3, or_, ot_, oz_);
-                vr_new = or_;
-                vt_new = ot_;
-                vz_new = oz_;
-
-                double sec_speed = sqrt(2.0 * e_sec * SUPER_EV_J / params.mass);
-                double u5 = u32_to_unit_f64(r_ion1.v[1]);
-                double u6 = u32_to_unit_f64(r_ion1.v[2]);
-                double svr, svt, svz;
-                isotropic_scatter_f64(sec_speed, u5, u6, svr, svt, svz);
-
-                // Newborn ion Maxwellian via Box-Muller
-                double u7 = fmax(u32_to_unit_f64(r_ion2.v[0]), 1.0e-30);
-                double u8 = u32_to_unit_f64(r_ion2.v[1]);
-                double u9 = fmax(u32_to_unit_f64(r_ion2.v[2]), 1.0e-30);
-                double u10 = u32_to_unit_f64(r_ion2.v[3]);
-                double rad1 = sqrt(-2.0 * log(u7));
-                double rad2 = sqrt(-2.0 * log(u9));
-                double s8, c8;
-                sincos(SUPER_TWO_PI * u8, &s8, &c8);
-                double ivr = params.ion_thermal * rad1 * c8;
-                double ivt = params.ion_thermal * rad1 * s8;
-                double ivz = params.ion_thermal * rad2 * cos(SUPER_TWO_PI * u10);
-
-                // Append to device birth queue via atomic counter (strictly fail-closed on overflow)
-                if (birth_count != nullptr) {
-                    int bidx = atomicAdd(birth_count, 1);
-                    if (bidx < params.birth_capacity) {
-                        if (birth_r != nullptr) birth_r[bidx] = r_new;
-                        if (birth_z != nullptr) birth_z[bidx] = z_new;
-                        if (birth_e_vr != nullptr) birth_e_vr[bidx] = svr;
-                        if (birth_e_vt != nullptr) birth_e_vt[bidx] = svt;
-                        if (birth_e_vz != nullptr) birth_e_vz[bidx] = svz;
-                        if (birth_i_vr != nullptr) birth_i_vr[bidx] = ivr;
-                        if (birth_i_vt != nullptr) birth_i_vt[bidx] = ivt;
-                        if (birth_i_vz != nullptr) birth_i_vz[bidx] = ivz;
-                        if (birth_weight != nullptr) birth_weight[bidx] = w_p;
-                    } else {
-                        if (birth_overflow != nullptr) {
-                            atomicAdd(birth_overflow, 1);
-                        }
-                        st.birth_ovf = 1.0;
-                    }
-                }
-
-                st.mcc_ion = 1.0;
-                st.mcc_inel_j = params.threshold_ion * SUPER_EV_J * w_p;
-                st.dpz_coll += mass_weight * (vz_new - vz_pre);
-            } else {
-                st.mcc_null = 1.0;
-            }
+    // -----------------------------------------------------------------------
+    // (e2) In-register direct multi-ionization: e + Xe -> 3e + Xe2+ / 4e + Xe3+
+    // -----------------------------------------------------------------------
+    if (params.mi_direct_enabled != 0 && params.mi_prob > 0.0 && params.mi_nu_max > 0.0 && params.mi_table_ptr != nullptr) {
+        Philox4 r_mi0 = philox4x32_10(pid_u, 5u, 0u, 0u, key0, key1);
+        double u0 = u32_to_unit_f64(r_mi0.v[0]);
+        if (u0 < params.mi_prob) {
+            apply_direct_multispecies_f64(
+                params, pid_u, key0, key1, r_mi0,
+                in_c, jn_c, dep_base, dep_w00, dep_w10, dep_w01, dep_w11,
+                r_new, z_new, w_p, mass_weight,
+                vr_new, vt_new, vz_new,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                st.birth_ovf,
+                st.mi_d2, st.mi_d3, st.mi_e_born, st.mi_i_born,
+                st.mi_inel_ev, st.mi_dpz_coll
+            );
         }
     }
 
@@ -1195,6 +1648,15 @@ __device__ __forceinline__ void flush_warp_stats(const ParticleStepStats& st, do
     double w_bovf = warp_reduce_sum_f64(st.birth_ovf);
     double w_wovf = warp_reduce_sum_f64(st.wall_ovf);
     double w_surv = warp_reduce_sum_f64(st.survived);
+    double w_mstep = warp_reduce_sum_f64(st.meta_stepwise);
+    double w_msuper = warp_reduce_sum_f64(st.meta_superelastic);
+    double w_plume = warp_reduce_sum_f64(st.ion_plume);
+    double w_mi_d2 = warp_reduce_sum_f64(st.mi_d2);
+    double w_mi_d3 = warp_reduce_sum_f64(st.mi_d3);
+    double w_mi_eb = warp_reduce_sum_f64(st.mi_e_born);
+    double w_mi_ib = warp_reduce_sum_f64(st.mi_i_born);
+    double w_mi_ie = warp_reduce_sum_f64(st.mi_inel_ev);
+    double w_mi_pz = warp_reduce_sum_f64(st.mi_dpz_coll);
 
     if (lane == 0) {
         if (w_work != 0.0) atomicAdd(&stats[SUPER_STAT_WORK], w_work);
@@ -1211,6 +1673,15 @@ __device__ __forceinline__ void flush_warp_stats(const ParticleStepStats& st, do
         if (w_bovf != 0.0) atomicAdd(&stats[SUPER_STAT_BIRTH_OVERFLOW], w_bovf);
         if (w_wovf != 0.0) atomicAdd(&stats[SUPER_STAT_WALL_OVERFLOW], w_wovf);
         if (w_surv != 0.0) atomicAdd(&stats[SUPER_STAT_SURVIVING], w_surv);
+        if (w_mstep != 0.0) atomicAdd(&stats[SUPER_STAT_META_STEPWISE], w_mstep);
+        if (w_msuper != 0.0) atomicAdd(&stats[SUPER_STAT_META_SUPERELASTIC], w_msuper);
+        if (w_plume != 0.0) atomicAdd(&stats[SUPER_STAT_ION_PLUME], w_plume);
+        if (w_mi_d2 != 0.0) atomicAdd(&stats[SUPER_STAT_MI_DIRECT_XE2], w_mi_d2);
+        if (w_mi_d3 != 0.0) atomicAdd(&stats[SUPER_STAT_MI_DIRECT_XE3], w_mi_d3);
+        if (w_mi_eb != 0.0) atomicAdd(&stats[SUPER_STAT_MI_E_BORN], w_mi_eb);
+        if (w_mi_ib != 0.0) atomicAdd(&stats[SUPER_STAT_MI_I_BORN], w_mi_ib);
+        if (w_mi_ie != 0.0) atomicAdd(&stats[SUPER_STAT_MI_INELASTIC_EV], w_mi_ie);
+        if (w_mi_pz != 0.0) atomicAdd(&stats[SUPER_STAT_MI_PZ_COLL], w_mi_pz);
     }
 }
 
@@ -1235,7 +1706,42 @@ struct ParticleStepStatsF32 {
     float birth_ovf;
     float wall_ovf;
     float survived;
+    float meta_stepwise;
+    float meta_superelastic;
+    float ion_plume;
+    float mi_d2;
+    float mi_d3;
+    float mi_e_born;
+    float mi_i_born;
+    float mi_inel_ev;
+    float mi_dpz_coll;
 };
+
+__device__ __forceinline__ void accum_step_stats(ParticleStepStatsF32& dst, const ParticleStepStatsF32& src) {
+    dst.work += src.work;
+    if (src.speed2 > dst.speed2) dst.speed2 = src.speed2;
+    dst.dpz_push += src.dpz_push;
+    dst.dpz_coll += src.dpz_coll;
+    dst.bohm_hit += src.bohm_hit;
+    dst.mcc_cand += src.mcc_cand;
+    dst.mcc_el += src.mcc_el;
+    dst.mcc_exc += src.mcc_exc;
+    dst.mcc_ion += src.mcc_ion;
+    dst.mcc_null += src.mcc_null;
+    dst.mcc_inel_j += src.mcc_inel_j;
+    dst.birth_ovf += src.birth_ovf;
+    dst.wall_ovf += src.wall_ovf;
+    dst.survived += src.survived;
+    dst.meta_stepwise += src.meta_stepwise;
+    dst.meta_superelastic += src.meta_superelastic;
+    dst.ion_plume += src.ion_plume;
+    dst.mi_d2 += src.mi_d2;
+    dst.mi_d3 += src.mi_d3;
+    dst.mi_e_born += src.mi_e_born;
+    dst.mi_i_born += src.mi_i_born;
+    dst.mi_inel_ev += src.mi_inel_ev;
+    dst.mi_dpz_coll += src.mi_dpz_coll;
+}
 
 __device__ __forceinline__ void flush_warp_stats_f32(const ParticleStepStatsF32& s, double* __restrict__ stats) {
     ParticleStepStats d;
@@ -1253,6 +1759,15 @@ __device__ __forceinline__ void flush_warp_stats_f32(const ParticleStepStatsF32&
     d.birth_ovf = static_cast<double>(s.birth_ovf);
     d.wall_ovf = static_cast<double>(s.wall_ovf);
     d.survived = static_cast<double>(s.survived);
+    d.meta_stepwise = static_cast<double>(s.meta_stepwise);
+    d.meta_superelastic = static_cast<double>(s.meta_superelastic);
+    d.ion_plume = static_cast<double>(s.ion_plume);
+    d.mi_d2 = static_cast<double>(s.mi_d2);
+    d.mi_d3 = static_cast<double>(s.mi_d3);
+    d.mi_e_born = static_cast<double>(s.mi_e_born);
+    d.mi_i_born = static_cast<double>(s.mi_i_born);
+    d.mi_inel_ev = static_cast<double>(s.mi_inel_ev);
+    d.mi_dpz_coll = static_cast<double>(s.mi_dpz_coll);
     flush_warp_stats(d, stats);
 }
 
@@ -1620,7 +2135,7 @@ __device__ __forceinline__ bool super_step_single_electron_f32(
         }
     }
 
-    // (e) In-register MCC null-collision check
+    // (e) In-register MCC + Xe(6s) metastable stepwise/superelastic null-collision check
     if (params.mcc_enabled != 0 && params.mcc_prob > 0.0 && params.nu_max > 0.0) {
         Philox4 r_mcc0 = philox4x32_10(pid_u, 2u, 0u, 0u, key0, key1);
         double u0 = u32_to_unit_f64(r_mcc0.v[0]);
@@ -1629,169 +2144,77 @@ __device__ __forceinline__ bool super_step_single_electron_f32(
             double vr_d = static_cast<double>(vr_new);
             double vt_d = static_cast<double>(vt_new);
             double vz_d = static_cast<double>(vz_new);
-            double speed2_c = vr_d * vr_d + vt_d * vt_d + vz_d * vz_d;
-            double speed = sqrt(speed2_c);
-            double energy_ev = 0.5 * params.mass * speed2_c / SUPER_EV_J;
+            double w_d = static_cast<double>(w_p);
+            double mass_weight_d = params.mass_weight * w_d;
+            double d_el = 0.0, d_exc = 0.0, d_ion = 0.0, d_null = 0.0;
+            double d_inel = 0.0, d_bovf = 0.0, d_dpz = 0.0;
+            double d_mstep = 0.0, d_msuper = 0.0, d_plume = 0.0;
+            apply_mcc_and_metastables_f64(
+                params, pid_u, key0, key1, r_mcc0,
+                in_c, jn_c, dep_base,
+                static_cast<double>(dep_w00), static_cast<double>(dep_w10),
+                static_cast<double>(dep_w01), static_cast<double>(dep_w11),
+                static_cast<double>(r_new), static_cast<double>(z_new),
+                w_d, mass_weight_d,
+                vr_d, vt_d, vz_d,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                d_el, d_exc, d_ion, d_null,
+                d_inel, d_bovf, d_dpz,
+                d_mstep, d_msuper, d_plume
+            );
+            vr_new = static_cast<float>(vr_d);
+            vt_new = static_cast<float>(vt_d);
+            vz_new = static_cast<float>(vz_d);
+            st.mcc_el = static_cast<float>(d_el);
+            st.mcc_exc = static_cast<float>(d_exc);
+            st.mcc_ion = static_cast<float>(d_ion);
+            st.mcc_null = static_cast<float>(d_null);
+            st.mcc_inel_j = static_cast<float>(d_inel);
+            st.birth_ovf += static_cast<float>(d_bovf);
+            st.dpz_coll += static_cast<float>(d_dpz);
+            st.meta_stepwise = static_cast<float>(d_mstep);
+            st.meta_superelastic = static_cast<float>(d_msuper);
+            st.ion_plume = static_cast<float>(d_plume);
+        }
+    }
 
-            double n_n = params.n_neutral_scalar;
-            if (params.n_neutral_ptr != nullptr) {
-                if (params.neutral_layout == 1) {
-                    n_n = params.n_neutral_ptr[in_c * nz + jn_c];
-                } else if (params.neutral_layout == 2) {
-                    int bn10 = dep_base + stride;
-                    n_n = static_cast<double>(dep_w00) * params.n_neutral_ptr[dep_base]
-                        + static_cast<double>(dep_w10) * params.n_neutral_ptr[bn10]
-                        + static_cast<double>(dep_w01) * params.n_neutral_ptr[dep_base + 1]
-                        + static_cast<double>(dep_w11) * params.n_neutral_ptr[bn10 + 1];
-                }
-            }
-            if (params.neutral_scale_ptr != nullptr) {
-                n_n *= params.neutral_scale_ptr[0];
-            }
-
-            const int n_bins = params.n_energy_bins;
-            const int n_exc = params.n_exc > 0 ? params.n_exc : 1;
-            double nu_el = n_n * sigma_lookup_f64(
-                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 0
-            ) * speed;
-
-            double nu_exc = 0.0;
-            for (int k = 0; k < n_exc; ++k) {
-                double thr_k = (params.exc_thresholds_ptr != nullptr)
-                    ? params.exc_thresholds_ptr[k]
-                    : params.threshold_exc;
-                if (energy_ev >= thr_k) {
-                    nu_exc += n_n * sigma_lookup_f64(
-                        params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
-                    ) * speed;
-                }
-            }
-
-            double nu_ion = 0.0;
-            if (energy_ev >= params.threshold_ion) {
-                nu_ion = n_n * sigma_lookup_f64(
-                    params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + n_exc
-                ) * speed;
-            }
-
-            double selector = u32_to_unit_f64(r_mcc0.v[1]) * params.nu_max;
-            double u2 = u32_to_unit_f64(r_mcc0.v[2]);
-            double u3 = u32_to_unit_f64(r_mcc0.v[3]);
-            double c1 = nu_el;
-            double c2 = c1 + nu_exc;
-            double c3 = c2 + nu_ion;
-            double vz_pre = vz_d;
-            double mass_weight_d = params.mass_weight * static_cast<double>(w_p);
-
-            if (selector < c1) {
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(speed, u2, u3, or_, ot_, oz_);
-                vr_new = static_cast<float>(or_);
-                vt_new = static_cast<float>(ot_);
-                vz_new = static_cast<float>(oz_);
-                st.mcc_el = 1.0f;
-                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
-            } else if (selector < c2) {
-                int level = 0;
-                if (n_exc > 1) {
-                    double acc = c1;
-                    int chosen = -1;
-                    int last_active = 0;
-                    for (int k = 0; k < n_exc; ++k) {
-                        double thr_k = (params.exc_thresholds_ptr != nullptr)
-                            ? params.exc_thresholds_ptr[k]
-                            : params.threshold_exc;
-                        double nuk = 0.0;
-                        if (energy_ev >= thr_k) {
-                            nuk = n_n * sigma_lookup_f64(
-                                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
-                            ) * speed;
-                        }
-                        if (nuk > 0.0) {
-                            last_active = k;
-                        }
-                        acc += nuk;
-                        if (chosen < 0 && selector < acc) {
-                            chosen = k;
-                        }
-                    }
-                    level = (chosen < 0) ? last_active : chosen;
-                }
-                if (stats != nullptr && level >= 0 && level < SUPER_MAX_EXC_LEVELS) {
-                    atomicAdd(&stats[SUPER_STAT_EXC_LEVELS + level], 1.0);
-                }
-                double thr_ev = (params.exc_thresholds_ptr != nullptr)
-                    ? params.exc_thresholds_ptr[level]
-                    : params.threshold_exc;
-                double e_after = fmax(energy_ev - thr_ev, 0.0);
-                double new_speed = sqrt(2.0 * e_after * SUPER_EV_J / params.mass);
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(new_speed, u2, u3, or_, ot_, oz_);
-                vr_new = static_cast<float>(or_);
-                vt_new = static_cast<float>(ot_);
-                vz_new = static_cast<float>(oz_);
-                st.mcc_exc = 1.0f;
-                st.mcc_inel_j = static_cast<float>(thr_ev * SUPER_EV_J * static_cast<double>(w_p));
-                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
-            } else if (selector < c3) {
-                Philox4 r_ion1 = philox4x32_10(pid_u, 3u, 0u, 0u, key0, key1);
-                Philox4 r_ion2 = philox4x32_10(pid_u, 4u, 0u, 0u, key0, key1);
-                double avail = fmax(energy_ev - params.threshold_ion, 0.0);
-                double u4 = u32_to_unit_f64(r_ion1.v[0]);
-                double b_ev = params.vahedi_b_ev;
-                double e_sec = clamp_d(b_ev * tan(u4 * atan(avail / (2.0 * b_ev))), 0.0, avail);
-                double e_pri = avail - e_sec;
-
-                double pri_speed = sqrt(2.0 * e_pri * SUPER_EV_J / params.mass);
-                double or_, ot_, oz_;
-                isotropic_scatter_f64(pri_speed, u2, u3, or_, ot_, oz_);
-                vr_new = static_cast<float>(or_);
-                vt_new = static_cast<float>(ot_);
-                vz_new = static_cast<float>(oz_);
-
-                double sec_speed = sqrt(2.0 * e_sec * SUPER_EV_J / params.mass);
-                double u5 = u32_to_unit_f64(r_ion1.v[1]);
-                double u6 = u32_to_unit_f64(r_ion1.v[2]);
-                double svr, svt, svz;
-                isotropic_scatter_f64(sec_speed, u5, u6, svr, svt, svz);
-
-                double u7 = fmax(u32_to_unit_f64(r_ion2.v[0]), 1.0e-30);
-                double u8 = u32_to_unit_f64(r_ion2.v[1]);
-                double u9 = fmax(u32_to_unit_f64(r_ion2.v[2]), 1.0e-30);
-                double u10 = u32_to_unit_f64(r_ion2.v[3]);
-                double rad1 = sqrt(-2.0 * log(u7));
-                double rad2 = sqrt(-2.0 * log(u9));
-                double s8, c8;
-                sincos(SUPER_TWO_PI * u8, &s8, &c8);
-                double ivr = params.ion_thermal * rad1 * c8;
-                double ivt = params.ion_thermal * rad1 * s8;
-                double ivz = params.ion_thermal * rad2 * cos(SUPER_TWO_PI * u10);
-
-                if (birth_count != nullptr) {
-                    int bidx = atomicAdd(birth_count, 1);
-                    if (bidx < params.birth_capacity) {
-                        if (birth_r != nullptr) birth_r[bidx] = static_cast<double>(r_new);
-                        if (birth_z != nullptr) birth_z[bidx] = static_cast<double>(z_new);
-                        if (birth_e_vr != nullptr) birth_e_vr[bidx] = svr;
-                        if (birth_e_vt != nullptr) birth_e_vt[bidx] = svt;
-                        if (birth_e_vz != nullptr) birth_e_vz[bidx] = svz;
-                        if (birth_i_vr != nullptr) birth_i_vr[bidx] = ivr;
-                        if (birth_i_vt != nullptr) birth_i_vt[bidx] = ivt;
-                        if (birth_i_vz != nullptr) birth_i_vz[bidx] = ivz;
-                        if (birth_weight != nullptr) birth_weight[bidx] = static_cast<double>(w_p);
-                    } else {
-                        if (birth_overflow != nullptr) {
-                            atomicAdd(birth_overflow, 1);
-                        }
-                        st.birth_ovf = 1.0f;
-                    }
-                }
-                st.mcc_ion = 1.0f;
-                st.mcc_inel_j = static_cast<float>(params.threshold_ion * SUPER_EV_J * static_cast<double>(w_p));
-                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
-            } else {
-                st.mcc_null = 1.0f;
-            }
+    // (e2) In-register direct multi-ionization: e + Xe -> 3e + Xe2+ / 4e + Xe3+
+    if (params.mi_direct_enabled != 0 && params.mi_prob > 0.0 && params.mi_nu_max > 0.0 && params.mi_table_ptr != nullptr) {
+        Philox4 r_mi0 = philox4x32_10(pid_u, 5u, 0u, 0u, key0, key1);
+        double u0 = u32_to_unit_f64(r_mi0.v[0]);
+        if (u0 < params.mi_prob) {
+            double vr_d = static_cast<double>(vr_new);
+            double vt_d = static_cast<double>(vt_new);
+            double vz_d = static_cast<double>(vz_new);
+            double w_d = static_cast<double>(w_p);
+            double mass_weight_d = params.mass_weight * w_d;
+            double d_bovf = 0.0, d_d2 = 0.0, d_d3 = 0.0, d_eb = 0.0, d_ib = 0.0, d_ie = 0.0, d_dpz = 0.0;
+            apply_direct_multispecies_f64(
+                params, pid_u, key0, key1, r_mi0,
+                in_c, jn_c, dep_base,
+                static_cast<double>(dep_w00), static_cast<double>(dep_w10),
+                static_cast<double>(dep_w01), static_cast<double>(dep_w11),
+                static_cast<double>(r_new), static_cast<double>(z_new),
+                w_d, mass_weight_d,
+                vr_d, vt_d, vz_d,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                d_bovf, d_d2, d_d3, d_eb, d_ib, d_ie, d_dpz
+            );
+            vr_new = static_cast<float>(vr_d);
+            vt_new = static_cast<float>(vt_d);
+            vz_new = static_cast<float>(vz_d);
+            st.birth_ovf += static_cast<float>(d_bovf);
+            st.mi_d2 = static_cast<float>(d_d2);
+            st.mi_d3 = static_cast<float>(d_d3);
+            st.mi_e_born = static_cast<float>(d_eb);
+            st.mi_i_born = static_cast<float>(d_ib);
+            st.mi_inel_ev = static_cast<float>(d_ie);
+            st.mi_dpz_coll = static_cast<float>(d_dpz);
         }
     }
 
@@ -1846,7 +2269,7 @@ __device__ __forceinline__ void super_electron_step_cic_f32_impl(
         (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
     );
 
-    ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ParticleStepStatsF32 st = {};
     bool survived = false;
     int dep_base = -1;
     int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
@@ -2000,7 +2423,7 @@ __device__ __forceinline__ void super_electron_step_tsc_f32_impl(
     const float inv_dz_f = static_cast<float>(params.inv_dz);
     const float z_min_f = static_cast<float>(params.z_min);
 
-    ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ParticleStepStatsF32 st = {};
     bool survived = false;
     int cell_key = -1;
     int ir[3] = {0, 0, 0};
@@ -2201,10 +2624,10 @@ __device__ __forceinline__ void super_electron_step_cic_smem_f32_impl(
     const int n_padded = ((n_active + 31) / 32) * 32;
     const int64_t q_tot_unw = static_cast<int64_t>(params.fixed_point_scale);
 
-    ParticleStepStatsF32 acc_st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ParticleStepStatsF32 acc_st = {};
 
     for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ParticleStepStatsF32 st = {};
         bool survived = false;
         int dep_base = -1;
         int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
@@ -2280,20 +2703,7 @@ __device__ __forceinline__ void super_electron_step_cic_smem_f32_impl(
             }
         }
 
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
+        accum_step_stats(acc_st, st);
 
         bool do_dep = survived && use_smem;
         unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
@@ -2392,10 +2802,10 @@ __device__ __forceinline__ void super_electron_step_tsc_smem_f32_impl(
     const float z_min_f = static_cast<float>(params.z_min);
     const int64_t q_tot_unw = static_cast<int64_t>(params.fixed_point_scale);
 
-    ParticleStepStatsF32 acc_st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ParticleStepStatsF32 acc_st = {};
 
     for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ParticleStepStatsF32 st = {};
         bool survived = false;
         int cell_key = -1;
         int ir[3] = {0, 0, 0};
@@ -2503,20 +2913,7 @@ __device__ __forceinline__ void super_electron_step_tsc_smem_f32_impl(
             }
         }
 
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
+        accum_step_stats(acc_st, st);
 
         bool do_dep = survived && use_smem;
         unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
@@ -2608,7 +3005,7 @@ __device__ __forceinline__ void super_electron_step_cic_impl(
         (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
     );
 
-    ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    ParticleStepStats st = {};
 
     bool survived = false;
     int dep_base = -1;
@@ -2755,7 +3152,7 @@ __device__ __forceinline__ void super_electron_step_tsc_impl(
         (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
     );
 
-    ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    ParticleStepStats st = {};
 
     bool survived = false;
     int cell_key = -1;
@@ -2953,10 +3350,10 @@ __device__ __forceinline__ void super_electron_step_cic_smem_impl(
     const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int n_padded = ((n_active + 31) / 32) * 32;
 
-    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    ParticleStepStats acc_st = {};
 
     for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        ParticleStepStats st = {};
         bool survived = false;
         int dep_base = -1;
         int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
@@ -3029,20 +3426,7 @@ __device__ __forceinline__ void super_electron_step_cic_smem_impl(
             }
         }
 
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
+        accum_step_stats(acc_st, st);
 
         bool do_dep = survived && use_smem;
         unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
@@ -3139,10 +3523,10 @@ __device__ __forceinline__ void super_electron_step_tsc_smem_impl(
     const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int n_padded = ((n_active + 31) / 32) * 32;
 
-    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    ParticleStepStats acc_st = {};
 
     for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        ParticleStepStats st = {};
         bool survived = false;
         int cell_key = -1;
         int ir[3] = {0, 0, 0};
@@ -3240,20 +3624,7 @@ __device__ __forceinline__ void super_electron_step_tsc_smem_impl(
             }
         }
 
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
+        accum_step_stats(acc_st, st);
 
         bool do_dep = survived && use_smem;
         unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
@@ -3311,6 +3682,14 @@ __device__ __forceinline__ void super_commit_births_impl(
     const double* __restrict__ birth_i_vt,
     const double* __restrict__ birth_i_vz,
     const double* __restrict__ birth_weight,
+    const int32_t* __restrict__ birth_e_offset,
+    const int32_t* __restrict__ birth_charge_state,
+    const double* __restrict__ birth_e2_vr,
+    const double* __restrict__ birth_e2_vt,
+    const double* __restrict__ birth_e2_vz,
+    const double* __restrict__ birth_e3_vr,
+    const double* __restrict__ birth_e3_vt,
+    const double* __restrict__ birth_e3_vz,
     ElectronSoaT* __restrict__ e_r,
     ElectronSoaT* __restrict__ e_z,
     ElectronSoaT* __restrict__ e_vr,
@@ -3318,6 +3697,7 @@ __device__ __forceinline__ void super_commit_births_impl(
     ElectronSoaT* __restrict__ e_vz,
     int32_t* __restrict__ e_alive,
     double* __restrict__ e_weight,
+    int32_t* __restrict__ e_charge,
     double* __restrict__ i_r,
     double* __restrict__ i_z,
     double* __restrict__ i_vr,
@@ -3325,6 +3705,7 @@ __device__ __forceinline__ void super_commit_births_impl(
     double* __restrict__ i_vz,
     int32_t* __restrict__ i_alive,
     double* __restrict__ i_weight,
+    int32_t* __restrict__ i_charge,
     int32_t* __restrict__ species_overflow
 ) {
     int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -3333,9 +3714,11 @@ __device__ __forceinline__ void super_commit_births_impl(
     if (k >= n_queued) {
         return;
     }
-    int de = slots[0] + k;
+    int q = (birth_charge_state != nullptr && birth_charge_state[k] >= 1) ? birth_charge_state[k] : 1;
+    int e_off = (birth_e_offset != nullptr) ? birth_e_offset[k] : k;
+    int de0 = slots[0] + e_off;
     int di = slots[1] + k;
-    if (de >= e_capacity || di >= i_capacity) {
+    if (de0 + q > e_capacity || di >= i_capacity) {
         if (species_overflow != nullptr) {
             atomicAdd(species_overflow, 1);
         }
@@ -3345,14 +3728,41 @@ __device__ __forceinline__ void super_commit_births_impl(
     double zp = birth_z[k];
     double wp_v = (birth_weight != nullptr) ? birth_weight[k] : 1.0;
 
-    e_r[de] = static_cast<ElectronSoaT>(rp);
-    e_z[de] = static_cast<ElectronSoaT>(zp);
-    e_vr[de] = static_cast<ElectronSoaT>(birth_e_vr[k]);
-    e_vt[de] = static_cast<ElectronSoaT>(birth_e_vt[k]);
-    e_vz[de] = static_cast<ElectronSoaT>(birth_e_vz[k]);
-    e_alive[de] = 1;
-    if (e_weight != nullptr) e_weight[de] = wp_v;
+    // Secondary electron #1
+    e_r[de0] = static_cast<ElectronSoaT>(rp);
+    e_z[de0] = static_cast<ElectronSoaT>(zp);
+    e_vr[de0] = static_cast<ElectronSoaT>(birth_e_vr[k]);
+    e_vt[de0] = static_cast<ElectronSoaT>(birth_e_vt[k]);
+    e_vz[de0] = static_cast<ElectronSoaT>(birth_e_vz[k]);
+    e_alive[de0] = 1;
+    if (e_weight != nullptr) e_weight[de0] = wp_v;
+    if (e_charge != nullptr) e_charge[de0] = 1;
 
+    // Secondary electron #2 (direct double/triple ionization: Xe2+, Xe3+)
+    if (q >= 2 && birth_e2_vr != nullptr) {
+        e_r[de0 + 1] = static_cast<ElectronSoaT>(rp);
+        e_z[de0 + 1] = static_cast<ElectronSoaT>(zp);
+        e_vr[de0 + 1] = static_cast<ElectronSoaT>(birth_e2_vr[k]);
+        e_vt[de0 + 1] = static_cast<ElectronSoaT>(birth_e2_vt[k]);
+        e_vz[de0 + 1] = static_cast<ElectronSoaT>(birth_e2_vz[k]);
+        e_alive[de0 + 1] = 1;
+        if (e_weight != nullptr) e_weight[de0 + 1] = wp_v;
+        if (e_charge != nullptr) e_charge[de0 + 1] = 1;
+    }
+
+    // Secondary electron #3 (direct triple ionization: Xe3+)
+    if (q >= 3 && birth_e3_vr != nullptr) {
+        e_r[de0 + 2] = static_cast<ElectronSoaT>(rp);
+        e_z[de0 + 2] = static_cast<ElectronSoaT>(zp);
+        e_vr[de0 + 2] = static_cast<ElectronSoaT>(birth_e3_vr[k]);
+        e_vt[de0 + 2] = static_cast<ElectronSoaT>(birth_e3_vt[k]);
+        e_vz[de0 + 2] = static_cast<ElectronSoaT>(birth_e3_vz[k]);
+        e_alive[de0 + 2] = 1;
+        if (e_weight != nullptr) e_weight[de0 + 2] = wp_v;
+        if (e_charge != nullptr) e_charge[de0 + 2] = 1;
+    }
+
+    // Born xenon ion (charge_state = 1, 2, or 3)
     i_r[di] = rp;
     i_z[di] = zp;
     i_vr[di] = birth_i_vr[k];
@@ -3360,6 +3770,7 @@ __device__ __forceinline__ void super_commit_births_impl(
     i_vz[di] = birth_i_vz[k];
     i_alive[di] = 1;
     if (i_weight != nullptr) i_weight[di] = wp_v;
+    if (i_charge != nullptr) i_charge[di] = q;
 }
 
 extern "C" {
@@ -3805,7 +4216,7 @@ __global__ void super_electron_step_tsc_smem_fp32_soa_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: Commit MCC birth queue into electron & ion SoA pools (fail-closed)
+// Kernel 4: Commit MCC + direct multi-species birth queue into electron & ion SoA pools (fail-closed)
 // ---------------------------------------------------------------------------
 __global__ void super_commit_births_kernel(
     const int32_t* __restrict__ birth_count,
@@ -3822,6 +4233,14 @@ __global__ void super_commit_births_kernel(
     const double* __restrict__ birth_i_vt,
     const double* __restrict__ birth_i_vz,
     const double* __restrict__ birth_weight,
+    const int32_t* __restrict__ birth_e_offset,
+    const int32_t* __restrict__ birth_charge_state,
+    const double* __restrict__ birth_e2_vr,
+    const double* __restrict__ birth_e2_vt,
+    const double* __restrict__ birth_e2_vz,
+    const double* __restrict__ birth_e3_vr,
+    const double* __restrict__ birth_e3_vt,
+    const double* __restrict__ birth_e3_vz,
     double* __restrict__ e_r,
     double* __restrict__ e_z,
     double* __restrict__ e_vr,
@@ -3829,6 +4248,7 @@ __global__ void super_commit_births_kernel(
     double* __restrict__ e_vz,
     int32_t* __restrict__ e_alive,
     double* __restrict__ e_weight,
+    int32_t* __restrict__ e_charge,
     double* __restrict__ i_r,
     double* __restrict__ i_z,
     double* __restrict__ i_vr,
@@ -3836,19 +4256,23 @@ __global__ void super_commit_births_kernel(
     double* __restrict__ i_vz,
     int32_t* __restrict__ i_alive,
     double* __restrict__ i_weight,
+    int32_t* __restrict__ i_charge,
     int32_t* __restrict__ species_overflow
 ) {
     super_commit_births_impl<double>(
         birth_count, birth_capacity, slots, e_capacity, i_capacity,
         birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
         birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
-        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight,
-        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight,
+        birth_e_offset, birth_charge_state,
+        birth_e2_vr, birth_e2_vt, birth_e2_vz,
+        birth_e3_vr, birth_e3_vt, birth_e3_vz,
+        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight, e_charge,
+        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight, i_charge,
         species_overflow
     );
 }
 
-// Kernel 4B: Commit MCC birth queue into FP32 electron SoA & FP64 ion SoA pools
+// Kernel 4B: Commit MCC + direct multi-species birth queue into FP32 electron SoA & FP64 ion SoA pools
 __global__ void super_commit_births_fp32_e_kernel(
     const int32_t* __restrict__ birth_count,
     int32_t birth_capacity,
@@ -3864,6 +4288,14 @@ __global__ void super_commit_births_fp32_e_kernel(
     const double* __restrict__ birth_i_vt,
     const double* __restrict__ birth_i_vz,
     const double* __restrict__ birth_weight,
+    const int32_t* __restrict__ birth_e_offset,
+    const int32_t* __restrict__ birth_charge_state,
+    const double* __restrict__ birth_e2_vr,
+    const double* __restrict__ birth_e2_vt,
+    const double* __restrict__ birth_e2_vz,
+    const double* __restrict__ birth_e3_vr,
+    const double* __restrict__ birth_e3_vt,
+    const double* __restrict__ birth_e3_vz,
     float* __restrict__ e_r,
     float* __restrict__ e_z,
     float* __restrict__ e_vr,
@@ -3871,6 +4303,7 @@ __global__ void super_commit_births_fp32_e_kernel(
     float* __restrict__ e_vz,
     int32_t* __restrict__ e_alive,
     double* __restrict__ e_weight,
+    int32_t* __restrict__ e_charge,
     double* __restrict__ i_r,
     double* __restrict__ i_z,
     double* __restrict__ i_vr,
@@ -3878,20 +4311,25 @@ __global__ void super_commit_births_fp32_e_kernel(
     double* __restrict__ i_vz,
     int32_t* __restrict__ i_alive,
     double* __restrict__ i_weight,
+    int32_t* __restrict__ i_charge,
     int32_t* __restrict__ species_overflow
 ) {
     super_commit_births_impl<float>(
         birth_count, birth_capacity, slots, e_capacity, i_capacity,
         birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
         birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
-        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight,
-        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight,
+        birth_e_offset, birth_charge_state,
+        birth_e2_vr, birth_e2_vt, birth_e2_vz,
+        birth_e3_vr, birth_e3_vt, birth_e3_vz,
+        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight, e_charge,
+        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight, i_charge,
         species_overflow
     );
 }
 
 __global__ void super_advance_slots_kernel(
     const int32_t* __restrict__ birth_count,
+    const int32_t* __restrict__ birth_e_count,
     int32_t birth_capacity,
     int32_t* __restrict__ slots,
     int32_t e_capacity,
@@ -3899,9 +4337,10 @@ __global__ void super_advance_slots_kernel(
 ) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         int raw_births = birth_count[0];
-        int n_queued = raw_births < birth_capacity ? raw_births : birth_capacity;
-        int new_e = slots[0] + n_queued;
-        int new_i = slots[1] + n_queued;
+        int n_i = raw_births < birth_capacity ? raw_births : birth_capacity;
+        int n_e = (birth_e_count != nullptr) ? birth_e_count[0] : n_i;
+        int new_e = slots[0] + n_e;
+        int new_i = slots[1] + n_i;
         slots[0] = new_e < e_capacity ? new_e : e_capacity;
         slots[1] = new_i < i_capacity ? new_i : i_capacity;
     }

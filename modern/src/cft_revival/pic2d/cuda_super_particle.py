@@ -75,9 +75,18 @@ SUPER_STAT_WALL_OVERFLOW = 17
 SUPER_STAT_SURVIVING = 18
 SUPER_STAT_PZ_IMPULSE = 19
 SUPER_STAT_PZ_COLLISIONS = 20
+SUPER_STAT_META_STEPWISE = 21
+SUPER_STAT_META_SUPERELASTIC = 22
+SUPER_STAT_ION_PLUME = 23
 SUPER_MAX_EXC_LEVELS = 16
 SUPER_STAT_EXC_LEVELS = 24  # slots 24..39: per-level excitation tallies (up to 16 levels)
-SUPER_STAT_COUNT = 40
+SUPER_STAT_MI_DIRECT_XE2 = 40
+SUPER_STAT_MI_DIRECT_XE3 = 41
+SUPER_STAT_MI_E_BORN = 42
+SUPER_STAT_MI_I_BORN = 43
+SUPER_STAT_MI_INELASTIC_EV = 44
+SUPER_STAT_MI_PZ_COLL = 45
+SUPER_STAT_COUNT = 48
 
 _INSTANCE_CACHE: dict[int, CudaSuperParticleKernels | None] = {}
 
@@ -99,7 +108,7 @@ class CSuperParticleParams(ctypes.Structure):
     """Exact ABI mirror of ``struct SuperParticleParams`` in ``super_particle_kernel.cu``."""
 
     _fields_ = [
-        # --- 10 x 64-bit device pointers (80 bytes) ---
+        # --- 32 x 64-bit device pointers (256 bytes) ---
         ("alpha_2d_ptr", ctypes.c_uint64),
         ("sigma_tables", ctypes.c_uint64),
         ("exc_thresholds_ptr", ctypes.c_uint64),
@@ -110,7 +119,29 @@ class CSuperParticleParams(ctypes.Structure):
         ("step_counter_ptr", ctypes.c_uint64),
         ("weight_mult_ptr", ctypes.c_uint64),
         ("slots_ptr", ctypes.c_uint64),
-        # --- 32 x 64-bit scalars (256 bytes) ---
+        ("meta_density_ptr", ctypes.c_uint64),
+        ("meta_table_ptr", ctypes.c_uint64),
+        ("branching_units_ptr", ctypes.c_uint64),
+        ("sink_iz_ptr", ctypes.c_uint64),
+        ("sink_exc_ptr", ctypes.c_uint64),
+        ("sink_miz_ptr", ctypes.c_uint64),
+        ("sink_msuper_ptr", ctypes.c_uint64),
+        ("gas_drift_r_ptr", ctypes.c_uint64),
+        ("gas_drift_t_ptr", ctypes.c_uint64),
+        ("gas_drift_z_ptr", ctypes.c_uint64),
+        ("gas_thermal_ptr", ctypes.c_uint64),
+        ("mi_table_ptr", ctypes.c_uint64),
+        ("birth_e_count_ptr", ctypes.c_uint64),
+        ("birth_e_offset_ptr", ctypes.c_uint64),
+        ("birth_charge_state_ptr", ctypes.c_uint64),
+        ("birth_e2_vr_ptr", ctypes.c_uint64),
+        ("birth_e2_vt_ptr", ctypes.c_uint64),
+        ("birth_e2_vz_ptr", ctypes.c_uint64),
+        ("birth_e3_vr_ptr", ctypes.c_uint64),
+        ("birth_e3_vt_ptr", ctypes.c_uint64),
+        ("birth_e3_vz_ptr", ctypes.c_uint64),
+        ("birth_origin_ptr", ctypes.c_uint64),
+        # --- 44 x 64-bit scalars (352 bytes) ---
         ("dr", ctypes.c_double),
         ("dz", ctypes.c_double),
         ("inv_dr", ctypes.c_double),
@@ -143,7 +174,19 @@ class CSuperParticleParams(ctypes.Structure):
         ("r_outer", ctypes.c_double),
         ("r_exit", ctypes.c_double),
         ("ecsim_mass_coeff", ctypes.c_double),
-        # --- 26 x 32-bit ints (104 bytes; total = 440 bytes, 8-byte aligned) ---
+        ("meta_step_ev", ctypes.c_double),
+        ("meta_max_ev", ctypes.c_double),
+        ("meta_threshold", ctypes.c_double),
+        ("meta_energy", ctypes.c_double),
+        ("sink_unit", ctypes.c_double),
+        ("mi_nu_max", ctypes.c_double),
+        ("mi_prob", ctypes.c_double),
+        ("mi_step_ev", ctypes.c_double),
+        ("mi_max_ev", ctypes.c_double),
+        ("mi_th_d2", ctypes.c_double),
+        ("mi_th_d3", ctypes.c_double),
+        ("mi_ion_thermal", ctypes.c_double),
+        # --- 34 x 32-bit ints (136 bytes; total = 744 bytes, 8-byte aligned) ---
         ("nr", ctypes.c_int32),
         ("nz", ctypes.c_int32),
         ("node_count", ctypes.c_int32),
@@ -170,11 +213,19 @@ class CSuperParticleParams(ctypes.Structure):
         ("rng_seed", ctypes.c_int32),
         ("step_index", ctypes.c_int32),
         ("shape_order", ctypes.c_int32),
+        ("meta_on", ctypes.c_int32),
+        ("meta_points", ctypes.c_int32),
+        ("spatial_on", ctypes.c_int32),
+        ("mi_direct_enabled", ctypes.c_int32),
+        ("mi_include_d2", ctypes.c_int32),
+        ("mi_include_d3", ctypes.c_int32),
+        ("mi_points", ctypes.c_int32),
+        ("_pad0", ctypes.c_int32),
     ]
 
 
-if ctypes.sizeof(CSuperParticleParams) != 440:  # pragma: no cover - static ABI guard
-    raise AssertionError(f"CSuperParticleParams size {ctypes.sizeof(CSuperParticleParams)} != 440")
+if ctypes.sizeof(CSuperParticleParams) != 744:  # pragma: no cover - static ABI guard
+    raise AssertionError(f"CSuperParticleParams size {ctypes.sizeof(CSuperParticleParams)} != 744")
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +286,28 @@ class SuperParticleConfig:
     rng_seed: int = 1
     shape_order: int = 1  # 1 = CIC bilinear, 2 = TSC 2nd-order quadratic B-spline (3x3)
 
+    # Spatial neutral / Xe(6s) metastable channels
+    spatial_on: bool = False
+    sink_unit: float = float(2**20)
+    meta_on: bool = False
+    meta_points: int = 0
+    meta_step_ev: float = 0.05
+    meta_max_ev: float = 2000.0
+    meta_threshold: float = 3.815
+    meta_energy: float = 8.315
+
+    # Direct multi-species Xe2+/Xe3+ channels
+    mi_direct_enabled: bool = False
+    mi_include_d2: bool = False
+    mi_include_d3: bool = False
+    mi_nu_max: float = 0.0
+    mi_points: int = 0
+    mi_step_ev: float = 0.1
+    mi_max_ev: float = 2000.0
+    mi_th_d2: float = 33.34
+    mi_th_d3: float = 64.39
+    mi_ion_thermal: float = 137.0
+
     def __post_init__(self) -> None:
         if self.nr < 1 or self.nz < 1:
             raise PIC2DValidationError("nr and nz must be >= 1")
@@ -279,16 +352,48 @@ class SuperParticleConfig:
         step_counter: Any | None = None,
         weight_mult: Any | None = None,
         slots: Any | None = None,
+        meta_density: Any | None = None,
+        meta_table: Any | None = None,
+        branching_units: Any | None = None,
+        sink_iz: Any | None = None,
+        sink_exc: Any | None = None,
+        sink_miz: Any | None = None,
+        sink_msuper: Any | None = None,
+        gas_drift_r: Any | None = None,
+        gas_drift_t: Any | None = None,
+        gas_drift_z: Any | None = None,
+        gas_thermal: Any | None = None,
+        mi_table: Any | None = None,
+        birth_e_count: Any | None = None,
+        birth_e_offset: Any | None = None,
+        birth_charge_state: Any | None = None,
+        birth_e2_vr: Any | None = None,
+        birth_e2_vt: Any | None = None,
+        birth_e2_vz: Any | None = None,
+        birth_e3_vr: Any | None = None,
+        birth_e3_vt: Any | None = None,
+        birth_e3_vz: Any | None = None,
+        birth_origin: Any | None = None,
     ) -> CSuperParticleParams:
         """Pack configuration + device pointers into an 8-byte aligned ``CSuperParticleParams``."""
         q_over_m = self.charge / self.mass
         dt_e_over_m = abs(q_over_m) * self.dt
         mcc_prob = -math.expm1(-self.nu_max * self.dt) if (self.mcc_enabled and self.nu_max > 0.0) else 0.0
+        mi_prob = -math.expm1(-self.mi_nu_max * self.dt) if (self.mi_direct_enabled and self.mi_nu_max > 0.0) else 0.0
         charge_sign = -1 if self.charge < 0.0 else 1
 
         neutral_layout = self.neutral_layout
         if n_neutral is not None and neutral_layout == 0:
             neutral_layout = 1
+
+        meta_active = 1 if (self.meta_on and meta_density is not None and meta_table is not None and self.meta_points >= 2) else 0
+        mi_active = 1 if (
+            self.mi_direct_enabled
+            and mi_table is not None
+            and self.mi_points >= 2
+            and self.mi_nu_max > 0.0
+            and (self.mi_include_d2 or self.mi_include_d3)
+        ) else 0
 
         return CSuperParticleParams(
             alpha_2d_ptr=_ptr_val(alpha_2d),
@@ -301,6 +406,28 @@ class SuperParticleConfig:
             step_counter_ptr=_ptr_val(step_counter),
             weight_mult_ptr=_ptr_val(weight_mult),
             slots_ptr=_ptr_val(slots),
+            meta_density_ptr=_ptr_val(meta_density),
+            meta_table_ptr=_ptr_val(meta_table),
+            branching_units_ptr=_ptr_val(branching_units),
+            sink_iz_ptr=_ptr_val(sink_iz),
+            sink_exc_ptr=_ptr_val(sink_exc),
+            sink_miz_ptr=_ptr_val(sink_miz),
+            sink_msuper_ptr=_ptr_val(sink_msuper),
+            gas_drift_r_ptr=_ptr_val(gas_drift_r),
+            gas_drift_t_ptr=_ptr_val(gas_drift_t),
+            gas_drift_z_ptr=_ptr_val(gas_drift_z),
+            gas_thermal_ptr=_ptr_val(gas_thermal),
+            mi_table_ptr=_ptr_val(mi_table),
+            birth_e_count_ptr=_ptr_val(birth_e_count),
+            birth_e_offset_ptr=_ptr_val(birth_e_offset),
+            birth_charge_state_ptr=_ptr_val(birth_charge_state),
+            birth_e2_vr_ptr=_ptr_val(birth_e2_vr),
+            birth_e2_vt_ptr=_ptr_val(birth_e2_vt),
+            birth_e2_vz_ptr=_ptr_val(birth_e2_vz),
+            birth_e3_vr_ptr=_ptr_val(birth_e3_vr),
+            birth_e3_vt_ptr=_ptr_val(birth_e3_vt),
+            birth_e3_vz_ptr=_ptr_val(birth_e3_vz),
+            birth_origin_ptr=_ptr_val(birth_origin),
             dr=float(self.dr),
             dz=float(self.dz),
             inv_dr=1.0 / float(self.dr),
@@ -333,6 +460,18 @@ class SuperParticleConfig:
             r_outer=float(self.r_outer),
             r_exit=float(self.r_exit),
             ecsim_mass_coeff=float(self.ecsim_mass_coeff),
+            meta_step_ev=float(self.meta_step_ev),
+            meta_max_ev=float(self.meta_max_ev),
+            meta_threshold=float(self.meta_threshold),
+            meta_energy=float(self.meta_energy),
+            sink_unit=float(self.sink_unit),
+            mi_nu_max=float(self.mi_nu_max),
+            mi_prob=float(mi_prob),
+            mi_step_ev=float(self.mi_step_ev),
+            mi_max_ev=float(self.mi_max_ev),
+            mi_th_d2=float(self.mi_th_d2),
+            mi_th_d3=float(self.mi_th_d3),
+            mi_ion_thermal=float(self.mi_ion_thermal),
             nr=int(self.nr),
             nz=int(self.nz),
             node_count=int(self.node_count),
@@ -359,6 +498,14 @@ class SuperParticleConfig:
             rng_seed=int(self.rng_seed),
             step_index=int(step_index),
             shape_order=int(self.shape_order),
+            meta_on=meta_active,
+            meta_points=int(self.meta_points),
+            spatial_on=1 if self.spatial_on else 0,
+            mi_direct_enabled=mi_active,
+            mi_include_d2=1 if self.mi_include_d2 else 0,
+            mi_include_d3=1 if self.mi_include_d3 else 0,
+            mi_points=int(self.mi_points),
+            _pad0=0,
         )
 
 
@@ -369,14 +516,24 @@ class SuperParticleBuffers:
     device: Any
     birth_capacity: int
     wall_queue_capacity: int
-    # MCC birth queue
+    # MCC & direct multi-species birth queue
     birth_count: Any
+    birth_e_count: Any
     birth_overflow: Any
+    birth_e_offset: Any
+    birth_charge_state: Any
+    birth_origin: Any
     birth_r: Any
     birth_z: Any
     birth_e_vr: Any
     birth_e_vt: Any
     birth_e_vz: Any
+    birth_e2_vr: Any
+    birth_e2_vt: Any
+    birth_e2_vz: Any
+    birth_e3_vr: Any
+    birth_e3_vt: Any
+    birth_e3_vz: Any
     birth_i_vr: Any
     birth_i_vt: Any
     birth_i_vz: Any
@@ -411,12 +568,22 @@ class SuperParticleBuffers:
             birth_capacity=int(birth_capacity),
             wall_queue_capacity=int(wall_queue_capacity),
             birth_count=wp.zeros(1, dtype=wp.int32, device=dev),
+            birth_e_count=wp.zeros(1, dtype=wp.int32, device=dev),
             birth_overflow=wp.zeros(1, dtype=wp.int32, device=dev),
+            birth_e_offset=wp.zeros(bcap, dtype=wp.int32, device=dev),
+            birth_charge_state=wp.ones(bcap, dtype=wp.int32, device=dev),
+            birth_origin=wp.zeros(bcap, dtype=wp.int32, device=dev),
             birth_r=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_z=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_e_vr=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_e_vt=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_e_vz=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e2_vr=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e2_vt=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e2_vz=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e3_vr=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e3_vt=wp.zeros(bcap, dtype=wp.float64, device=dev),
+            birth_e3_vz=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_i_vr=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_i_vt=wp.zeros(bcap, dtype=wp.float64, device=dev),
             birth_i_vz=wp.zeros(bcap, dtype=wp.float64, device=dev),
@@ -435,6 +602,7 @@ class SuperParticleBuffers:
     def zero_step_queues(self, *, zero_stats: bool = True) -> None:
         """Reset per-step atomic counters (graph-capturable, zero host sync)."""
         self.birth_count.zero_()
+        self.birth_e_count.zero_()
         self.birth_overflow.zero_()
         self.wall_queue_count.zero_()
         self.wall_queue_overflow.zero_()
@@ -670,6 +838,18 @@ class CudaSuperParticleKernels:
         exc_thresholds: Any | None = None,
         n_neutral: Any | None = None,
         neutral_scale: Any | None = None,
+        meta_density: Any | None = None,
+        meta_table: Any | None = None,
+        branching_units: Any | None = None,
+        sink_iz: Any | None = None,
+        sink_exc: Any | None = None,
+        sink_miz: Any | None = None,
+        sink_msuper: Any | None = None,
+        gas_drift_r: Any | None = None,
+        gas_drift_t: Any | None = None,
+        gas_drift_z: Any | None = None,
+        gas_thermal: Any | None = None,
+        mi_table: Any | None = None,
         next_charge_acc: Any | None = None,
         rho_e: Any | None = None,
         sigma_e: Any | None = None,
@@ -712,6 +892,28 @@ class CudaSuperParticleKernels:
             step_counter=step_counter,
             weight_mult=weight_mult,
             slots=slots,
+            meta_density=meta_density,
+            meta_table=meta_table,
+            branching_units=branching_units,
+            sink_iz=sink_iz,
+            sink_exc=sink_exc,
+            sink_miz=sink_miz,
+            sink_msuper=sink_msuper,
+            gas_drift_r=gas_drift_r,
+            gas_drift_t=gas_drift_t,
+            gas_drift_z=gas_drift_z,
+            gas_thermal=gas_thermal,
+            mi_table=mi_table,
+            birth_e_count=buffers.birth_e_count if buffers is not None else None,
+            birth_e_offset=buffers.birth_e_offset if buffers is not None else None,
+            birth_charge_state=buffers.birth_charge_state if buffers is not None else None,
+            birth_e2_vr=buffers.birth_e2_vr if buffers is not None else None,
+            birth_e2_vt=buffers.birth_e2_vt if buffers is not None else None,
+            birth_e2_vz=buffers.birth_e2_vz if buffers is not None else None,
+            birth_e3_vr=buffers.birth_e3_vr if buffers is not None else None,
+            birth_e3_vt=buffers.birth_e3_vt if buffers is not None else None,
+            birth_e3_vz=buffers.birth_e3_vz if buffers is not None else None,
+            birth_origin=buffers.birth_origin if buffers is not None else None,
         )
         if is_fp32_soa:
             c_params.fp32_compute = 1
@@ -898,14 +1100,17 @@ class CudaSuperParticleKernels:
         i_alive: Any,
         e_weight: Any | None = None,
         i_weight: Any | None = None,
+        e_charge: Any | None = None,
+        i_charge: Any | None = None,
         species_overflow: Any | None = None,
         advance_slots: bool = True,
     ) -> None:
-        """Append queued MCC births into electron & ion SoA arrays on device (graph-capturable)."""
+        """Append queued MCC + direct multi-species births into electron & ion SoA arrays on device (graph-capturable)."""
         bcap = int(buffers.birth_capacity)
         if bcap <= 0:
             return
         c_bcnt = _c_ptr(buffers.birth_count)
+        c_becnt = _c_ptr(buffers.birth_e_count)
         c_bcap = ctypes.c_int32(bcap)
         c_slots = _c_ptr(slots)
         c_ecap = ctypes.c_int32(int(e_capacity))
@@ -919,6 +1124,14 @@ class CudaSuperParticleKernels:
         c_bivt = _c_ptr(buffers.birth_i_vt)
         c_bivz = _c_ptr(buffers.birth_i_vz)
         c_bw = _c_ptr(buffers.birth_weight)
+        c_beoff = _c_ptr(buffers.birth_e_offset)
+        c_bq = _c_ptr(buffers.birth_charge_state)
+        c_be2vr = _c_ptr(buffers.birth_e2_vr)
+        c_be2vt = _c_ptr(buffers.birth_e2_vt)
+        c_be2vz = _c_ptr(buffers.birth_e2_vz)
+        c_be3vr = _c_ptr(buffers.birth_e3_vr)
+        c_be3vt = _c_ptr(buffers.birth_e3_vt)
+        c_be3vz = _c_ptr(buffers.birth_e3_vz)
         c_er = _c_ptr(e_r)
         c_ez = _c_ptr(e_z)
         c_evr = _c_ptr(e_vr)
@@ -926,6 +1139,7 @@ class CudaSuperParticleKernels:
         c_evz = _c_ptr(e_vz)
         c_ea = _c_ptr(e_alive)
         c_ew = _c_ptr(e_weight)
+        c_eq = _c_ptr(e_charge)
         c_ir = _c_ptr(i_r)
         c_iz = _c_ptr(i_z)
         c_ivr = _c_ptr(i_vr)
@@ -933,9 +1147,10 @@ class CudaSuperParticleKernels:
         c_ivz = _c_ptr(i_vz)
         c_ia = _c_ptr(i_alive)
         c_iw = _c_ptr(i_weight)
+        c_iq = _c_ptr(i_charge)
         c_sovf = _c_ptr(species_overflow)
 
-        args = (ctypes.c_void_p * 29)(
+        args = (ctypes.c_void_p * 39)(
             ctypes.addressof(c_bcnt),
             ctypes.addressof(c_bcap),
             ctypes.addressof(c_slots),
@@ -950,6 +1165,14 @@ class CudaSuperParticleKernels:
             ctypes.addressof(c_bivt),
             ctypes.addressof(c_bivz),
             ctypes.addressof(c_bw),
+            ctypes.addressof(c_beoff),
+            ctypes.addressof(c_bq),
+            ctypes.addressof(c_be2vr),
+            ctypes.addressof(c_be2vt),
+            ctypes.addressof(c_be2vz),
+            ctypes.addressof(c_be3vr),
+            ctypes.addressof(c_be3vt),
+            ctypes.addressof(c_be3vz),
             ctypes.addressof(c_er),
             ctypes.addressof(c_ez),
             ctypes.addressof(c_evr),
@@ -957,6 +1180,7 @@ class CudaSuperParticleKernels:
             ctypes.addressof(c_evz),
             ctypes.addressof(c_ea),
             ctypes.addressof(c_ew),
+            ctypes.addressof(c_eq),
             ctypes.addressof(c_ir),
             ctypes.addressof(c_iz),
             ctypes.addressof(c_ivr),
@@ -964,6 +1188,7 @@ class CudaSuperParticleKernels:
             ctypes.addressof(c_ivz),
             ctypes.addressof(c_ia),
             ctypes.addressof(c_iw),
+            ctypes.addressof(c_iq),
             ctypes.addressof(c_sovf),
         )
         block = 128
@@ -984,8 +1209,9 @@ class CudaSuperParticleKernels:
             "cuLaunchKernel(super_commit_births_fp32_e)" if is_fp32_e else "cuLaunchKernel(super_commit_births)",
         )
         if advance_slots:
-            adv_args = (ctypes.c_void_p * 5)(
+            adv_args = (ctypes.c_void_p * 6)(
                 ctypes.addressof(c_bcnt),
+                ctypes.addressof(c_becnt),
                 ctypes.addressof(c_bcap),
                 ctypes.addressof(c_slots),
                 ctypes.addressof(c_ecap),
@@ -1172,6 +1398,7 @@ __all__ = [
     "SUPER_STAT_EXIT_COUNT",
     "SUPER_STAT_EXIT_ENERGY",
     "SUPER_STAT_INVALID",
+    "SUPER_STAT_ION_PLUME",
     "SUPER_STAT_MAX_SPEED2",
     "SUPER_STAT_MCC_CANDIDATES",
     "SUPER_STAT_MCC_ELASTIC",
@@ -1179,6 +1406,14 @@ __all__ = [
     "SUPER_STAT_MCC_INELASTIC_J",
     "SUPER_STAT_MCC_IONIZATION",
     "SUPER_STAT_MCC_NULL",
+    "SUPER_STAT_META_STEPWISE",
+    "SUPER_STAT_META_SUPERELASTIC",
+    "SUPER_STAT_MI_DIRECT_XE2",
+    "SUPER_STAT_MI_DIRECT_XE3",
+    "SUPER_STAT_MI_E_BORN",
+    "SUPER_STAT_MI_I_BORN",
+    "SUPER_STAT_MI_INELASTIC_EV",
+    "SUPER_STAT_MI_PZ_COLL",
     "SUPER_STAT_PZ_COLLISIONS",
     "SUPER_STAT_PZ_IMPULSE",
     "SUPER_STAT_SURVIVING",
