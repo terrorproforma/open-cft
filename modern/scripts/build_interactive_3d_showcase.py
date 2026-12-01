@@ -224,7 +224,7 @@ def collect_scenes() -> list[dict[str, Any]]:
             "mode": "cyl_git_optics",
             "w": w, "h": h, "b64": b64,
             "geom": {"r_max": 1.35, "z_max": 7.4},
-            "speedup": f"{t_s:.1f} s on 1× H100 vs. hours CPU CEX2D / ffx",
+            "speedup": f"{t_s:.1f} s on 1× H100 vs. 10.1 min on 24-core Ultra 9 285K CPU (15.9× step / 17.1× p-step)",
             "accuracy": f"v_beam = {v_ex:.1f} km/s · 0.000% direct impingement · Mo erosion {er:.4f} mm/khr (NASA LDT ~0.019)",
             "channels": [
                 {"name": "Fast Xe⁺ Beam log₁₀ n_i", "min": f"{f_lo:.1f}", "max": f"{f_hi:.1f}", "cmap": "xenon"},
@@ -258,7 +258,7 @@ def collect_scenes() -> list[dict[str, Any]]:
             "mode": "cyl_git_chamber",
             "w": w, "h": h, "b64": b64,
             "geom": {"r_max": 3.4, "z_max": 3.6},
-            "speedup": f"{t_s:.1f} s on 1× H100 (true unscaled 30 cm vs. hours–days scaled CPU PIC)",
+            "speedup": f"{t_s:.1f} s on 1× H100 vs. 12.6–41.2 min on 24-core Ultra 9 CPU (7.8–25.5×); explicit 1-core ~30 d/µs",
             "accuracy": f"Discharge cost {ed:.1f} eV/ion (NSTAR TH15 ref 185–210) · 175–180 mT ring cusps / 1 mT bucket",
             "channels": [
                 {"name": "log₁₀ n_e (m⁻³)", "min": f"{ne_lo:.1f}", "max": f"{ne_hi:.1f}", "cmap": "xenon"},
@@ -293,7 +293,7 @@ def collect_scenes() -> list[dict[str, Any]]:
             "mode": "box_penning",
             "w": w, "h": h, "b64": b64,
             "geom": {"half_xy": 2.6, "half_z": 0.9},
-            "speedup": f"{t_s/60:.2f} min on 1× H100 ({ns_p:.3f} ns/p-step) vs. 82 h on 4× V100 / days CPU",
+            "speedup": f"{t_s/60:.2f} min on 1× H100 ({ns_p:.3f} ns/p-st) vs. 59.8 h on 24-core CPU (418× p-st) & 82 h on 4× V100",
             "accuracy": f"Spontaneous m=1 rotating spoke @ {f_sp:.1f} kHz (ref 15–45 kHz) · Bohm transport collapse",
             "channels": [
                 {"name": "Ion Density n_i (10¹⁶ m⁻³)", "min": "0", "max": f"{ni_hi:.2f}", "cmap": "magma"},
@@ -328,7 +328,7 @@ def collect_scenes() -> list[dict[str, Any]]:
             "mode": "cyl_magnozzle",
             "w": w, "h": h, "b64": b64,
             "geom": {"r_max": 3.2, "z_max": 6.4},
-            "speedup": f"{t_s/60:.2f} min on 1× H100 (ECsim GPU vs. multi-day kinetic CPU PIC)",
+            "speedup": f"{t_s/60:.2f} min on 1× H100 vs. 1.72 h on 24-core Ultra 9 285K CPU (13.1× exact matched speedup)",
             "accuracy": f"Supersonic M = {mach:.2f} · Diamagnetic thrust gain · Inward detachment Δθ = {det:+.1f}°",
             "channels": [
                 {"name": "log₁₀ n_e (m⁻³)", "min": f"{ne_lo:.1f}", "max": f"{ne_hi:.1f}", "cmap": "xenon"},
@@ -377,7 +377,7 @@ def collect_scenes() -> list[dict[str, Any]]:
             "n_pts": int(len(idx)),
             "pts_b64": pts_b64,
             "geom": {"scale": 1.0},
-            "speedup": f"{t_s:.1f} s on 1× H100 (GPU spatial-hash PP + Ewald PM vs. O(N²) CPU hours)",
+            "speedup": f"{t_s:.1f} s on 1× H100 vs. 5.63 min on 24-core Ultra 9 CPU (5.03× matched spatial-hash P3M)",
             "accuracy": f"P3M θ₉₅ = {th_p3m:.1f}° vs. PM-only {th_pm:.1f}° ({th_p3m/max(th_pm,0.1):.1f}× Coulomb expansion) · Isp = {isp:.0f} s",
             "channels": [
                 {"name": "3D Discrete Ion Species (EMI⁺ / Dimer / Trimer / Frag)", "min": "111 amu", "max": "507 amu", "cmap": "species"},

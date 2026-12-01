@@ -341,7 +341,7 @@ window.OPEN_CFT_TRACKER = {
       title: "Gridded Ion Thruster (GIT) — NSTAR Single-Aperture 2D-rz Ion Optics & CEX Mo Erosion (H100)",
       target: "40.61 km/s Xe+ beamlet (-0.25% vs ideal), 0.000% direct impingement, -58.0 V saddle, 0.0138 mm/khr Mo erosion",
       contract: "Exact NSTAR TH15 aperture (d_s=1.91 mm +1100 V, d_a=1.14 mm -180 V, l_g=0.66 mm), FP64 <1e-11 nonlinear MG-PCG Poisson-Boltzmann, Miller CEX MCC, Yamamura Mo erosion.",
-      details: "H100 48×322 4.0 µs (20k steps) finished in 38.3 s compute / 48 s wall (522.4 st/s, vs. hours CPU CEX2D): I_beam=0.1753 mA (I_b/I_CL=0.558), 77.6% screen transparency, 40.61 km/s beamlet, θ_95=7.25°, 0.0000% direct impingement, -58.01 V electron-backstreaming saddle, 0.0138 mm/khr CEX Mo barrel erosion (NASA 8.2 khr LDT ~0.019), 2.53e-15 FP64 Poisson residual. 9/9 CPU+CUDA tests green.",
+      details: "H100 48×322 4.0 µs (20k steps) finished in 38.3 s compute (522.4 st/s; exact 15.9× step / 17.1× p-step speedup vs. 24-core Core Ultra 9 285K CPU = 10.1 min): I_beam=0.1753 mA (I_b/I_CL=0.558), 77.6% screen transparency, 40.61 km/s beamlet, θ_95=7.25°, 0.0000% direct impingement, -58.01 V electron-backstreaming saddle, 0.0138 mm/khr CEX Mo barrel erosion (NASA 8.2 khr LDT ~0.019), 2.53e-15 FP64 Poisson residual. 9/9 CPU+CUDA tests green.",
       files: "git_ion_optics.py, bench_paper_git_optics.py, test_pic2d_git_optics.py",
       commit: "5feac76d"
     },
@@ -359,7 +359,7 @@ window.OPEN_CFT_TRACKER = {
       title: "LANDMARK 2D Radial-Azimuthal Penning Spoke Benchmark (Villafana 2021 / Powis 2025, H100)",
       target: "0.140 ns/p-st on 7.39M live p (8.6 min = ~143× faster than 4× V100), spontaneous m=1 spoke @ 42.5 kHz",
       contract: "5×5 cm grounded cavity, B_z=10 mT, central Gaussian source S(r), DST-I FFT+Thomas 2D Dirichlet Poisson <1e-13, exact int64 deposit, CUDA-graphed GPU stepping vs LANDMARK consensus.",
-      details: "H100 256×256 10.0 µs (500k steps, 7.388M mean active particles) finished in 515.6 s (8.59 min, 969.7 st/s, 0.140 ns/p-step — ~143× wall / ~573× GPU-h faster than Powis 2025 4× V100 baseline): spontaneous m=1 spoke growth (12.4×), f_spoke=42.46 kHz (ref 15–45 kHz), v_spoke=3.47 km/s (ref 1.2–4.0 km/s), peak |φ_0|=50.62 V (ref 5–80 V), T_e=5.92 eV, Hall param collapses 12.2× (1,759 → 144.5). 24/24 CPU+CUDA tests green.",
+      details: "H100 256×256 10.0 µs (500k steps, 7.388M mean active particles) finished in 515.6 s (8.59 min, 969.7 st/s, 0.140 ns/p-step — exact 418× p-step speedup vs. 24-core Core Ultra 9 285K CPU = 59.8 h, projecting 34–43 min for 40–50 µs vs. Powis 2025 82 h on 4× V100): spontaneous m=1 spoke growth (12.4×), f_spoke=42.46 kHz (ref 15–45 kHz), v_spoke=3.47 km/s (ref 1.2–4.0 km/s), peak |φ_0|=50.62 V (ref 5–80 V), T_e=5.92 eV, Hall param collapses 12.2× (1,759 → 144.5). 24/24 CPU+CUDA tests green.",
       files: "landmark_penning_2d.py, bench_paper_penning_spoke.py, test_pic2d_landmark_penning.py",
       commit: "8f3f0518"
     },

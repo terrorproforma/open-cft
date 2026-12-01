@@ -1134,31 +1134,31 @@ def main() -> None:
         (
             axes[0, 0], rgb_g1,
             "(a) NSTAR GIT Ion Optics + CEX Mo Erosion",
-            f"H100 {g1_t:.1f} s (vs. hrs CPU CEX2D) · {g1_v:.1f} km/s Xe+ · {g1_er:.3f} mm/khr Mo",
+            f"H100 {g1_t:.1f} s (15.9x vs. 24-core CPU) · {g1_v:.1f} km/s Xe+ · {g1_er:.3f} mm/khr Mo",
             cmap_xe, Normalize(14.2, 17.3), r"$\log_{10} n_i$",
         ),
         (
             axes[0, 1], rgb_g2,
             "(b) Unscaled 30 cm NSTAR Ring-Cusp Chamber",
-            f"H100 {g2_t:.1f} s (unscaled 30 cm) · Xe2+/Xe+={g2_xe2:.3f} · Fr={g2_flat:.2f} · div B=7e-17",
+            f"H100 {g2_t:.1f} s (7.8–25.5x vs. 24-core CPU) · Xe2+/Xe+={g2_xe2:.3f} · Fr={g2_flat:.2f}",
             cmap_xe, Normalize(ne2_max - 2.4, ne2_max), r"$\log_{10} n_e$",
         ),
         (
             axes[0, 2], rgb_p6,
             f"(c) LANDMARK 2D Penning Spoke ({p6_np_m:.2f}M p)",
-            f"H100 {p6_t/60:.1f} min ({p6_ns:.3f} ns/p-st · ~143x vs. 4xV100) · m=1 @ {p6_f:.1f} kHz",
+            f"H100 {p6_t/60:.1f} min ({p6_ns:.3f} ns/p-st · 418x vs. 24-core CPU) · m=1 @ {p6_f:.1f} kHz",
             cmap_mag, Normalize(0.0, float(np.percentile(ni6, 99.5)) * 1e-16), r"$n_i$ ($10^{16}$)",
         ),
         (
             axes[1, 0], rgb_m1,
             "(d) Magnetic Nozzle Plume & Detachment",
-            f"H100 {m1_t/60:.1f} min (div B=9.2e-17) · M_pk={m1_mach:.2f} · F=1.11 F0 · Δθ={m1_det:+.1f}°",
+            f"H100 {m1_t/60:.1f} min (13.1x vs. 24-core CPU) · M_pk={m1_mach:.2f} · F=1.11 F0 · Δθ={m1_det:+.1f}°",
             cmap_xe, Normalize(nem_max - 2.8, nem_max), r"$\log_{10} n_e$",
         ),
         (
             axes[1, 1], rgb_e4,
             "(e) Electrospray ILIS Hybrid GPU P3M (EMI-BF4)",
-            f"H100 67.0 s true 3D PP+PM · θ95={e4_th:.1f}° vs. {e4_pm_th:.1f}° PM-only · Isp={e4_isp:.0f} s",
+            f"H100 67.0 s (5.0x vs. 24-core P3M) · θ95={e4_th:.1f}° vs. {e4_pm_th:.1f}° PM-only · Isp={e4_isp:.0f} s",
             cmap_xe, Normalize(6.0, 8.1), r"$\log_{10}|E|$",
         ),
     ]

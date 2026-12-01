@@ -164,13 +164,13 @@ Starting strictly from roundoff noise (`E_θ,rms ~ 9e-12 V/m`), both discharges 
 
 To demonstrate generality across the full electric-propulsion taxonomy, five additional gold-standard benchmarks were executed in parallel on NVIDIA H100 GPUs (backed by `75` new CPU/CUDA verification tests, bringing the repository total to **`1,436` automated tests**):
 
-| Thruster Family / Benchmark | GraPHIC (1× H100) | Literature Baseline & Speedup | Key Validated Physics Observables |
-| :--- | :--- | :--- | :--- |
-| **NSTAR GIT Ion Optics + CEX** (Polk 1999; Goebel & Katz 2008) | **`38.3 s`** (`48×322`, `4 µs`, `522 st/s`) | Hours CPU CEX2D / ffx (`~100×`) | `v_iz = 40.61 km/s` (`-0.25%`), `0.000%` direct imp., `-58.0 V` saddle, `0.0138 mm/khr` Mo barrel erosion |
-| **NSTAR Unscaled 30 cm Ring-Cusp Chamber** (Wirz & Katz 2005) | **`97.1 s`** (`60×64`, `10 µs`, `515 st/s`) | Hours–days scaled CPU PIC (`~100×`) | True `30 cm` (`R=15, L=16 cm`), `div(B) = 6.9e-17`, `I(Xe2+)/I(Xe+) = 0.156`, `F_r = 0.588`, `I_d = 12.39 A` |
-| **LANDMARK 2D Penning Spoke** (Villafana 2021; Powis 2025) | **`8.59 min`** (**`0.140 ns/p-step`**, `7.39M` p) | `82 h` on `4× V100` (**`~143×` wall / `~573×` GPU-h**) | Spontaneous `m = 1` spoke @ `42.5 kHz` (ref `15–45`), `v_s = 3.47 km/s`, `|φ_0| = 50.6 V`, `T_e = 5.92 eV` |
-| **Magnetic Nozzle Plume & Detachment** (Ahedo & Merino 2010; Takahashi 2019) | **`7.90 min`** (`64×128`, `20 µs`, Ar⁺) | Multi-day kinetic CPU PIC (`~10²–10³×`) | `div(B) = 9.2e-17`, `M_pk = 3.23`, `F_tot = 1.107 F_0`, `Δθ = +5.56°` inward detachment, `0.0` `Q` err |
-| **Electrospray ILIS Hybrid P3M + ToF** (Lozano 2005; Miller & Lozano 2020) | **`67.0 s`** P3M / **`17.8 s`** PM-only (`100 ns`) | Hours `O(N²)` CPU P3M (`~100×`) | `E_tip = 1.21e8 V/m`, `I_sp = 2,885 s`, `η_p = 0.865`, **`θ_95 = 20.24°` vs. `3.06°` PM-only (`6.61×` Coulomb proof)** |
+| Thruster Family / Benchmark | GraPHIC (1× H100) | 24-Core Core Ultra 9 285K CPU (Matched) | Exact H100 vs. CPU Speedup | Key Validated Physics & Literature Context |
+| :--- | :--- | :--- | :--- | :--- |
+| **NSTAR GIT Ion Optics + CEX** (Polk 1999; Goebel & Katz 2008) | **`38.3 s`** (`48×322`, `4 µs`, `93k` p) | `10.1 min` (`30.4 ms/st`) | **`15.9×`** (`17.1×` p-st) | `v_iz = 40.61 km/s`, `0.000%` direct imp., `-58.0 V` saddle, `0.0138 mm/khr` Mo (CEX2D: min/pt; `>2–10 h` wear sweeps) |
+| **NSTAR Unscaled 30 cm Ring-Cusp Chamber** (Wirz & Katz 2005) | **`97.1 s`** (`60×64`, `10 µs`, `26.5k` p) | `12.6–41.2 min` (`15.1–49.5 ms/st`) | **`7.8×–25.5×`** | True `30 cm`, `div(B) = 6.9e-17`, `I(Xe2+)/I(Xe+) = 0.156`, `F_r = 0.588`, `I_d = 12.39 A` (1-core explicit `~30 d/µs`) |
+| **LANDMARK 2D Penning Spoke** (Villafana 2021; Powis 2025) | **`8.59 min`** (**`0.140 ns/p-step`**, `7.39M` p) | `59.8 h` (`58.3 ns/p-st`) | **`418×` p-st** (`237×` raw) | `m = 1` @ `42.5 kHz`, `v_s = 3.47 km/s`, `|φ_0| = 50.6 V` (proj. `34–43 min` for `40–50 µs` vs. `82 h` on `4× V100`) |
+| **Magnetic Nozzle Plume & Detachment** (Ahedo & Merino 2010; Takahashi 2019) | **`7.85 min`** (`64×128`, `20 µs`, `40.9k` p) | `1.72 h` (`24.8 ms/st`) | **`13.1×`** | `div(B) = 9.2e-17`, `M_pk = 3.23`, `F_tot = 1.107 F_0`, `Δθ = +5.56°` detachment, `0.0` `Q` err |
+| **Electrospray ILIS Hybrid P3M + ToF** (Lozano 2005; Miller & Lozano 2020) | **`67.0 s`** P3M / **`17.8 s`** PM-only (`100 ns`) | `5.63 min` (`27.0 ms/st`, P3M) | **`5.03×`** (spatial-hash) | `E_tip = 1.21e8 V/m`, `I_sp = 2,885 s`, `η_p = 0.865`, **`θ_95 = 20.24°` vs. `3.06°` PM-only (`6.61×` Coulomb proof)** |
 
 ![Figure 11: GPU-Ray-Marched 3D Universal Electric-Propulsion Showcase Across Five Additional Thruster Families](./figures/fig11_universal_ep_3d_showcase.png)
 
