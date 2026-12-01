@@ -521,3 +521,42 @@ def test_bench_paper_spt100_cli_exports_json_md_and_snapshot(tmp_path: Path) -> 
     assert expected_keys.issubset(set(snap.files))
     assert snap["phi_v"].shape == (61, 51)
     assert np.isfinite(snap["phi_v"]).all()
+
+
+def test_annular_inner_wall_see_normal_plus_r_crossing_and_orientation() -> None:
+    """Verify inner BN wall crossings emit outward (+r) into the annular channel."""
+    from cft_revival.pic2d.see import (
+        FACE_NUDGE,
+        NORMAL_MINUS_R,
+        NORMAL_PLUS_R,
+        thermal_emission_velocities,
+        wall_crossing,
+    )
+
+    spec = DEFAULT_SPT100_SPEC
+    grid = build_spt100_grid(spec, grid_scale=1.0)
+    masks = build_mesh_masks(
+        grid,
+        dielectric=DielectricWallConfig(enabled=True, relative_permittivity=4.5, backing_potential_v=0.0),
+    )
+
+    # Particle 0 crosses inner BN wall (r = 35 mm) inward; particle 1 crosses outer BN wall (r = 50 mm) outward.
+    r_old = np.array([0.0352, 0.0498], dtype=np.float64)
+    z_old = np.array([0.0125, 0.0125], dtype=np.float64)
+    r_new = np.array([0.0348, 0.0502], dtype=np.float64)
+    z_new = np.array([0.0125, 0.0125], dtype=np.float64)
+
+    r_e, z_e, code = wall_crossing(grid, masks.plasma_cell, r_old, z_old, r_new, z_new)
+    assert int(code[0]) == NORMAL_PLUS_R
+    assert int(code[1]) == NORMAL_MINUS_R
+    assert r_e[0] == pytest.approx(spec.inner_bore_radius_m + FACE_NUDGE * grid.dr_m, rel=1e-12)
+    assert r_e[1] == pytest.approx(spec.outer_bore_radius_m - FACE_NUDGE * grid.dr_m, rel=1e-12)
+    assert z_e[0] == pytest.approx(0.0125, abs=1e-12)
+
+    u_a = np.array([0.4, 0.4])
+    u_b = np.array([0.5, 0.5])
+    u_c = np.array([0.25, 0.25])
+    vr, _, _ = thermal_emission_velocities(1.0e5, code, u_a, u_b, u_c)
+    assert vr[0] > 0.0, "Inner BN wall SEE must emit outward (+r) into the plasma channel"
+    assert vr[1] < 0.0, "Outer BN wall SEE must emit inward (-r) into the plasma channel"
+    assert vr[0] == pytest.approx(-vr[1], rel=1e-12)

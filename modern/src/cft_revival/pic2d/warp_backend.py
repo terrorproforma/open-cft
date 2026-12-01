@@ -3294,7 +3294,12 @@ class WarpBackend:
             from .warp_see import see_params_array
 
             body = grid.geometry.body_dielectric_radius_m if masks.has_plume else None
-            self.see_params = see_params_array(config.see, body, dev)  # type: ignore[arg-type]
+            self.see_params = see_params_array(
+                config.see,
+                body,
+                dev,
+                inner_bore_radius_m=float(getattr(grid.geometry, "inner_bore_radius_m", 0.0)),
+            )  # type: ignore[arg-type]
         # v2.4.0 Coulomb stage (warp_coulomb.py): its cell-sort scratch follows the particle capacity (_ensure_scratch); its
         # statistics and window sums live in the stage (read at the sync / with the diagnostics); seed-table column 5
         self.coulomb = None

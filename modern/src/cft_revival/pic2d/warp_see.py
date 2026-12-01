@@ -39,7 +39,7 @@ import numpy as np
 
 from .kernels import FIXED_POINT_SCALE
 from .models import ELECTRON_MASS_KG, EV_J
-from .see import FACE_NUDGE, NORMAL_MINUS_R, NORMAL_MINUS_Z, NORMAL_PLUS_Z, SEEConfig
+from .see import FACE_NUDGE, NORMAL_MINUS_R, NORMAL_MINUS_Z, NORMAL_PLUS_R, NORMAL_PLUS_Z, SEEConfig
 
 try:
     import warp as wp
@@ -68,12 +68,19 @@ P_BODY_RADIUS = 17      # front-face conductor starts here (plume geometries); h
 P_CONSTANT_THRESHOLD = 18
 P_SCL_YIELD = 19        # Hobbs-Wesson space-charge-limited yield cap
 P_ENFORCE_SCL = 20      # 1.0 when coarse-grid retarding-sheath SCL clamping is enabled
-P_SIZE = 21
+P_INNER_RADIUS = 21     # inner annular bore radius (0.0 for cylindrical geometries)
+P_SIZE = 22
 
 SEE_STREAM = 4          # 5th per-step seed-table column (0 MCC, 1 injection, 2 anomalous, 3 ion-neutral MCC, 4 SEE)
 
 
-def see_params_array(config: SEEConfig, body_dielectric_radius_m: float | None, device: Any):
+def see_params_array(
+    config: SEEConfig,
+    body_dielectric_radius_m: float | None,
+    device: Any,
+    *,
+    inner_bore_radius_m: float = 0.0,
+):
     """Device constants of the SEE stage for one configuration."""
 
     material = config.resolved_material()
@@ -99,6 +106,7 @@ def see_params_array(config: SEEConfig, body_dielectric_radius_m: float | None, 
     values[P_CONSTANT_THRESHOLD] = config.constant_yield_threshold_ev
     values[P_SCL_YIELD] = float(config.space_charge_limit_yield)
     values[P_ENFORCE_SCL] = 1.0 if config.enforce_space_charge_limit else 0.0
+    values[P_INNER_RADIUS] = float(inner_bore_radius_m)
     return wp.array(values, dtype=wp.float64, device=device)
 
 
@@ -315,8 +323,14 @@ if wp is not None:
         j0 = wp.clamp(int(wp.floor(fz0)), 0, nz - 1)
         inf = F64(1.0e300)
         t_r = inf
+        code_r = NORMAL_MINUS_R
+        i_behind = i0 + 1
         if fr1 > F64(i0 + 1):
             t_r = (F64(i0 + 1) - fr0) / (fr1 - fr0)
+        elif fr1 < F64(i0) and i0 > 0:
+            t_r = (F64(i0) - fr0) / (fr1 - fr0)
+            code_r = NORMAL_PLUS_R
+            i_behind = i0 - 1
         t_z = inf
         code_z = NORMAL_PLUS_Z
         j_behind = j0 - 1
@@ -327,9 +341,10 @@ if wp is not None:
         elif fz1 < F64(j0):
             t_z = (F64(j0) - fz0) / (fz1 - fz0)
         radial_behind = 0
-        if i0 + 1 < nr:
-            if plasma_cell[(i0 + 1) * nz + j0] != 0:
-                radial_behind = 1
+        if i_behind >= 0:
+            if i_behind < nr:
+                if plasma_cell[i_behind * nz + j0] != 0:
+                    radial_behind = 1
         axial_behind = 0
         if j_behind >= 0:
             if j_behind < nz:
@@ -364,21 +379,25 @@ if wp is not None:
         t = wp.clamp(t, F64(0.0), F64(1.0))
         r_e = r0 + t * (r1 - r0)
         z_e = z0 + t * (z1 - z0)
-        code = NORMAL_MINUS_R
+        code = code_r
         if axial_wall != 0:
             code = code_z
-        r_face = (F64(i0 + 1) - F64(FACE_NUDGE)) * dr
+        r_face_out = (F64(i0 + 1) - F64(FACE_NUDGE)) * dr
+        r_face_in = (F64(i0) + F64(FACE_NUDGE)) * dr
         z_lo = z_min + (F64(j0) + F64(FACE_NUDGE)) * dz
         z_hi = z_min + (F64(j0 + 1) - F64(FACE_NUDGE)) * dz
         r_lo = F64(i0) * dr
         if axial_wall != 0:
-            r_e = wp.clamp(r_e, r_lo, r_face)
+            r_e = wp.clamp(r_e, r_lo, r_face_out)
             if code == NORMAL_MINUS_Z:
                 z_e = z_hi
             else:
                 z_e = z_lo
         else:
-            r_e = r_face
+            if code == NORMAL_PLUS_R:
+                r_e = r_face_in
+            else:
+                r_e = r_face_out
             z_e = wp.clamp(z_e, z_lo, z_hi)
         return wp.vec3d(r_e, z_e, F64(code))
 
@@ -427,6 +446,8 @@ if wp is not None:
 
         if code == NORMAL_MINUS_R:
             return wp.vec3d(-v_n, v_a, v_b)
+        if code == NORMAL_PLUS_R:
+            return wp.vec3d(v_n, v_a, v_b)
         if code == NORMAL_MINUS_Z:
             return wp.vec3d(v_a, v_b, -v_n)
         return wp.vec3d(v_a, v_b, v_n)
@@ -470,34 +491,39 @@ if wp is not None:
                 else:
                     crossing = see_wall_crossing(r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell)
                     code = int(crossing[2])
-                    speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
-                    speed = wp.sqrt(speed2)
-                    v_normal = state7[4]
-                    if code == NORMAL_MINUS_R:
-                        v_normal = state7[2]
-                    cos_inc = F64(1.0)
-                    if speed > F64(0.0):
-                        cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
-                    theta = wp.acos(cos_inc)
-                    energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
-                    yields = see_yields(energy_ev, theta, params)
-                    delta = yields[0]
-                    if params[P_ENFORCE_SCL] > F64(0.5):
-                        ex_imp = state7[5]
-                        ez_imp = state7[6]
-                        retarding = 0
-                        if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
-                            retarding = 1
-                        elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
-                            retarding = 1
-                        elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
-                            retarding = 1
-                        if retarding != 0 and delta > params[P_SCL_YIELD]:
-                            delta = params[P_SCL_YIELD]
-                    impact = F64(1.0)
-                    yield_sum = delta
-                    if delta > params[P_MAX_EMITTED]:
-                        clamped = F64(1.0)
+                    if params[P_INNER_RADIUS] > F64(0.0) and code == NORMAL_PLUS_Z and r_new < params[P_INNER_RADIUS]:
+                        delta = F64(0.0)
+                    else:
+                        speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
+                        speed = wp.sqrt(speed2)
+                        v_normal = state7[4]
+                        if code == NORMAL_MINUS_R or code == NORMAL_PLUS_R:
+                            v_normal = state7[2]
+                        cos_inc = F64(1.0)
+                        if speed > F64(0.0):
+                            cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
+                        theta = wp.acos(cos_inc)
+                        energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
+                        yields = see_yields(energy_ev, theta, params)
+                        delta = yields[0]
+                        if params[P_ENFORCE_SCL] > F64(0.5):
+                            ex_imp = state7[5]
+                            ez_imp = state7[6]
+                            retarding = 0
+                            if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_PLUS_R and ex_imp > F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
+                                retarding = 1
+                            if retarding != 0 and delta > params[P_SCL_YIELD]:
+                                delta = params[P_SCL_YIELD]
+                        impact = F64(1.0)
+                        yield_sum = delta
+                        if delta > params[P_MAX_EMITTED]:
+                            clamped = F64(1.0)
                 seed = seed_table[SEED_STREAMS * counter[0] + SEE_STREAM]
                 rng = wp.rand_init(seed, p)
                 u0 = F64(wp.randf(rng))
@@ -595,7 +621,7 @@ if wp is not None:
                 speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
                 speed = wp.sqrt(speed2)
                 v_normal = state7[4]
-                if code == NORMAL_MINUS_R:
+                if code == NORMAL_MINUS_R or code == NORMAL_PLUS_R:
                     v_normal = state7[2]
                 cos_inc = F64(1.0)
                 if speed > F64(0.0):
@@ -831,8 +857,14 @@ if wp is not None:
         dz0 = dz_cells[j0]
         inf = F64(1.0e300)
         t_r = inf
+        code_r = NORMAL_MINUS_R
+        i_behind = i0 + 1
         if r1 > r_hi_c:
             t_r = (r_hi_c - r0) / (r1 - r0)
+        elif r1 < r_lo_c and i0 > 0:
+            t_r = (r_lo_c - r0) / (r1 - r0)
+            code_r = NORMAL_PLUS_R
+            i_behind = i0 - 1
         t_z = inf
         code_z = NORMAL_PLUS_Z
         j_behind = j0 - 1
@@ -843,9 +875,10 @@ if wp is not None:
         elif z1 < z_lo_c:
             t_z = (z_lo_c - z0) / (z1 - z0)
         radial_behind = 0
-        if i0 + 1 < nr:
-            if plasma_cell[(i0 + 1) * nz + j0] != 0:
-                radial_behind = 1
+        if i_behind >= 0:
+            if i_behind < nr:
+                if plasma_cell[i_behind * nz + j0] != 0:
+                    radial_behind = 1
         axial_behind = 0
         if j_behind >= 0:
             if j_behind < nz:
@@ -880,20 +913,24 @@ if wp is not None:
         t = wp.clamp(t, F64(0.0), F64(1.0))
         r_e = r0 + t * (r1 - r0)
         z_e = z0 + t * (z1 - z0)
-        code = NORMAL_MINUS_R
+        code = code_r
         if axial_wall != 0:
             code = code_z
-        r_face = r_hi_c - F64(FACE_NUDGE) * dr0
+        r_face_out = r_hi_c - F64(FACE_NUDGE) * dr0
+        r_face_in = r_lo_c + F64(FACE_NUDGE) * dr0
         z_lo = z_lo_c + F64(FACE_NUDGE) * dz0
         z_hi = z_hi_c - F64(FACE_NUDGE) * dz0
         if axial_wall != 0:
-            r_e = wp.clamp(r_e, r_lo_c, r_face)
+            r_e = wp.clamp(r_e, r_lo_c, r_face_out)
             if code == NORMAL_MINUS_Z:
                 z_e = z_hi
             else:
                 z_e = z_lo
         else:
-            r_e = r_face
+            if code == NORMAL_PLUS_R:
+                r_e = r_face_in
+            else:
+                r_e = r_face_out
             z_e = wp.clamp(z_e, z_lo, z_hi)
         return wp.vec3d(r_e, z_e, F64(code))
 
@@ -947,34 +984,39 @@ if wp is not None:
                         nr, nz, plasma_cell,
                     )
                     code = int(crossing[2])
-                    speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
-                    speed = wp.sqrt(speed2)
-                    v_normal = state7[4]
-                    if code == NORMAL_MINUS_R:
-                        v_normal = state7[2]
-                    cos_inc = F64(1.0)
-                    if speed > F64(0.0):
-                        cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
-                    theta = wp.acos(cos_inc)
-                    energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
-                    yields = see_yields(energy_ev, theta, params)
-                    delta = yields[0]
-                    if params[P_ENFORCE_SCL] > F64(0.5):
-                        ex_imp = state7[5]
-                        ez_imp = state7[6]
-                        retarding = 0
-                        if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
-                            retarding = 1
-                        elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
-                            retarding = 1
-                        elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
-                            retarding = 1
-                        if retarding != 0 and delta > params[P_SCL_YIELD]:
-                            delta = params[P_SCL_YIELD]
-                    impact = F64(1.0)
-                    yield_sum = delta
-                    if delta > params[P_MAX_EMITTED]:
-                        clamped = F64(1.0)
+                    if params[P_INNER_RADIUS] > F64(0.0) and code == NORMAL_PLUS_Z and r_new < params[P_INNER_RADIUS]:
+                        delta = F64(0.0)
+                    else:
+                        speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
+                        speed = wp.sqrt(speed2)
+                        v_normal = state7[4]
+                        if code == NORMAL_MINUS_R or code == NORMAL_PLUS_R:
+                            v_normal = state7[2]
+                        cos_inc = F64(1.0)
+                        if speed > F64(0.0):
+                            cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
+                        theta = wp.acos(cos_inc)
+                        energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
+                        yields = see_yields(energy_ev, theta, params)
+                        delta = yields[0]
+                        if params[P_ENFORCE_SCL] > F64(0.5):
+                            ex_imp = state7[5]
+                            ez_imp = state7[6]
+                            retarding = 0
+                            if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_PLUS_R and ex_imp > F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
+                                retarding = 1
+                            elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
+                                retarding = 1
+                            if retarding != 0 and delta > params[P_SCL_YIELD]:
+                                delta = params[P_SCL_YIELD]
+                        impact = F64(1.0)
+                        yield_sum = delta
+                        if delta > params[P_MAX_EMITTED]:
+                            clamped = F64(1.0)
                 seed = seed_table[SEED_STREAMS * counter[0] + SEE_STREAM]
                 rng = wp.rand_init(seed, p)
                 u0 = F64(wp.randf(rng))
@@ -1077,7 +1119,7 @@ if wp is not None:
                 speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
                 speed = wp.sqrt(speed2)
                 v_normal = state7[4]
-                if code == NORMAL_MINUS_R:
+                if code == NORMAL_MINUS_R or code == NORMAL_PLUS_R:
                     v_normal = state7[2]
                 cos_inc = F64(1.0)
                 if speed > F64(0.0):
@@ -1332,7 +1374,7 @@ if wp is not None:
                 )
                 hit_code = int(crossing[2])
                 count_wall = 0
-                if hit_code == NORMAL_MINUS_R:
+                if hit_code == NORMAL_MINUS_R or hit_code == NORMAL_PLUS_R:
                     count_wall = 1
                 elif params[9] > F64(0.5):
                     if hit_code == NORMAL_PLUS_Z or hit_code == NORMAL_MINUS_Z:
@@ -1344,7 +1386,7 @@ if wp is not None:
                     speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new
                     speed = wp.sqrt(speed2)
                     v_normal = vz_new
-                    if hit_code == NORMAL_MINUS_R:
+                    if hit_code == NORMAL_MINUS_R or hit_code == NORMAL_PLUS_R:
                         v_normal = vr_new
                     cos_theta = F64(1.0)
                     if speed > F64(0.0):

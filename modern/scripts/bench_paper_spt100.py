@@ -226,7 +226,10 @@ def run_spt100_benchmark(
     enable_local_ecdi: bool = True,
     enable_sputtering: bool = True,
     enable_spatial_neutrals: bool = True,
-    neutral_time_acceleration: float = 150.0,
+    neutral_time_acceleration: float = 50.0,
+    enable_resampling: bool = False,
+    resampling_interval_steps: int = 2000,
+    resampling_target_ppc_max: int = 128,
     output_json: Path | None = None,
     output_md: Path | None = None,
     output_snapshot: Path | None = None,
@@ -264,6 +267,9 @@ def run_spt100_benchmark(
         enable_see=enable_see,
         enable_local_ecdi=enable_local_ecdi,
         enable_sputtering=enable_sputtering,
+        enable_resampling=enable_resampling,
+        resampling_interval_steps=resampling_interval_steps,
+        resampling_target_ppc_max=resampling_target_ppc_max,
     )
     div_check = verify_divergence_free(cfg.grid, psi, field_map.b_r_t, field_map.b_z_t)
     xs_e = load_spt100_cross_sections()
@@ -624,7 +630,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--series-interval", type=int, default=200, help="Diagnostics cadence in steps (default: 200)")
     parser.add_argument("--device-sync", type=int, default=50, help="Device sync/compaction cadence in steps (default: 50)")
     parser.add_argument("--shape-order", type=int, choices=(1, 2), default=2, help="Particle shape order: 1=CIC, 2=TSC (default: 2)")
-    parser.add_argument("--neutral-accel", type=float, default=150.0, help="Spatial neutral time acceleration factor (default: 150.0)")
+    parser.add_argument("--neutral-accel", type=float, default=50.0, help="Spatial neutral time acceleration factor (default: 50.0)")
+    parser.add_argument("--resampling", action="store_true", help="Enable conservative N-to-2 particle merging / splitting")
+    parser.add_argument("--resampling-interval", type=int, default=2000, help="Resampling cadence in steps when --resampling is set (default: 2000)")
+    parser.add_argument("--resampling-ppc-max", type=int, default=128, help="Maximum particles per cell before conservative N-to-2 merging (default: 128)")
     parser.add_argument("--no-step-graph", action="store_true", help="Disable CUDA step graph capture")
     parser.add_argument("--no-see", action="store_true", help="Disable BN secondary electron emission")
     parser.add_argument("--no-ecdi", action="store_true", help="Disable local ECDI anomalous transport closure")
@@ -659,6 +668,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_sputtering=not args.no_sputtering,
         enable_spatial_neutrals=not args.no_spatial_neutrals,
         neutral_time_acceleration=args.neutral_accel,
+        enable_resampling=args.resampling,
+        resampling_interval_steps=args.resampling_interval,
+        resampling_target_ppc_max=args.resampling_ppc_max,
         output_json=args.output_json,
         output_md=args.output_md,
         output_snapshot=args.output_snapshot,

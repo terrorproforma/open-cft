@@ -66,7 +66,7 @@ from .models import (
     PIC2DDeviceError,
     PIC2DValidationError,
 )
-from .see import NORMAL_MINUS_R, NORMAL_MINUS_Z, NORMAL_PLUS_Z
+from .see import NORMAL_MINUS_R, NORMAL_MINUS_Z, NORMAL_PLUS_R, NORMAL_PLUS_Z
 
 try:
     import warp as wp
@@ -622,7 +622,7 @@ if wp is not None:
                 )
                 hit_code = int(crossing[2])
                 count_wall = 0
-                if hit_code == NORMAL_MINUS_R:
+                if hit_code == NORMAL_MINUS_R or hit_code == NORMAL_PLUS_R:
                     count_wall = 1
                 elif params[SP_INCLUDE_FRONT_FACE] > F64(0.5):
                     if hit_code == NORMAL_PLUS_Z or hit_code == NORMAL_MINUS_Z:
@@ -634,7 +634,7 @@ if wp is not None:
                     speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new
                     speed = wp.sqrt(speed2)
                     v_normal = vz_new
-                    if hit_code == NORMAL_MINUS_R:
+                    if hit_code == NORMAL_MINUS_R or hit_code == NORMAL_PLUS_R:
                         v_normal = vr_new
                     cos_theta = F64(1.0)
                     if speed > F64(0.0):

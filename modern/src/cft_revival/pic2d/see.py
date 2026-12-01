@@ -99,9 +99,10 @@ HOBBS_WESSON_CRITICAL_YIELD_XE = 1.0 - 8.3 * float(np.sqrt(ELECTRON_MASS_KG / XE
 HOBBS_WESSON_SCL_DROP_TE = 1.02
 
 # Wall-normal codes shared by the CPU reference and the Warp kernels (the inward normal of the crossed face).
-NORMAL_MINUS_R = 0      # radial face of the last plasma cell: emit toward the axis
+NORMAL_MINUS_R = 0      # outer radial face of a plasma cell: emit toward -r (axis)
 NORMAL_MINUS_Z = 1      # axial face at the high-z side of the cell: emit toward -z
 NORMAL_PLUS_Z = 2       # axial face at the low-z side of the cell: emit toward +z
+NORMAL_PLUS_R = 3       # inner radial face of an annular plasma cell: emit toward +r
 
 # Emission point offset from the crossed face, in cell fractions (inside the plasma cell).
 FACE_NUDGE = 1.0e-6
@@ -419,16 +420,20 @@ def wall_crossing(grid: Grid2D, plasma_cell: np.ndarray, r_old: np.ndarray, z_ol
     j0 = np.clip(np.floor(fz0).astype(np.int64), 0, nz - 1)
     inf = np.inf
     with np.errstate(divide="ignore", invalid="ignore"):
-        t_r = np.where(fr1 > i0 + 1, (i0 + 1 - fr0) / (fr1 - fr0), inf)
+        r_outward = fr1 > i0 + 1
+        r_inward = (fr1 < i0) & (i0 > 0)
+        t_r = np.where(r_outward, (i0 + 1 - fr0) / (fr1 - fr0), np.where(r_inward, (i0 - fr0) / (fr1 - fr0), inf))
         forward = fz1 >= j0 + 1
         backward = fz1 < j0
         t_z = np.where(forward, (j0 + 1 - fz0) / (fz1 - fz0), np.where(backward, (j0 - fz0) / (fz1 - fz0), inf))
+    code_r = np.where(r_inward, NORMAL_PLUS_R, NORMAL_MINUS_R)
+    i_behind = np.where(r_inward, i0 - 1, i0 + 1)
     code_z = np.where(forward, NORMAL_MINUS_Z, NORMAL_PLUS_Z)
     j_behind = np.where(forward, j0 + 1, j0 - 1)
     # cell behind the radial face / behind the axial face (False when outside the box)
     radial_behind_plasma = np.zeros(fr0.shape, dtype=bool)
-    ok = i0 + 1 < nr
-    radial_behind_plasma[ok] = plasma_cell[i0[ok] + 1, j0[ok]]
+    ok = (i_behind >= 0) & (i_behind < nr)
+    radial_behind_plasma[ok] = plasma_cell[i_behind[ok], j0[ok]]
     axial_behind_plasma = np.zeros(fr0.shape, dtype=bool)
     ok = (j_behind >= 0) & (j_behind < nz)
     axial_behind_plasma[ok] = plasma_cell[i0[ok], j_behind[ok]]
@@ -444,13 +449,15 @@ def wall_crossing(grid: Grid2D, plasma_cell: np.ndarray, r_old: np.ndarray, z_ol
     t = np.clip(np.where(np.isfinite(t), t, 0.0), 0.0, 1.0)
     r_e = r_old + t * (r_new - r_old)
     z_e = z_old + t * (z_new - z_old)
-    code = np.where(radial_wall | fallback, NORMAL_MINUS_R, code_z).astype(np.int64)
+    code = np.where(radial_wall | fallback, code_r, code_z).astype(np.int64)
     # snap onto the face (nudged into the old cell) and clamp the tangential coordinate into the old cell
-    r_face = (i0 + 1 - FACE_NUDGE) * dr
+    r_face_out = (i0 + 1 - FACE_NUDGE) * dr
+    r_face_in = (i0 + FACE_NUDGE) * dr
     z_lo = z_min + (j0 + FACE_NUDGE) * dz
     z_hi = z_min + (j0 + 1 - FACE_NUDGE) * dz
     r_lo = i0 * dr
-    r_e = np.where(radial_wall | fallback, r_face, np.clip(r_e, r_lo, r_face))
+    r_radial_face = np.where(code == NORMAL_PLUS_R, r_face_in, r_face_out)
+    r_e = np.where(radial_wall | fallback, r_radial_face, np.clip(r_e, r_lo, r_face_out))
     z_e = np.where(axial_wall, np.where(code == NORMAL_MINUS_Z, z_hi, z_lo), np.clip(z_e, z_lo, z_hi))
     return r_e, z_e, code
 
@@ -470,9 +477,11 @@ def emission_velocities(speed: np.ndarray, code: np.ndarray, u1: np.ndarray, u2:
 def _orient(v_n: np.ndarray, v_a: np.ndarray, v_b: np.ndarray, code: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map (normal, tangential a, tangential b) onto (v_r, v_theta, v_z) for the inward-normal code."""
 
-    radial = code == NORMAL_MINUS_R
+    minus_r = code == NORMAL_MINUS_R
+    plus_r = code == NORMAL_PLUS_R
+    radial = minus_r | plus_r
     minus_z = code == NORMAL_MINUS_Z
-    vr = np.where(radial, -v_n, v_a)
+    vr = np.where(minus_r, -v_n, np.where(plus_r, v_n, v_a))
     vt = np.where(radial, v_a, v_b)
     vz = np.where(radial, v_b, np.where(minus_z, -v_n, v_n))
     return vr, vt, vz
@@ -528,7 +537,7 @@ def emit_secondaries(
     speed = np.sqrt(speed2)
     energy_ev = impact_kinetic_energy_j / (macro_weight * EV_J)
     if is_electron:
-        v_normal = np.where(code == NORMAL_MINUS_R, hit.vr_m_per_s, hit.vz_m_per_s)
+        v_normal = np.where((code == NORMAL_MINUS_R) | (code == NORMAL_PLUS_R), hit.vr_m_per_s, hit.vz_m_per_s)
         with np.errstate(invalid="ignore", divide="ignore"):
             cos_inc = np.where(speed > 0.0, np.abs(v_normal) / np.maximum(speed, 1e-300), 1.0)
         theta = np.arccos(np.clip(cos_inc, 0.0, 1.0))
@@ -598,6 +607,7 @@ __all__ = [
     "MATERIALS",
     "NORMAL_MINUS_R",
     "NORMAL_MINUS_Z",
+    "NORMAL_PLUS_R",
     "NORMAL_PLUS_Z",
     "YIELD_MODELS",
     "SEEConfig",

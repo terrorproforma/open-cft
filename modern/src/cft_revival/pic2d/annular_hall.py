@@ -556,13 +556,16 @@ def build_spt100_pic_config(
     use_exact_ecsim: bool = True,
     shape_order: int = 2,
     enable_spatial_neutrals: bool = True,
-    neutral_time_acceleration: float = 150.0,
+    neutral_time_acceleration: float = 50.0,
     neutral_substep_steps: int = 25,
     enable_see: bool = True,
     enable_local_ecdi: bool = True,
     enable_sputtering: bool = True,
-    cathode_current_a: float = 4.0,
-    cathode_max_current_a: float = 9.0,
+    cathode_current_a: float = 1.0,
+    cathode_max_current_a: float = 10.0,
+    enable_resampling: bool = False,
+    resampling_interval_steps: int = 2000,
+    resampling_target_ppc_max: int = 128,
 ) -> tuple[PIC2DConfig, MagneticFieldMap, np.ndarray]:
     """Assemble a full-physics Open-CFT ``PIC2DConfig`` + magnetic map for the SPT-100."""
 
@@ -670,10 +673,10 @@ def build_spt100_pic_config(
     local_ecdi = (
         LocalECDIConfig(
             enabled=True,
-            c_ecdi=0.25,
+            c_ecdi=0.22,
             mach_saturation=0.5,
-            alpha_min=0.02,
-            alpha_max=0.20,
+            alpha_min=0.008,
+            alpha_max=0.16,
             cusp_mirror_suppression=1.0,
             relaxation_factor=0.05,
         )
@@ -701,8 +704,20 @@ def build_spt100_pic_config(
         current_a=float(cathode_current_a),
         current_rule="continuity",
         max_current_a=float(max(cathode_max_current_a, cathode_current_a)),
-        continuity_relaxation_intervals=4.0,
+        continuity_relaxation_intervals=2.0,
     )
+
+    resampling_cfg = None
+    if enable_resampling:
+        from .particle_resampling import ResamplingConfig
+
+        resampling_cfg = ResamplingConfig(
+            target_ppc_min=8,
+            target_ppc_max=int(resampling_target_ppc_max),
+            min_weight=0.25,
+            max_weight_ratio=32.0,
+            velocity_bins_per_axis=2,
+        )
 
     limits = StabilityLimits(
         max_omega_pe_dt=20.0,
@@ -741,6 +756,8 @@ def build_spt100_pic_config(
         field_scheme=field_scheme,
         local_ecdi=local_ecdi,
         sputtering=sputtering,
+        resampling=resampling_cfg,
+        resampling_interval_steps=int(resampling_interval_steps) if enable_resampling else 0,
     )
     return config, field_map, psi
 
