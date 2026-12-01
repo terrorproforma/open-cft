@@ -446,4 +446,404 @@ __global__ void ecsim_mg_rbgs_5pt_f32_cuda_kernel(
     x[n] = (1.0f - omega) * x[n] + omega * gs;
 }
 
+// ============================================================================
+// T1.1: Single-Kernel Persistent Shared-Memory MG V-Cycle (1 block, 1024 threads)
+// ============================================================================
+// Replaces up to ~50 separate per-V-cycle CUDA kernel launches (and all coarse-level
+// global-memory writes) with ONE single-block dynamic-shared-memory launch.
+// Supports both:
+//   - fused_io = 1 (start_depth == 0): reads r_f64, scales by 1/sqrt(scalars[rr_slot]),
+//     runs full V(pre, post) cycle L0..L_last in shared memory, writes z_f64 = x0 * (r_norm / op_scale),
+//     and optionally reduces <r_f64, z_f64> into scalars[rz_slot] (when rz_slot >= 0).
+//   - fused_io = 0 (start_depth > 0): runs coarse sub-V-cycle L_{start}..L_last in shared
+//     memory (reading g_b[start] and writing g_x[start]) for giant grids where L0 > smem.
+
+struct MGLevelDesc {
+    const int*   active;
+    const float* diag;
+    const float* inv_diag;
+    const float* a_e;
+    const float* a_n;
+    const float* a_ne;
+    const float* a_nw;
+    const int*   r_idx;
+    const float* r_w;
+    const int*   p_idx;
+    const float* p_w;
+    float*       g_b;
+    float*       g_x;
+    int ni;
+    int nj;
+    int count;
+    int is_5pt;
+    int x_off;
+    int b_off;
+};
+
+__device__ __forceinline__ float _smem_apply_f32(
+    int n, int i, int j, int ni, int nj, int is_5pt,
+    const float* __restrict__ sx,
+    const float* __restrict__ diag,
+    const float* __restrict__ a_e,
+    const float* __restrict__ a_n,
+    const float* __restrict__ a_ne,
+    const float* __restrict__ a_nw
+) {
+    float acc = diag[n] * sx[n];
+    if (j + 1 < nj) acc += a_e[n] * sx[n + 1];
+    if (j > 0)      acc += a_e[n - 1] * sx[n - 1];
+    if (i + 1 < ni) {
+        acc += a_n[n] * sx[n + nj];
+        if (is_5pt == 0) {
+            if (j + 1 < nj) acc += a_ne[n] * sx[n + nj + 1];
+            if (j > 0)      acc += a_nw[n] * sx[n + nj - 1];
+        }
+    }
+    if (i > 0) {
+        acc += a_n[n - nj] * sx[n - nj];
+        if (is_5pt == 0) {
+            if (j > 0)      acc += a_ne[n - nj - 1] * sx[n - nj - 1];
+            if (j + 1 < nj) acc += a_nw[n - nj + 1] * sx[n - nj + 1];
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float _load_rhs(
+    const float* __restrict__ smem,
+    int b_off,
+    const float* __restrict__ g_b,
+    int n
+) {
+    return (b_off >= 0) ? smem[b_off + n] : g_b[n];
+}
+
+__device__ __forceinline__ void _smem_smooth_level(
+    const MGLevelDesc& L,
+    float* __restrict__ sx,
+    const float* __restrict__ smem,
+    float omega,
+    int sweeps,
+    int reverse
+) {
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+    const int count = L.count;
+    const int ni = L.ni;
+    const int nj = L.nj;
+    const int b_off = L.b_off;
+    const float* __restrict__ g_b = L.g_b;
+    const float one_m_w = 1.0f - omega;
+
+    if (L.is_5pt != 0) {
+        for (int sw = 0; sw < sweeps; ++sw) {
+            #pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int color = (reverse != 0) ? (1 - step) : step;
+                for (int n = tid; n < count; n += bdim) {
+                    if (L.active[n] == 0) {
+                        sx[n] = 0.0f;
+                        continue;
+                    }
+                    const int i = n / nj;
+                    const int j = n - i * nj;
+                    if (((i + j) & 1) != color) continue;
+                    float off = 0.0f;
+                    if (j + 1 < nj) off += L.a_e[n] * sx[n + 1];
+                    if (j > 0)      off += L.a_e[n - 1] * sx[n - 1];
+                    if (i + 1 < ni) off += L.a_n[n] * sx[n + nj];
+                    if (i > 0)      off += L.a_n[n - nj] * sx[n - nj];
+                    const float bn = _load_rhs(smem, b_off, g_b, n);
+                    const float gs = (bn - off) * L.inv_diag[n];
+                    sx[n] = one_m_w * sx[n] + omega * gs;
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        for (int sw = 0; sw < sweeps; ++sw) {
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int color = (reverse != 0) ? (3 - step) : step;
+                for (int n = tid; n < count; n += bdim) {
+                    if (L.active[n] == 0) {
+                        sx[n] = 0.0f;
+                        continue;
+                    }
+                    const int i = n / nj;
+                    const int j = n - i * nj;
+                    if ((((i & 1) << 1) | (j & 1)) != color) continue;
+                    float off = 0.0f;
+                    if (j + 1 < nj) off += L.a_e[n] * sx[n + 1];
+                    if (j > 0)      off += L.a_e[n - 1] * sx[n - 1];
+                    if (i + 1 < ni) {
+                        off += L.a_n[n] * sx[n + nj];
+                        if (j + 1 < nj) off += L.a_ne[n] * sx[n + nj + 1];
+                        if (j > 0)      off += L.a_nw[n] * sx[n + nj - 1];
+                    }
+                    if (i > 0) {
+                        off += L.a_n[n - nj] * sx[n - nj];
+                        if (j > 0)      off += L.a_ne[n - nj - 1] * sx[n - nj - 1];
+                        if (j + 1 < nj) off += L.a_nw[n - nj + 1] * sx[n - nj + 1];
+                    }
+                    const float bn = _load_rhs(smem, b_off, g_b, n);
+                    const float gs = (bn - off) * L.inv_diag[n];
+                    sx[n] = one_m_w * sx[n] + omega * gs;
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+__global__ void ecsim_mg_vcycle_persistent_f32_kernel(
+    const MGLevelDesc* __restrict__ levels,
+    int num_levels,
+    int pre_sweeps,
+    int post_sweeps,
+    float gs_omega,
+    int coarsest_half_sweeps,
+    int fused_io,
+    const double* __restrict__ r_f64,
+    double* __restrict__ z_f64,
+    double* __restrict__ scalars,
+    int rr_slot,
+    int op_scale_slot,
+    int rz_slot
+) {
+    extern __shared__ float smem[];
+    __shared__ double s_warp_rz[32];
+
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+
+    const MGLevelDesc L0 = levels[0];
+    float* sx0 = smem + L0.x_off;
+
+    double r_norm = 1.0;
+    double out_factor = 1.0;
+
+    if (fused_io != 0) {
+        const double rr = scalars[rr_slot];
+        if (!(rr > 0.0) || !isfinite(rr)) {
+            for (int n = tid; n < L0.count; n += bdim) {
+                z_f64[n] = 0.0;
+            }
+            if (rz_slot >= 0 && tid == 0) {
+                scalars[rz_slot] = 0.0;
+            }
+            return;
+        }
+        r_norm = sqrt(rr);
+        const double inv_r_norm = 1.0 / r_norm;
+        const double op_s = scalars[op_scale_slot];
+        out_factor = (op_s > 0.0) ? (r_norm / op_s) : r_norm;
+        if (L0.b_off >= 0) {
+            float* sb0 = smem + L0.b_off;
+            for (int n = tid; n < L0.count; n += bdim) {
+                sx0[n] = 0.0f;
+                sb0[n] = (L0.active[n] != 0) ? (float)(r_f64[n] * inv_r_norm) : 0.0f;
+            }
+        } else {
+            float* gb0 = L0.g_b;
+            for (int n = tid; n < L0.count; n += bdim) {
+                sx0[n] = 0.0f;
+                gb0[n] = (L0.active[n] != 0) ? (float)(r_f64[n] * inv_r_norm) : 0.0f;
+            }
+        }
+    } else {
+        if (L0.b_off >= 0) {
+            float* sb0 = smem + L0.b_off;
+            const float* gb0 = L0.g_b;
+            for (int n = tid; n < L0.count; n += bdim) {
+                sx0[n] = 0.0f;
+                sb0[n] = gb0[n];
+            }
+        } else {
+            for (int n = tid; n < L0.count; n += bdim) {
+                sx0[n] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Down-stroke: d = 0 .. num_levels - 2
+    for (int d = 0; d < num_levels - 1; ++d) {
+        const MGLevelDesc L = levels[d];
+        const MGLevelDesc C = levels[d + 1];
+        float* sx = smem + L.x_off;
+
+        if (pre_sweeps > 0) {
+            _smem_smooth_level(L, sx, smem, gs_omega, pre_sweeps, 0);
+        }
+
+        // Restrict residual: b_c = R (b_f - A_f x_f), x_c = 0
+        float* c_sx = smem + C.x_off;
+        float* c_sb = smem + C.b_off;
+        for (int c = tid; c < C.count; c += bdim) {
+            float acc = 0.0f;
+            const int base = c * 9;
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const int f = L.r_idx[base + k];
+                if (f >= 0 && L.active[f] != 0) {
+                    const int fi = f / L.nj;
+                    const int fj = f - fi * L.nj;
+                    const float ax = _smem_apply_f32(
+                        f, fi, fj, L.ni, L.nj, L.is_5pt,
+                        sx, L.diag, L.a_e, L.a_n, L.a_ne, L.a_nw
+                    );
+                    const float bf = _load_rhs(smem, L.b_off, L.g_b, f);
+                    acc += L.r_w[base + k] * (bf - ax);
+                }
+            }
+            c_sb[c] = acc;
+            c_sx[c] = 0.0f;
+        }
+        __syncthreads();
+    }
+
+    // Coarsest level: symmetric 4-color Gauss-Seidel (exact M = M^T > 0 symmetry)
+    {
+        const MGLevelDesc Lc = levels[num_levels - 1];
+        float* sx = smem + Lc.x_off;
+        const int count = Lc.count;
+        const int ni = Lc.ni;
+        const int nj = Lc.nj;
+
+        // If coarsest count <= blockDim.x, cache stencil weights in registers for ultra-fast SGS!
+        if (count <= bdim) {
+            int act = 0;
+            int color = -1;
+            float bn = 0.0f, id = 0.0f;
+            float w_e = 0.0f, w_w = 0.0f, w_n = 0.0f, w_s = 0.0f;
+            float w_ne = 0.0f, w_nw = 0.0f, w_se = 0.0f, w_sw = 0.0f;
+            int idx_e = 0, idx_w = 0, idx_n = 0, idx_s = 0;
+            int idx_ne = 0, idx_nw = 0, idx_se = 0, idx_sw = 0;
+            if (tid < count) {
+                act = Lc.active[tid];
+                if (act != 0) {
+                    const int i = tid / nj;
+                    const int j = tid - i * nj;
+                    color = ((i & 1) << 1) | (j & 1);
+                    bn = _load_rhs(smem, Lc.b_off, Lc.g_b, tid);
+                    id = Lc.inv_diag[tid];
+                    if (j + 1 < nj) { w_e = Lc.a_e[tid]; idx_e = tid + 1; }
+                    if (j > 0)      { w_w = Lc.a_e[tid - 1]; idx_w = tid - 1; }
+                    if (i + 1 < ni) {
+                        w_n = Lc.a_n[tid]; idx_n = tid + nj;
+                        if (j + 1 < nj) { w_ne = Lc.a_ne[tid]; idx_ne = tid + nj + 1; }
+                        if (j > 0)      { w_nw = Lc.a_nw[tid]; idx_nw = tid + nj - 1; }
+                    }
+                    if (i > 0) {
+                        w_s = Lc.a_n[tid - nj]; idx_s = tid - nj;
+                        if (j > 0)      { w_sw = Lc.a_ne[tid - nj - 1]; idx_sw = tid - nj - 1; }
+                        if (j + 1 < nj) { w_se = Lc.a_nw[tid - nj + 1]; idx_se = tid - nj + 1; }
+                    }
+                }
+            }
+            for (int sw = 0; sw < coarsest_half_sweeps; ++sw) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (act != 0 && color == c) {
+                        const float off = w_e * sx[idx_e] + w_w * sx[idx_w]
+                                        + w_n * sx[idx_n] + w_s * sx[idx_s]
+                                        + w_ne * sx[idx_ne] + w_nw * sx[idx_nw]
+                                        + w_se * sx[idx_se] + w_sw * sx[idx_sw];
+                        sx[tid] = (bn - off) * id;
+                    }
+                    __syncthreads();
+                }
+                #pragma unroll
+                for (int c = 3; c >= 0; --c) {
+                    if (act != 0 && color == c) {
+                        const float off = w_e * sx[idx_e] + w_w * sx[idx_w]
+                                        + w_n * sx[idx_n] + w_s * sx[idx_s]
+                                        + w_ne * sx[idx_ne] + w_nw * sx[idx_nw]
+                                        + w_se * sx[idx_se] + w_sw * sx[idx_sw];
+                        sx[tid] = (bn - off) * id;
+                    }
+                    __syncthreads();
+                }
+            }
+        } else {
+            for (int sw = 0; sw < coarsest_half_sweeps; ++sw) {
+                _smem_smooth_level(Lc, sx, smem, 1.0f, 1, 0);
+                _smem_smooth_level(Lc, sx, smem, 1.0f, 1, 1);
+            }
+        }
+    }
+
+    // Up-stroke: d = num_levels - 2 .. 0
+    for (int d = num_levels - 2; d >= 0; --d) {
+        const MGLevelDesc L = levels[d];
+        const MGLevelDesc C = levels[d + 1];
+        float* sx = smem + L.x_off;
+        const float* c_sx = smem + C.x_off;
+
+        // Prolongate: x_f += P x_c
+        for (int n = tid; n < L.count; n += bdim) {
+            if (L.active[n] == 0) {
+                sx[n] = 0.0f;
+                continue;
+            }
+            float acc = 0.0f;
+            const int base = n * 4;
+            #pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                const int c = L.p_idx[base + a];
+                if (c >= 0) {
+                    acc += L.p_w[base + a] * c_sx[c];
+                }
+            }
+            sx[n] += acc;
+        }
+        __syncthreads();
+
+        if (post_sweeps > 0) {
+            _smem_smooth_level(L, sx, smem, gs_omega, post_sweeps, 1);
+        }
+    }
+
+    // Write output (+ optional fused <r_f64, z_f64> reduction into scalars[rz_slot])
+    if (fused_io != 0) {
+        double rz_acc = 0.0;
+        for (int n = tid; n < L0.count; n += bdim) {
+            const double zv = (L0.active[n] != 0) ? ((double)sx0[n] * out_factor) : 0.0;
+            z_f64[n] = zv;
+            if (rz_slot >= 0) {
+                rz_acc += r_f64[n] * zv;
+            }
+        }
+        if (rz_slot >= 0) {
+            const unsigned mask = 0xffffffffu;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                rz_acc += __shfl_down_sync(mask, rz_acc, offset);
+            }
+            const int lane = tid & 31;
+            const int warp_id = tid >> 5;
+            if (lane == 0) {
+                s_warp_rz[warp_id] = rz_acc;
+            }
+            __syncthreads();
+            if (warp_id == 0) {
+                const int num_warps = bdim >> 5;
+                double total = (lane < num_warps) ? s_warp_rz[lane] : 0.0;
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    total += __shfl_down_sync(mask, total, offset);
+                }
+                if (lane == 0) {
+                    scalars[rz_slot] = total;
+                }
+            }
+        }
+    } else {
+        for (int n = tid; n < L0.count; n += bdim) {
+            L0.g_x[n] = sx0[n];
+        }
+    }
+}
+
 } // extern "C"

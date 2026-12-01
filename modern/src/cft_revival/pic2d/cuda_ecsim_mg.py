@@ -16,11 +16,14 @@ call captures natively inside ``wp.ScopedCapture`` CUDA graphs:
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import hashlib
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from .cuda_smem_deposit import (
     _compile_with_nvrtc,
@@ -38,6 +41,46 @@ except ImportError:  # pragma: no cover - optional dependency
 
 CU_MG_SRC_PATH = Path(__file__).resolve().parent / "cuda" / "ecsim_mg_kernels.cu"
 _INSTANCE_CACHE: dict[int, CudaECsimMGKernels | None] = {}
+
+_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97
+
+
+class _MGLevelDesc(ctypes.Structure):
+    """Exact 128-byte binary mirror of ``struct MGLevelDesc`` in ``ecsim_mg_kernels.cu``."""
+
+    _fields_ = [
+        ("active", ctypes.c_uint64),
+        ("diag", ctypes.c_uint64),
+        ("inv_diag", ctypes.c_uint64),
+        ("a_e", ctypes.c_uint64),
+        ("a_n", ctypes.c_uint64),
+        ("a_ne", ctypes.c_uint64),
+        ("a_nw", ctypes.c_uint64),
+        ("r_idx", ctypes.c_uint64),
+        ("r_w", ctypes.c_uint64),
+        ("p_idx", ctypes.c_uint64),
+        ("p_w", ctypes.c_uint64),
+        ("g_b", ctypes.c_uint64),
+        ("g_x", ctypes.c_uint64),
+        ("ni", ctypes.c_int32),
+        ("nj", ctypes.c_int32),
+        ("count", ctypes.c_int32),
+        ("is_5pt", ctypes.c_int32),
+        ("x_off", ctypes.c_int32),
+        ("b_off", ctypes.c_int32),
+    ]
+
+
+@dataclass
+class CudaMGVcyclePlan:
+    """Device-resident descriptor plan for the single-kernel persistent shared-memory V-cycle."""
+
+    start_depth: int
+    num_levels: int
+    smem_bytes: int
+    d_descs: Any
+    block_dim: int = 1024
 
 
 def get_cuda_ecsim_mg_kernels(device: Any) -> CudaECsimMGKernels | None:
@@ -88,6 +131,7 @@ class CudaECsimMGKernels:
             self._fn_dot_f64 = ctypes.c_void_p()
             self._fn_matvec_dot_f64 = ctypes.c_void_p()
             self._fn_rbgs_5pt = ctypes.c_void_p()
+            self._fn_vcycle_persistent = ctypes.c_void_p()
             _cu_check(
                 drv.cuModuleGetFunction(
                     ctypes.byref(self._fn_coarsest), self._module, b"ecsim_mg_coarsest_sgs4_smem_f32_kernel"
@@ -124,6 +168,27 @@ class CudaECsimMGKernels:
                 ),
                 "cuModuleGetFunction(rbgs_5pt)",
             )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_vcycle_persistent), self._module, b"ecsim_mg_vcycle_persistent_f32_kernel"
+                ),
+                "cuModuleGetFunction(vcycle_persistent)",
+            )
+            # Query device opt-in dynamic shared memory limit (e.g. 228 KB on RTX 5090 / H100, 164 KB on A100)
+            self._max_optin_smem = 49152
+            try:
+                cu_dev = ctypes.c_int(0)
+                if drv.cuDeviceGet(ctypes.byref(cu_dev), ctypes.c_int(int(self.device.ordinal))) == 0:
+                    optin = ctypes.c_int(0)
+                    if drv.cuDeviceGetAttribute(
+                        ctypes.byref(optin),
+                        ctypes.c_int(_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
+                        cu_dev,
+                    ) == 0 and optin.value > 0:
+                        self._max_optin_smem = int(optin.value)
+            except Exception:
+                pass
+            self._vcycle_smem_configured = 0
         self.arch = arch
 
     @staticmethod
@@ -425,5 +490,162 @@ class CudaECsimMGKernels:
             "cuLaunchKernel(rbgs_5pt)",
         )
 
+    def build_vcycle_plan(
+        self,
+        levels: list[Any],
+        *,
+        max_start_count: int = 4096,
+    ) -> CudaMGVcyclePlan | None:
+        """Build a persistent single-kernel shared-memory V-cycle plan for ``levels``.
 
-__all__ = ["CudaECsimMGKernels", "get_cuda_ecsim_mg_kernels"]
+        Finds the shallowest ``start_depth`` whose finest node count is at most
+        ``max_start_count`` (keeping large fine levels like ``L0 = 10,712`` multi-SM
+        across all SMs while collapsing all coarse levels ``L1..L_last`` into a single
+        1-block shared-memory launch) and whose full sub-V-cycle fits inside the GPU's
+        opt-in dynamic shared memory. Returns ``None`` if fewer than 2 levels fit.
+        """
+
+        n_tot = len(levels)
+        if n_tot < 2:
+            return None
+        budget_bytes = max(self._max_optin_smem - 4096, 32768)
+        budget_floats = budget_bytes // 4
+
+        chosen_start = -1
+        keep_start_b_in_smem = False
+        for start in range(n_tot - 1):
+            if int(levels[start].count) > max_start_count:
+                continue
+            sub = levels[start:]
+            x_floats = sum(int(lvl.count) for lvl in sub)
+            b_coarse_floats = sum(int(lvl.count) for lvl in sub[1:])
+            b_all_floats = x_floats
+            if x_floats + b_all_floats <= budget_floats:
+                chosen_start = start
+                keep_start_b_in_smem = True
+                break
+            if x_floats + b_coarse_floats <= budget_floats:
+                chosen_start = start
+                keep_start_b_in_smem = False
+                break
+        if chosen_start < 0:
+            return None
+
+        sub = levels[chosen_start:]
+        num_sub = len(sub)
+        descs = (_MGLevelDesc * num_sub)()
+        offset = 0
+        for idx, lvl in enumerate(sub):
+            x_off = offset
+            offset += int(lvl.count)
+            if idx > 0 or keep_start_b_in_smem:
+                b_off = offset
+                offset += int(lvl.count)
+            else:
+                b_off = -1
+            descs[idx] = _MGLevelDesc(
+                active=int(lvl.active.ptr),
+                diag=int(lvl.diag.ptr),
+                inv_diag=int(lvl.inv_diag.ptr),
+                a_e=int(lvl.a_e.ptr),
+                a_n=int(lvl.a_n.ptr),
+                a_ne=int(lvl.a_ne.ptr),
+                a_nw=int(lvl.a_nw.ptr),
+                r_idx=int(lvl.r_idx.ptr) if lvl.r_idx is not None else 0,
+                r_w=int(lvl.r_w.ptr) if lvl.r_w is not None else 0,
+                p_idx=int(lvl.p_idx.ptr) if lvl.p_idx is not None else 0,
+                p_w=int(lvl.p_w.ptr) if lvl.p_w is not None else 0,
+                g_b=int(lvl.b.ptr),
+                g_x=int(lvl.x.ptr),
+                ni=int(lvl.ni),
+                nj=int(lvl.nj),
+                count=int(lvl.count),
+                is_5pt=1 if (chosen_start + idx == 0) else 0,
+                x_off=x_off,
+                b_off=b_off,
+            )
+
+        smem_bytes = offset * 4
+        if smem_bytes > self._vcycle_smem_configured:
+            with wp.ScopedDevice(self.device):
+                _cu_check(
+                    self._drv.cuFuncSetAttribute(
+                        self._fn_vcycle_persistent,
+                        ctypes.c_int(_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES),
+                        ctypes.c_int(smem_bytes),
+                    ),
+                    "cuFuncSetAttribute(vcycle_persistent, max_smem)",
+                )
+            self._vcycle_smem_configured = smem_bytes
+
+        raw = np.frombuffer(bytes(descs), dtype=np.uint8).copy()
+        d_descs = wp.array(raw, dtype=wp.uint8, device=self.device)
+        return CudaMGVcyclePlan(
+            start_depth=chosen_start,
+            num_levels=num_sub,
+            smem_bytes=smem_bytes,
+            d_descs=d_descs,
+            block_dim=1024,
+        )
+
+    def vcycle_persistent(
+        self,
+        plan: CudaMGVcyclePlan,
+        *,
+        pre_sweeps: int,
+        post_sweeps: int,
+        gs_omega: float,
+        coarsest_half_sweeps: int,
+        fused_io: bool,
+        r_f64: Any = None,
+        z_f64: Any = None,
+        scalars: Any = None,
+        rr_slot: int = 5,
+        op_scale_slot: int = 7,
+        rz_slot: int = -1,
+    ) -> None:
+        """Launch the single-kernel persistent shared-memory MG V-cycle."""
+
+        c_descs = ctypes.c_void_p(int(plan.d_descs.ptr))
+        c_nlev = ctypes.c_int(int(plan.num_levels))
+        c_pre = ctypes.c_int(int(pre_sweeps))
+        c_post = ctypes.c_int(int(post_sweeps))
+        c_om = ctypes.c_float(float(gs_omega))
+        c_chs = ctypes.c_int(int(coarsest_half_sweeps))
+        c_fio = ctypes.c_int(1 if fused_io else 0)
+        c_r = ctypes.c_void_p(int(r_f64.ptr) if r_f64 is not None else 0)
+        c_z = ctypes.c_void_p(int(z_f64.ptr) if z_f64 is not None else 0)
+        c_sc = ctypes.c_void_p(int(scalars.ptr) if scalars is not None else 0)
+        c_rr = ctypes.c_int(int(rr_slot))
+        c_op = ctypes.c_int(int(op_scale_slot))
+        c_rz = ctypes.c_int(int(rz_slot))
+        params = (ctypes.c_void_p * 13)(
+            ctypes.addressof(c_descs),
+            ctypes.addressof(c_nlev),
+            ctypes.addressof(c_pre),
+            ctypes.addressof(c_post),
+            ctypes.addressof(c_om),
+            ctypes.addressof(c_chs),
+            ctypes.addressof(c_fio),
+            ctypes.addressof(c_r),
+            ctypes.addressof(c_z),
+            ctypes.addressof(c_sc),
+            ctypes.addressof(c_rr),
+            ctypes.addressof(c_op),
+            ctypes.addressof(c_rz),
+        )
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_vcycle_persistent,
+                ctypes.c_uint(1), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(int(plan.block_dim)), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(int(plan.smem_bytes)),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(vcycle_persistent)",
+        )
+
+
+__all__ = ["CudaECsimMGKernels", "CudaMGVcyclePlan", "get_cuda_ecsim_mg_kernels"]

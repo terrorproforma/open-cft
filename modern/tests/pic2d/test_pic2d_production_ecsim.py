@@ -456,3 +456,37 @@ def test_cuda_dsmc_vhs_neutral_collisions_conserve_momentum_and_energy() -> None
     var_z1 = float(np.average((vz1 - np.average(vz1, weights=w_np)) ** 2, weights=w_np))
     assert var_r1 > 1.5 * var_r0
     assert var_z1 < 0.85 * var_z0
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+@pytest.mark.parametrize(
+    ("nr", "nz", "expected_start_depth"),
+    [
+        (24, 72, 0),
+        (51, 205, 1),
+        (102, 410, 2),
+    ],
+)
+def test_cuda_t11_persistent_vcycle_exact_parity(nr: int, nz: int, expected_start_depth: int) -> None:
+    """T1.1 single-kernel persistent shared-memory V-cycle matches multi-launch MG to < 1e-12."""
+
+    assert wp is not None
+    dev = resolve_device("cuda:0")
+    geom = ChannelGeometry(bore_radius_m=0.0155, z_min_m=0.0, z_max_m=0.041, cone_start_z_m=0.041, exit_radius_m=0.0155)
+    grid = Grid2D(geom, nr, nz)
+    masks = build_mesh_masks(grid)
+    mg = WarpECsimMG(masks, dev, ECsimMGConfig(), device_coarsest=True, use_graph=False)
+    assert mg._vcycle_plan is not None
+    assert mg._vcycle_plan.start_depth == expected_start_depth
+
+    rhs = np.zeros((nr + 1, nz + 1), dtype=np.float64)
+    rhs[masks.unknown_node] = 1.0e-10
+    res_persistent = mg.solve(rhs, masks.cond_r, masks.cond_z)
+
+    mg._vcycle_plan = None
+    res_reference = mg.solve(rhs, masks.cond_r, masks.cond_z)
+
+    denom = max(float(np.max(np.abs(res_reference.phi_v))), 1.0e-30)
+    rel_err = float(np.max(np.abs(res_persistent.phi_v - res_reference.phi_v))) / denom
+    assert rel_err < 1.0e-12, f"Persistent V-cycle rel_err={rel_err:.3e} on {nr}x{nz}"
+

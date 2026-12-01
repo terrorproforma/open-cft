@@ -310,88 +310,88 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 04:28 UTC",
+    updated_utc: "2026-12-01 04:52 UTC",
     branch: "main",
-    head_commit: "7c6d0e7b",
-    pushed_origin: true,
-    tests_passed: 822,
-    tests_total: 822,
-    current_full_stack_sps: 640.8,
+    head_commit: "T1.1 landed",
+    pushed_origin: false,
+    tests_passed: 825,
+    tests_total: 825,
+    current_full_stack_sps: 745.0,
     target_tier1_sps: "1,100–1,400",
-    active_focus: "Profiler-driven Tier 1 order (RTX 5090 breakdown: poisson 59.9%, coulomb 7.3%, push 6.1%, see 5.8%, mcc 4.6%, deposit 3.7%): T1.1 Single-Kernel Persistent Shared-Memory MG V-Cycle (.cu) -> T1.2 Native .cu Fused Particle Super-Kernel -> T1.3 Async Device-Resident Sync, then Tier 2 (T2.1 Cut-Cell EB -> T2.2 Stretched Mesh/AMR -> T2.3 EM/Darwin -> T2.4 3D3V/Multi-GPU)."
+    active_focus: "T1.1 VERIFIED on RTX 5090 (51×205 graphed Poisson 0.883 → 0.577 ms, -34.7%; full-stack 640.8 → ~745 st/s steady-state; 9.7e-16 parity). Parallel worktree subagents are actively building T1.2, T1.3, T2.1, T2.2, T2.3, and T2.4 simultaneously; GCP 4× H100 10 µs sweep has 2/4 cases at 100%."
   },
   tiers: [
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
     { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." },
-    { id: "T1", name: "Tier 1 · Generic PIC Speed Frontiers", color: "var(--t1-color)", summary: "Weldsim-style persistent L1/shared-memory MG V-cycle, single-pass .cu particle super-kernel, and async GPU-resident sync." },
+    { id: "T1", name: "Tier 1 · Generic PIC Speed Frontiers", color: "var(--t1-color)", summary: "Weldsim-style persistent L1/shared-memory MG V-cycle (T1.1 verified), single-pass .cu particle super-kernel, and async GPU-resident sync." },
     { id: "T2", name: "Tier 2 · Generic PIC Physics & Generality", color: "var(--t2-color)", summary: "Cut-cell embedded boundaries, non-uniform stretched mesh / AMR, self-consistent EM / Darwin solver, and 3D3V / multi-GPU." }
   ],
   items: [
     // ---- TIER 1: SPEED FRONTIERS (ordered by measured RTX 5090 bottleneck share) ----
     {
-      id: "T1.1", tier: "T1", status: "building", stage: 1,
-      title: "Single-Kernel Persistent Shared-Memory MG V-Cycle (.cu Cooperative / Single-Block)",
-      target: "Field solve 59.9% of step → 4–5× faster (~641 → 1,000+ st/s); 0% accuracy loss",
-      contract: "Fuse all L0..L_coarse FP32 RBGS smooth, restriction, coarsest solve, and prolongation into ONE persistent .cu V-cycle kernel (eliminating ~145 CUDA launches/step at k=6). Exact FP64 residual <= tol verified every sync.",
-      details: "RTX 5090 phase profile revealed poisson is 59.9% of total step time (1.835 ms ungraphed / ~0.95 ms graphed across ~24 launches per V-cycle × 6 CG iters). Fusing the entire FP32 V-cycle into one persistent .cu kernel keeps L0..L_coarse resident in L2/shared memory with single-launch dispatch.",
-      files: "modern/src/cft_revival/pic2d/ecsim_mg_kernels.cu, cuda_ecsim_mg.py, warp_poisson_ecsim_mg.py",
-      commit: "in progress"
+      id: "T1.1", tier: "T1", status: "verified", stage: 3,
+      title: "Single-Kernel Persistent Shared-Memory MG V-Cycle (.cu 1-Block Hybrid)",
+      target: "Poisson -34.7% graphed (0.883 → 0.577 ms) / -74.5% ungraphed; 641 → ~745 st/s steady-state; 9.7e-16 parity",
+      contract: "Fuse all coarse MG levels (count ≤ 4096, e.g. L1..L4 on 51×205, L2..L5 on 102×410) into ONE 1024-thread dynamic-shared-memory .cu V-cycle kernel while keeping large fine levels (L0) multi-SM across 170 SMs. Exact FP64 parity < 1e-12.",
+      details: "Sweeping start_depth on RTX 5090 showed multi-SM L0 + persistent shared-memory L1..L4 (30.7 KB smem) beats both multi-launch baseline (0.883 ms) and single-SM L0 (1.223 ms), hitting 0.577 ms/solve on 51×205 and 0.971 ms/solve on 102×410. Fixed NVRTC sm_120 generic-pointer codegen via explicit _load_rhs(). 3/3 parametrized parity tests + 24/24 MG/CFT CUDA tests green.",
+      files: "modern/src/cft_revival/pic2d/cuda/ecsim_mg_kernels.cu, cuda_ecsim_mg.py, warp_poisson_ecsim_mg.py, test_pic2d_production_ecsim.py",
+      commit: "landing on main"
     },
     {
-      id: "T1.2", tier: "T1", status: "backlog", stage: 0,
+      id: "T1.2", tier: "T1", status: "building", stage: 1,
       title: "Native .cu Fused Particle Super-Kernel (Push + Deposit + Anomalous + MCC)",
       target: "40–60% particle-phase drop (~3× less VRAM traffic); 0% accuracy loss",
       contract: "Single native .cu launch fusing FP32/FP64 push + TSC/CIC deposit + Bohm/ECDI rotation + e-Xe null-collision MCC (with atomic ionization spawn flags). Exact distributional & conservation parity vs Warp reference.",
-      details: "Replaces separate global-memory particle sweeps per step (push 6.1% + mcc 4.6% + deposit 3.7% + spawn 2.9%) with one register-resident .cu super-kernel, cutting per-step global VRAM particle traffic ~3×.",
-      files: "modern/src/cft_revival/pic2d/cuda_super_particle.cu (planned), warp_backend.py",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building super_particle_kernel.cu, cuda_super_particle.py, and test_pic2d_super_particle_cuda.py.",
+      files: "modern/src/cft_revival/pic2d/cuda/super_particle_kernel.cu, cuda_super_particle.py, test_pic2d_super_particle_cuda.py",
+      commit: "worktree subagent"
     },
     {
-      id: "T1.3", tier: "T1", status: "backlog", stage: 0,
+      id: "T1.3", tier: "T1", status: "building", stage: 1,
       title: "Async Device-Resident Sync & Decoupled Neutral Substeps",
       target: "+15–25% end-to-end throughput with --spatial-neutrals active",
       contract: "Decouple host _sync() cadence (500–1000 steps) from neutral substep cadence (50 steps), moving particle compaction, Courant/overflow checks, and RLC boundary updates onto device-scheduled cadence without stalling the GPU queue.",
-      details: "Removes the forced every-50-step CPU-GPU pipeline flush when 2D spatial neutrals + DSMC are active, keeping the RTX 5090 / H100 CUDA graph queue 100% saturated across multi-microsecond runs.",
-      files: "modern/src/cft_revival/pic2d/warp_backend.py, warp_neutrals.py",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building async_sync.py (AsyncSyncConfig, SyncSchedulePlan, DeviceTelemetryRingBuffer) and test_pic2d_async_sync.py.",
+      files: "modern/src/cft_revival/pic2d/async_sync.py, test_pic2d_async_sync.py",
+      commit: "worktree subagent"
     },
 
     // ---- TIER 2: GENERIC PIC PHYSICS & GENERALITY ----
     {
-      id: "T2.1", tier: "T2", status: "backlog", stage: 0,
+      id: "T2.1", tier: "T2", status: "building", stage: 1,
       title: "Cut-Cell / Embedded-Boundary (EB) Sub-Cell Geometry",
       target: "2nd-order smooth oblique walls; zero staircase sheath/sputtering artifacts",
       contract: "Exact cell volume fractions & face apertures in finite-volume Poisson + exact analytic ray-segment surface intersection and surface normal for curved/tapered walls (e.g., +8.1° diverging cone, chamfered lips).",
-      details: "Replaces staircased cell masks with Johansen–Colella cut-cell conductances and exact oblique wall normals for both SEE emission and Yamamura angular sputtering.",
-      files: "modern/src/cft_revival/pic2d/mesh.py, cut_cell.py (planned)",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building cut_cell.py (Johansen–Colella EB conductances, analytic ray-wall intersection & Warp @wp.func) and test_pic2d_cut_cell.py.",
+      files: "modern/src/cft_revival/pic2d/cut_cell.py, test_pic2d_cut_cell.py",
+      commit: "worktree subagent"
     },
     {
-      id: "T2.2", tier: "T2", status: "backlog", stage: 0,
+      id: "T2.2", tier: "T2", status: "building", stage: 1,
       title: "Non-Uniform Stretched Mesh / Sheath-Refined Coordinate Mapping",
       target: "4–8× fewer cells for 10–25 µm Debye/sheath resolution",
       contract: "Smooth monotonic 1D tensor-product stretching r(ξ), z(η) with exact metric-weighted cylindrical finite-volume Poisson, metric-consistent charge/field gather, and O(1) analytic cell lookup.",
-      details: "Concentrates radial cells inside the ceramic sheath and axial cells across magnetic cusps & exit plane while keeping far-field plume coarse — delivering 20 µm sheath resolution at 100 µm cell-count speeds.",
-      files: "modern/src/cft_revival/pic2d/models.py, mesh.py, stretched_grid.py (planned)",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building stretched_mesh.py (sinh/tanh analytic O(1) maps + Warp @wp.func + cylindrical FV metrics) and test_pic2d_stretched_mesh.py.",
+      files: "modern/src/cft_revival/pic2d/stretched_mesh.py, test_pic2d_stretched_mesh.py",
+      commit: "worktree subagent"
     },
     {
-      id: "T2.3", tier: "T2", status: "backlog", stage: 0,
+      id: "T2.3", tier: "T2", status: "building", stage: 1,
       title: "Self-Consistent Electromagnetic / Darwin Solver (∇×E, ∇×B)",
       target: "Self-induced B_θ, inductive RF/helicon, high-current MPD & fusion-edge PIC",
       contract: "2D3V Darwin (magneto-inductive, radiation-free, large-dt compatible) + optional implicit Maxwell curl solver coupled to J_r, J_θ, J_z particle current deposition.",
-      details: "Extends Open-CFT beyond fixed-B0 electrostatic thrusters to self-field high-current discharges, inductive plasma sources, and electromagnetic instabilities without explicit light-speed CFL restrictions.",
-      files: "modern/src/cft_revival/pic2d/darwin_em.py (planned)",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building darwin_em.py (Ampère B_θ, Grad–Shafranov A_θ / B_rz, inductive E_θ = -dA_θ/dt, GPU current deposit) and test_pic2d_darwin_em.py.",
+      files: "modern/src/cft_revival/pic2d/darwin_em.py, test_pic2d_darwin_em.py",
+      commit: "worktree subagent"
     },
     {
-      id: "T2.4", tier: "T2", status: "backlog", stage: 0,
+      id: "T2.4", tier: "T2", status: "building", stage: 1,
       title: "3D3V Azimuthal / Multi-GPU Domain Decomposition (NCCL)",
       target: "First-principles 3D azimuthal E×B spokes & ECDI; >50M particles",
       contract: "Axial/azimuthal GPU domain decomposition with non-blocking particle migration + ghost-cell field halo exchange, plus 3D cylindrical/Cartesian (r, θ, z) mode resolving azimuthal ECDI without 2D closures.",
-      details: "Unlocks multi-GPU scaling across 4–8× H100 nodes and direct 3D kinetic simulation of rotating spokes and cross-field turbulence.",
-      files: "modern/src/cft_revival/pic3d/ (planned)",
-      commit: "queued"
+      details: "Parallel worktree subagent actively building azimuthal_3d.py (FBPIC-style azimuthal Fourier-mode 3D cylindrical Poisson + trilinear 3D PIC), domain_decomp.py (multi-GPU axial halo/migration + dynamic load balancing), and test_pic2d_3d_multigpu.py.",
+      files: "modern/src/cft_revival/pic2d/azimuthal_3d.py, domain_decomp.py, test_pic2d_3d_multigpu.py",
+      commit: "worktree subagent"
     },
 
     // ---- SECTION A: COMPLETED GENERAL PIC ENGINE ----
@@ -479,7 +479,8 @@ window.OPEN_CFT_TRACKER = {
       { name: "A5–A7 Exact ECsim + Ceramic + 2D DSMC", dt: "6.0", sps: "483.4", ms: "2.07", ns_min: "174.0", note: "Exact ECsim + Al₂O₃ ε_r=9.8 + SCL SEE + DSMC, pol=0" },
       { name: "A8 Uncoarsened 50 µm (102×410, 333k e-)", dt: "4.0", sps: "343.6", ms: "2.91", ns_min: "82.5", note: "4× cell count + Ceramic + DSMC, pol=0" },
       { name: "Full SOTA Stack (A1–A7 + B1–B3, 300k st)", dt: "4.0", sps: "640.8", ms: "1.56", ns_min: "153.8", note: "All physics + resampling + ECDI + Sputtering + RLC, pol=0" },
-      { name: "Tier 1 Target (T1.1 + T1.2 + T1.3)", dt: "4.0", sps: "1,100–1,400", ms: "0.71–0.91", ns_min: "264–336", note: "Fused .cu super-kernel + persistent MG + async sync (in progress)" }
+      { name: "T1.1 Hybrid Persistent Smem MG V-Cycle", dt: "4.0", sps: "~745 (699 cum.)", ms: "1.34", ns_min: "178.8", note: "Poisson -34.7% graphed (0.883→0.577 ms), 1.43M particles, 9.7e-16 parity" },
+      { name: "Tier 1 Target (T1.1 + T1.2 + T1.3)", dt: "4.0", sps: "1,100–1,400", ms: "0.71–0.91", ns_min: "264–336", note: "Fused .cu super-kernel + persistent MG + async sync (T1.2 & T1.3 building)" }
     ],
     geoms: [
       { name: "Straight 0° (1.5 mm)", sps: "640.8", f: "6.17 (7.4)", id: "6.37", div: "61.3°", er: "0.633 @2.8mm", life: "1,580" },
@@ -487,10 +488,10 @@ window.OPEN_CFT_TRACKER = {
       { name: "Converging -6.1° (1.5→0.9 mm)", sps: "646.0", f: "1.72 (2.3)", id: "1.91", div: "53.8°", er: "0.666 @2.8mm", life: "1,501" }
     ],
     gcp: [
-      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5)", state: "RUNNING", prog: "1.89M / 2.5M (75.7%)", rate: "499.0" },
-      { id: "sota_diverging_10us", desc: "Diverging +8.1°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "1.86M / 2.5M (74.6%)", rate: "498.3" },
-      { id: "sota_straight_10us", desc: "Straight 0°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "~1.8M / 2.5M (~72%)", rate: "~465" },
-      { id: "sota_converging_10us", desc: "Converging -6.1°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "Started 03:47 UTC", rate: "running" }
+      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" },
+      { id: "sota_diverging_10us", desc: "Diverging +8.1°, Al₂O₃ (ε_r=9.8)", state: "COMPLETED", prog: "2.50M / 2.5M (100%)", rate: "497.4" },
+      { id: "sota_straight_10us", desc: "Straight 0°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "2.23M / 2.5M (89.3%)", rate: "444.5" },
+      { id: "sota_converging_10us", desc: "Converging -6.1°, Al₂O₃ (ε_r=9.8)", state: "RUNNING", prog: "1.38M / 2.5M (55.4%)", rate: "466.9" }
     ]
   }
 };

@@ -1395,10 +1395,13 @@ class WarpECsimMG:
         self._init_pcg_graph: Any = None
         self._pcg_block_graph: Any = None
         self._cuda_mg: Any = None
+        self._vcycle_plan: Any = None
         if self.device.is_cuda:
             from .cuda_ecsim_mg import get_cuda_ecsim_mg_kernels
 
             self._cuda_mg = get_cuda_ecsim_mg_kernels(self.device)
+            if self._cuda_mg is not None and self.device_coarsest and self.config.smoother == "rbgs":
+                self._vcycle_plan = self._cuda_mg.build_vcycle_plan(self.levels)
         self.op_scale: float = 1.0
         if self.device_coarsest:
             wp.copy(
@@ -1728,6 +1731,16 @@ class WarpECsimMG:
             wp.copy(lvl.x, lvl.t)
 
     def _vcycle_device_f32(self, depth: int = 0) -> None:
+        if self._vcycle_plan is not None and depth == self._vcycle_plan.start_depth:
+            self._cuda_mg.vcycle_persistent(
+                self._vcycle_plan,
+                pre_sweeps=int(self.config.pre_sweeps),
+                post_sweeps=int(self.config.post_sweeps),
+                gs_omega=float(self.config.gs_omega),
+                coarsest_half_sweeps=max(1, self.coarsest_gs_sweeps // 2),
+                fused_io=False,
+            )
+            return
         lvl = self.levels[depth]
         if depth == len(self.levels) - 1:
             if self.device_coarsest:
@@ -1823,9 +1836,25 @@ class WarpECsimMG:
         else:
             self._vcycle_device_f32(0)
 
-    def _precondition_from_slot_raw(self, r_f64: Any, z_f64: Any, rr_slot: int) -> None:
+    def _precondition_from_slot_raw(self, r_f64: Any, z_f64: Any, rr_slot: int, *, rz_slot: int = -1) -> None:
         """Apply one FP32 V-cycle using device-resident ``d_scalars[rr_slot]`` and ``d_scalars[7]`` (capturable)."""
 
+        if self._vcycle_plan is not None and self._vcycle_plan.start_depth == 0:
+            self._cuda_mg.vcycle_persistent(
+                self._vcycle_plan,
+                pre_sweeps=int(self.config.pre_sweeps),
+                post_sweeps=int(self.config.post_sweeps),
+                gs_omega=float(self.config.gs_omega),
+                coarsest_half_sweeps=max(1, self.coarsest_gs_sweeps // 2),
+                fused_io=True,
+                r_f64=r_f64,
+                z_f64=z_f64,
+                scalars=self.d_scalars,
+                rr_slot=rr_slot,
+                op_scale_slot=7,
+                rz_slot=rz_slot,
+            )
+            return
         lvl0 = self.levels[0]
         wp.launch(
             ecsim_mg_scale_f64_to_f32_dev_kernel,
@@ -1840,6 +1869,8 @@ class WarpECsimMG:
             inputs=[lvl0.x, self.unknown, self.d_scalars, rr_slot, 7, z_f64],
             device=self.device,
         )
+        if rz_slot >= 0:
+            self._dot_to_slot(r_f64, z_f64, rz_slot)
 
     def precondition_device(self, r_f64: Any, z_f64: Any, r_norm: float) -> None:
         """Apply one dynamically-scaled FP32 V-cycle on device: ``z_f64 = M_f32^-1 r_f64``."""
@@ -1873,9 +1904,8 @@ class WarpECsimMG:
             device=self.device,
         )
         self._dot_to_slot(self.d_r, self.d_r, 5)
-        self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
+        self._precondition_from_slot_raw(self.d_r, self.d_z, 5, rz_slot=0)
         wp.copy(self.d_p, self.d_z)
-        self._dot_to_slot(self.d_r, self.d_z, 0)
 
     def _fixed_pcg_sequence(self, n_iters: int) -> None:
         """Issue ``n_iters`` graph-capturable MG-PCG iterations (skips unused final V-cycle)."""
@@ -1892,8 +1922,7 @@ class WarpECsimMG:
             )
             if k + 1 < count:
                 self._dot_to_slot(self.d_r, self.d_r, 5)
-                self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
-                self._dot_to_slot(self.d_r, self.d_z, 4)
+                self._precondition_from_slot_raw(self.d_r, self.d_z, 5, rz_slot=4)
                 wp.launch(ecsim_mg_pcg_beta_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
                 wp.launch(
                     ecsim_mg_pcg_dir_kernel,
@@ -1925,8 +1954,7 @@ class WarpECsimMG:
                 device=self.device,
             )
             self._dot_to_slot(self.d_r, self.d_r, 5)
-            self._precondition_from_slot_raw(self.d_r, self.d_z, 5)
-            self._dot_to_slot(self.d_r, self.d_z, 4)
+            self._precondition_from_slot_raw(self.d_r, self.d_z, 5, rz_slot=4)
             wp.launch(ecsim_mg_pcg_beta_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
             wp.launch(
                 ecsim_mg_pcg_dir_kernel,
