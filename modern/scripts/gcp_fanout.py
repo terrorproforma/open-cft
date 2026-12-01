@@ -555,8 +555,8 @@ def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
         "modern/data",
     ]
     if include_tests:
-        include_paths.extend(["modern/tests", "modern/visualization"])
-    py_only_dirs = ["modern/experiments"] if include_tests else []
+        include_paths.append("modern/tests")
+    py_only_dirs = ["modern/experiments", "modern/visualization"] if include_tests else []
     exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints", "results"}
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -596,7 +596,7 @@ def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
                                 added_arcs.add(arc)
         size_mb = tar_path.stat().st_size / (1024 * 1024)
         print(f"[bundle] Packed {tar_path.name} ({size_mb:.2f} MiB) -> {gcs_uri}", flush=True)
-        _run_gcloud(["storage", "cp", str(tar_path), gcs_uri, f"--project={GCP_PROJECT}"], timeout_s=180)
+        _run_gcloud(["storage", "cp", str(tar_path), gcs_uri, f"--project={GCP_PROJECT}"], timeout_s=300)
     return gcs_uri, bundle_name
 
 
