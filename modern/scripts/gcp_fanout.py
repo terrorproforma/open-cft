@@ -448,11 +448,11 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
     },
     {
         "id": "t2_stretched_straight_1us",
-        "label": "Tier 2.2 Sheath-Stretched Mesh (1us): Straight 0deg Al2O3 + Stretch(beta=2.5) + AsyncSync(250) (dt=4ps)",
+        "label": "Tier 2.2 Sheath-Stretched Mesh (1us): Straight 0deg Al2O3 + Stretch(beta=2.5) + AsyncSync(250) (dt=2ps CFL-safe)",
         "design": "brandt2016",
         "cathode_preset": "brandt-farfield",
         "grid_scale": 2,
-        "dt_ps": 4.0,
+        "dt_ps": 2.0,
         "macro_weight": "4.5e4",
         "neutral_weight_mult": "500",
         "dielectric_epsr": 9.8,
