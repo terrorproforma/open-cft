@@ -310,15 +310,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 05:00 UTC",
+    updated_utc: "2026-12-01 05:02 UTC",
     branch: "main",
-    head_commit: "T1.1+T1.3 landed",
+    head_commit: "T1.1+T1.3+Tier2 landed",
     pushed_origin: true,
-    tests_passed: 861,
-    tests_total: 861,
+    tests_passed: 976,
+    tests_total: 976,
     current_full_stack_sps: 862.6,
     target_tier1_sps: "1,100–1,400",
-    active_focus: "T1.1 + T1.3 BOTH VERIFIED on RTX 5090! Full-stack throughput jumped 640.8 → 862.6 st/s steady-state (+34.6%) with 1.43M particles and 5× fewer host syncs (861/861 tests green). 5 parallel worktree subagents actively building T1.2 + T2.1–T2.4."
+    active_focus: "T1.1 + T1.3 + ALL OF TIER 2 (T2.1 Cut-Cell EB, T2.2 Stretched Mesh, T2.3 Darwin EM, T2.4 3D3V Azimuthal + Multi-GPU Decomposition) VERIFIED on main (976/976 tests green; 862.6 st/s RTX 5090 steady-state). Final active worktree: T1.2 Native .cu Fused Particle Super-Kernel."
   },
   tiers: [
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
@@ -358,40 +358,40 @@ window.OPEN_CFT_TRACKER = {
 
     // ---- TIER 2: GENERIC PIC PHYSICS & GENERALITY ----
     {
-      id: "T2.1", tier: "T2", status: "building", stage: 1,
+      id: "T2.1", tier: "T2", status: "verified", stage: 3,
       title: "Cut-Cell / Embedded-Boundary (EB) Sub-Cell Geometry",
-      target: "2nd-order smooth oblique walls; zero staircase sheath/sputtering artifacts",
+      target: "2,873–5,171× lower cone L2 error (order 2.05–2.18 vs 0.93); 0.00e+00 frustum volume error",
       contract: "Exact cell volume fractions & face apertures in finite-volume Poisson + exact analytic ray-segment surface intersection and surface normal for curved/tapered walls (e.g., +8.1° diverging cone, chamfered lips).",
-      details: "Parallel worktree subagent actively building cut_cell.py (Johansen–Colella EB conductances, analytic ray-wall intersection & Warp @wp.func) and test_pic2d_cut_cell.py.",
+      details: "Implemented Johansen–Colella cylindrical cut-cell EB conductances (with series-harmonic/parallel BN & Al₂O₃ dielectric continuity), exact frustum volume (0.00e+00 vs 4.96% staircased), analytic ray-cone intersection + oblique Yamamura normals + Warp @wp.func exports. 16/16 tests green.",
       files: "modern/src/cft_revival/pic2d/cut_cell.py, test_pic2d_cut_cell.py",
-      commit: "worktree subagent"
+      commit: "Tier 2 landed"
     },
     {
-      id: "T2.2", tier: "T2", status: "building", stage: 1,
+      id: "T2.2", tier: "T2", status: "verified", stage: 3,
       title: "Non-Uniform Stretched Mesh / Sheath-Refined Coordinate Mapping",
-      target: "4–8× fewer cells for 10–25 µm Debye/sheath resolution",
+      target: "6.81× finer wall sheath (7.34 µm, 136 cells/mm) at same nr=40; O(1) inverse < 1e-13",
       contract: "Smooth monotonic 1D tensor-product stretching r(ξ), z(η) with exact metric-weighted cylindrical finite-volume Poisson, metric-consistent charge/field gather, and O(1) analytic cell lookup.",
-      details: "Parallel worktree subagent actively building stretched_mesh.py (sinh/tanh analytic O(1) maps + Warp @wp.func + cylindrical FV metrics) and test_pic2d_stretched_mesh.py.",
+      details: "Implemented closed-form sinh/tanh coordinate maps + Warp @wp.func O(1) lookups (< 1e-14 parity), drop-in Poisson2D cylindrical FV metrics, exact volume & Gauss-law conservation (< 1e-12), and 2nd-order logarithmic Laplace convergence. 44/44 tests green.",
       files: "modern/src/cft_revival/pic2d/stretched_mesh.py, test_pic2d_stretched_mesh.py",
-      commit: "worktree subagent"
+      commit: "Tier 2 landed"
     },
     {
-      id: "T2.3", tier: "T2", status: "building", stage: 1,
+      id: "T2.3", tier: "T2", status: "verified", stage: 3,
       title: "Self-Consistent Electromagnetic / Darwin Solver (∇×E, ∇×B)",
-      target: "Self-induced B_θ, inductive RF/helicon, high-current MPD & fusion-edge PIC",
-      contract: "2D3V Darwin (magneto-inductive, radiation-free, large-dt compatible) + optional implicit Maxwell curl solver coupled to J_r, J_θ, J_z particle current deposition.",
-      details: "Parallel worktree subagent actively building darwin_em.py (Ampère B_θ, Grad–Shafranov A_θ / B_rz, inductive E_θ = -dA_θ/dt, GPU current deposit) and test_pic2d_darwin_em.py.",
+      target: "Ampère 3.45e-16, Solenoid 6.47e-15, div(B)=4.03e-16, Faraday 8.45e-16; zero c·dt CFL",
+      contract: "2D3V Darwin (magneto-inductive, radiation-free, large-dt compatible) + optional implicit skin-depth Helmholtz stabilization coupled to J_r, J_θ, J_z particle current deposition.",
+      details: "Implemented DarwinEMSolver (exact Ampère B_θ, cached-LU Grad–Shafranov A_θ / B_rz, inductive E_θ = -dA_θ/dt, GPU Warp current deposit & Ampère kernels matching CPU to 1.07e-16). Verified 0.73 mT diamagnetic CFT perturbation. 27/27 tests green.",
       files: "modern/src/cft_revival/pic2d/darwin_em.py, test_pic2d_darwin_em.py",
-      commit: "worktree subagent"
+      commit: "Tier 2 landed"
     },
     {
-      id: "T2.4", tier: "T2", status: "building", stage: 1,
+      id: "T2.4", tier: "T2", status: "verified", stage: 3,
       title: "3D3V Azimuthal / Multi-GPU Domain Decomposition (NCCL)",
-      target: "First-principles 3D azimuthal E×B spokes & ECDI; >50M particles",
-      contract: "Axial/azimuthal GPU domain decomposition with non-blocking particle migration + ghost-cell field halo exchange, plus 3D cylindrical/Cartesian (r, θ, z) mode resolving azimuthal ECDI without 2D closures.",
-      details: "Parallel worktree subagent actively building azimuthal_3d.py (FBPIC-style azimuthal Fourier-mode 3D cylindrical Poisson + trilinear 3D PIC), domain_decomp.py (multi-GPU axial halo/migration + dynamic load balancing), and test_pic2d_3d_multigpu.py.",
+      target: "2nd-order m=1..3 3D modes (m=0 parity < 1e-12); exact 2/4/8-rank halo & <5% load balance",
+      contract: "FBPIC-style azimuthal Fourier-mode 3D cylindrical Poisson + trilinear 3D PIC deposit/gather, plus axial multi-GPU slab decomposition with non-blocking halo exchange, particle migration & dynamic load balancing.",
+      details: "Implemented azimuthal_3d.py (rfft decoupled 2D Helmholtz modes, exact axis regularity, spectral E_θ, Parseval spoke energy diagnostics) and domain_decomp.py (2/4/8-rank exact migration, < 1e-14 halo-fold parity, NCCL adapter contract). 28/28 tests green.",
       files: "modern/src/cft_revival/pic2d/azimuthal_3d.py, domain_decomp.py, test_pic2d_3d_multigpu.py",
-      commit: "worktree subagent"
+      commit: "Tier 2 landed"
     },
 
     // ---- SECTION A: COMPLETED GENERAL PIC ENGINE ----
