@@ -3440,6 +3440,19 @@ class Simulation:
         fn = getattr(self.backend, "external_circuit_summary", None)
         return None if fn is None else fn()
 
+    def export_b1_b3_state(self) -> dict[str, Any]:
+        """Export Section B1–B3 auxiliary states (ECDI alpha, sputtering tallies, RLC circuit)."""
+
+        fn = getattr(self.backend, "export_b1_b3_state", None)
+        return {} if fn is None else fn()
+
+    def load_b1_b3_state(self, payload: Mapping[str, Any]) -> None:
+        """Restore Section B1–B3 auxiliary states after ``load_state``."""
+
+        fn = getattr(self.backend, "load_b1_b3_state", None)
+        if fn is not None and payload:
+            fn(payload)
+
     def step_graph_state(self) -> bool | str:
         """CUDA-graph state of the step: ``True`` (captured), ``"lazy"`` (enabled, captured on the first step), ``False``."""
 

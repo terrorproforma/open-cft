@@ -19,6 +19,7 @@ from a rerun at roundoff level; the dynamical state does not.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite, sqrt
@@ -2804,6 +2805,50 @@ class WarpBackend:
         if self.external_circuit is None:
             return None
         return self.external_circuit.summary()
+
+    def export_b1_b3_state(self) -> dict[str, Any]:
+        """Export Section B1–B3 device/circuit states for lossless checkpointing."""
+
+        out: dict[str, Any] = {}
+        if self.local_ecdi is not None or self.sputter is not None:
+            self.flush()
+        if self.local_ecdi is not None:
+            out["ecdi_alpha_node"] = np.asarray(self.local_ecdi.d_alpha_node.numpy(), dtype=np.float64).copy()
+        if self.sputter is not None:
+            out["sputter_eroded_vol_col"] = np.asarray(self.sputter.d_eroded_vol_col.numpy(), dtype=np.float64).copy()
+            out["sputter_impacts_col"] = np.asarray(self.sputter.d_sputter_impacts_col.numpy(), dtype=np.float64).copy()
+            out["sputter_start_time_s"] = float(self._sputter_start_time_s)
+        if self.external_circuit is not None:
+            out["external_circuit_state"] = self.external_circuit.state.to_dict()
+        return out
+
+    def load_b1_b3_state(self, payload: Mapping[str, Any]) -> None:
+        """Restore Section B1–B3 device/circuit states after ``load_state``."""
+
+        if self.local_ecdi is not None and "ecdi_alpha_node" in payload:
+            arr = np.ascontiguousarray(np.asarray(payload["ecdi_alpha_node"], dtype=np.float64).ravel())
+            if arr.size != self.node_count:
+                raise PIC2DValidationError(f"ecdi_alpha_node size {arr.size} != node_count {self.node_count}")
+            wp.copy(self.local_ecdi.d_alpha_node, wp.array(arr, dtype=wp.float64, device=self.device))
+        if self.sputter is not None:
+            if "sputter_eroded_vol_col" in payload:
+                vol = np.ascontiguousarray(np.asarray(payload["sputter_eroded_vol_col"], dtype=np.float64).ravel())
+                if vol.size != self.nz:
+                    raise PIC2DValidationError(f"sputter_eroded_vol_col size {vol.size} != nz {self.nz}")
+                wp.copy(self.sputter.d_eroded_vol_col, wp.array(vol, dtype=wp.float64, device=self.device))
+            if "sputter_impacts_col" in payload:
+                imp = np.ascontiguousarray(np.asarray(payload["sputter_impacts_col"], dtype=np.float64).ravel())
+                if imp.size != self.nz:
+                    raise PIC2DValidationError(f"sputter_impacts_col size {imp.size} != nz {self.nz}")
+                wp.copy(self.sputter.d_sputter_impacts_col, wp.array(imp, dtype=wp.float64, device=self.device))
+            if "sputter_start_time_s" in payload:
+                self._sputter_start_time_s = float(payload["sputter_start_time_s"])
+        if self.external_circuit is not None and "external_circuit_state" in payload:
+            from .external_circuit import ExternalCircuitSolver, ExternalCircuitState
+
+            st = ExternalCircuitState.from_dict(payload["external_circuit_state"])
+            self.external_circuit = ExternalCircuitSolver(self.config.external_circuit, initial_state=st)
+            self.set_anode_potential(self.external_circuit.state.v_anode_v)
 
     def charge_maps(self) -> tuple[np.ndarray, np.ndarray]:
         """v2.0: node charge maps from the last deposit (positions at the start of the last step)."""

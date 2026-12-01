@@ -106,7 +106,7 @@ def _psi_from_bz(grid: Grid2D, bz: np.ndarray) -> np.ndarray:
     return psi
 
 
-def _save_checkpoint(ckpt_dir: Path, state: SimulationState) -> Path:
+def _save_checkpoint(ckpt_dir: Path, state: SimulationState, b1_b3: dict[str, Any] | None = None) -> Path:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     out = ckpt_dir / f"ckpt_step_{state.step:07d}.npz"
     tmp = ckpt_dir / f"ckpt_step_{state.step:07d}.tmp.npz"
@@ -128,6 +128,17 @@ def _save_checkpoint(ckpt_dir: Path, state: SimulationState) -> Path:
         payload["e_w"] = e.weight_mult
     if i.weight_mult is not None:
         payload["i_w"] = i.weight_mult
+    if b1_b3:
+        if "ecdi_alpha_node" in b1_b3:
+            payload["ecdi_alpha_node"] = np.asarray(b1_b3["ecdi_alpha_node"], dtype=np.float64)
+        if "sputter_eroded_vol_col" in b1_b3:
+            payload["sputter_eroded_vol_col"] = np.asarray(b1_b3["sputter_eroded_vol_col"], dtype=np.float64)
+        if "sputter_impacts_col" in b1_b3:
+            payload["sputter_impacts_col"] = np.asarray(b1_b3["sputter_impacts_col"], dtype=np.float64)
+        if "sputter_start_time_s" in b1_b3:
+            payload["sputter_start_time_s"] = np.float64(b1_b3["sputter_start_time_s"])
+        if "external_circuit_state" in b1_b3:
+            payload["external_circuit_json"] = np.array(json.dumps(b1_b3["external_circuit_state"]))
     if state.neutral_particles is not None:
         ns = state.neutral_particles
         np_p = ns.particles
@@ -158,7 +169,7 @@ def _save_checkpoint(ckpt_dir: Path, state: SimulationState) -> Path:
     return out
 
 
-def _load_latest_checkpoint(ckpt_dir: Path) -> tuple[SimulationState, Path] | None:
+def _load_latest_checkpoint(ckpt_dir: Path) -> tuple[SimulationState, Path, dict[str, Any]] | None:
     if not ckpt_dir.exists():
         return None
     ckpts = sorted(ckpt_dir.glob("ckpt_step_*.npz"))
@@ -191,7 +202,18 @@ def _load_latest_checkpoint(ckpt_dir: Path) -> tuple[SimulationState, Path] | No
         cumulative={str(k): float(v) for k, v in cum.items()},
         neutral_particles=ns_state,
     )
-    return st, latest
+    b1_b3: dict[str, Any] = {}
+    if "ecdi_alpha_node" in d:
+        b1_b3["ecdi_alpha_node"] = np.asarray(d["ecdi_alpha_node"], dtype=np.float64)
+    if "sputter_eroded_vol_col" in d:
+        b1_b3["sputter_eroded_vol_col"] = np.asarray(d["sputter_eroded_vol_col"], dtype=np.float64)
+    if "sputter_impacts_col" in d:
+        b1_b3["sputter_impacts_col"] = np.asarray(d["sputter_impacts_col"], dtype=np.float64)
+    if "sputter_start_time_s" in d:
+        b1_b3["sputter_start_time_s"] = float(d["sputter_start_time_s"].item())
+    if "external_circuit_json" in d:
+        b1_b3["external_circuit_state"] = json.loads(str(d["external_circuit_json"].item()))
+    return st, latest, b1_b3
 
 
 def _read_control(ctrl_path: Path, default_target_us: float) -> dict[str, Any]:
@@ -539,6 +561,7 @@ def main() -> None:
     parser.add_argument("--cuda-smem-deposit", action="store_true", help="Enable native .cu warp-aggregated / shared-memory int64 depositor")
     parser.add_argument("--dsmc-nn", action="store_true", help="Enable 2D GPU DSMC VHS neutral-neutral elastic collisions")
     parser.add_argument("--enforce-scl-see", action="store_true", help="Enable coarse-grid retarding-sheath Hobbs-Wesson SCL SEE clamping")
+    parser.add_argument("--see-material", choices=("auto", "BN", "Al2O3"), default="auto", help="Dielectric wall SEE material (auto = preset default)")
     parser.add_argument("--local-ecdi", action="store_true", help="Enable Section B1 self-consistent local ECDI alpha(r, z, t) closure")
     parser.add_argument("--ecdi-c", type=float, default=0.08, help="Local ECDI kinetic saturation prefactor c_ecdi")
     parser.add_argument("--ecdi-alpha-min", type=float, default=1.0e-3, help="Local ECDI minimum baseline alpha floor")
@@ -664,6 +687,8 @@ def main() -> None:
 
     if args.alpha > 0.0:
         bohm_alpha = float(args.alpha)
+    if args.see_material != "auto":
+        see_mat = str(args.see_material)
     an_profile = None
     if args.alpha_z_json is not None and args.alpha_z_json.exists():
         ecdi_data = json.loads(args.alpha_z_json.read_text(encoding="utf-8"))
@@ -901,8 +926,10 @@ def main() -> None:
 
     loaded_ckpt = _load_latest_checkpoint(ckpt_dir) if args.resume else None
     if loaded_ckpt is not None:
-        st_loaded, ckpt_path = loaded_ckpt
+        st_loaded, ckpt_path, b1_b3_loaded = loaded_ckpt
         sim.load_state(st_loaded)
+        if b1_b3_loaded:
+            sim.load_b1_b3_state(b1_b3_loaded)
         print(f"[RESUMED] Loaded checkpoint {ckpt_path.name} at step {st_loaded.step:,} ({st_loaded.time_s*1e9:.2f} ns)")
     else:
         if not args.resume:
@@ -941,7 +968,7 @@ def main() -> None:
 
             if cmd == "stop":
                 st = sim.export_state()
-                cp = _save_checkpoint(ckpt_dir, st)
+                cp = _save_checkpoint(ckpt_dir, st, sim.export_b1_b3_state())
                 _atomic_write_json(status_path, {
                     "state": "stopped",
                     "gpu": gpu_name,
@@ -964,7 +991,7 @@ def main() -> None:
             if cmd == "pause":
                 st = sim.export_state()
                 if st.step != last_ckpt_step:
-                    cp = _save_checkpoint(ckpt_dir, st)
+                    cp = _save_checkpoint(ckpt_dir, st, sim.export_b1_b3_state())
                     last_ckpt_step = st.step
                     msg = f"Paused at step {st.step:,} ({st.time_s*1e9:.1f} ns) — saved {cp.name}"
                 else:
@@ -990,7 +1017,7 @@ def main() -> None:
 
             if cmd == "checkpoint":
                 st = sim.export_state()
-                cp = _save_checkpoint(ckpt_dir, st)
+                cp = _save_checkpoint(ckpt_dir, st, sim.export_b1_b3_state())
                 last_ckpt_step = st.step
                 ctrl["command"] = "run"
                 _atomic_write_json(ctrl_path, ctrl)
@@ -1000,7 +1027,7 @@ def main() -> None:
                 st = sim.export_state()
                 saved_cp: Path | None = None
                 if st.step != last_ckpt_step:
-                    saved_cp = _save_checkpoint(ckpt_dir, st)
+                    saved_cp = _save_checkpoint(ckpt_dir, st, sim.export_b1_b3_state())
                     last_ckpt_step = st.step
                     print(f"[COMPLETED-CKPT] {saved_cp.name} at step {st.step:,} ({st.time_s*1e9:.1f} ns)", flush=True)
                 _atomic_write_json(status_path, {
@@ -1101,7 +1128,7 @@ def main() -> None:
 
             batch_cp: Path | None = None
             if st.step - last_ckpt_step >= args.ckpt_every:
-                batch_cp = _save_checkpoint(ckpt_dir, st)
+                batch_cp = _save_checkpoint(ckpt_dir, st, sim.export_b1_b3_state())
                 last_ckpt_step = st.step
                 print(f"[CKPT] {batch_cp.name} | t={row['time_ns']:.1f} ns | {ema_sps:.0f} steps/s | T={row['thrust_mn']:.3f} mN | Xe2+={row['n_xe2']} Xe3+={row['n_xe3']}")
 

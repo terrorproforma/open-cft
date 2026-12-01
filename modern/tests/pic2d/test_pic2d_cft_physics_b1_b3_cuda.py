@@ -274,3 +274,65 @@ def test_full_cft_stack_b1_b2_b3_with_ceramic_and_mixed_precision() -> None:
     assert ecdi is not None and np.isfinite(ecdi["alpha_mean"])
     assert erosion is not None and erosion["material"] == "Al2O3" and erosion["total_sputter_impacts"] > 0.0
     assert ckt is not None and ckt["steps"] == 4 and ckt["v_anode_v"] < 400.0
+
+
+def test_b1_b3_checkpoint_export_load_parity() -> None:
+    """Exporting and reloading B1–B3 state preserves ECDI alpha, sputter totals, and RLC state to machine precision."""
+    grid, field = _make_base_grid_and_field()
+    cfg = PIC2DConfig(
+        grid=grid,
+        potentials=BoundaryPotentials(anode_v=360.0, exit_v=0.0),
+        dt_s=4.0e-12,
+        macro_weight=5.0e5,
+        seed=505,
+        seed_plasma=SeedPlasmaConfig(density_per_m3=2.0e17, electron_temperature_ev=10.0, ion_temperature_ev=180.0),
+        injection=InjectionConfig(electron_current_a=0.08, electron_temperature_ev=2.0),
+        local_ecdi=LocalECDIConfig(enabled=True, c_ecdi=0.15, update_interval_steps=5),
+        sputtering=SputterConfig(enabled=True, material="BN", wall_thickness_m=1.0e-3),
+        external_circuit=ExternalCircuitConfig(
+            enabled=True,
+            supply_voltage_v=360.0,
+            resistance_ohm=15.0,
+            inductance_h=80.0e-6,
+            capacitance_f=0.08e-6,
+            cathode_keeper_drop_v=14.0,
+            cathode_impedance_ohm=3.0,
+        ),
+        field_scheme=_ecsim_field_scheme(),
+        poisson=PoissonConfig2D(method="device-direct", relative_tolerance=1e-7),
+        limits=_relaxed_limits(),
+        device_sync_steps=20,
+        series_interval_steps=20,
+        runtime_stability_check_steps=20,
+        ion_subcycle=2,
+    )
+    sim1 = Simulation(cfg, field, backend="warp-cuda", step_graph=True, fast_atomic_append=True)
+    sim1.advance(40, accumulate_from_step=0)
+    st1 = sim1.export_state()
+    aux1 = sim1.export_b1_b3_state()
+    ecdi1 = sim1.local_ecdi_summary()
+    er1 = sim1.erosion_summary()
+    ckt1 = sim1.external_circuit_summary()
+    assert ecdi1 is not None and er1 is not None and ckt1 is not None
+    assert er1["total_eroded_vol_m3"] > 0.0
+
+    # Restore into a fresh Simulation instance and verify exact machine-precision state parity
+    sim2 = Simulation(cfg, field, backend="warp-cuda", step_graph=True, fast_atomic_append=True)
+    sim2.load_state(st1)
+    sim2.load_b1_b3_state(aux1)
+    ecdi2 = sim2.local_ecdi_summary()
+    er2 = sim2.erosion_summary()
+    ckt2 = sim2.external_circuit_summary()
+    assert ecdi2 is not None and er2 is not None and ckt2 is not None
+    assert np.isclose(ecdi2["alpha_mean"], ecdi1["alpha_mean"], rtol=1e-12, atol=1e-12)
+    assert np.isclose(ecdi2["alpha_max"], ecdi1["alpha_max"], rtol=1e-12, atol=1e-12)
+    assert np.isclose(er2["total_eroded_vol_m3"], er1["total_eroded_vol_m3"], rtol=1e-12, atol=1e-30)
+    assert np.isclose(er2["peak_erosion_mm_khr"], er1["peak_erosion_mm_khr"], rtol=1e-12, atol=1e-12)
+    assert np.isclose(ckt2["v_cap_v"], ckt1["v_cap_v"], rtol=1e-12, atol=1e-12)
+    assert np.isclose(ckt2["i_supply_a"], ckt1["i_supply_a"], rtol=1e-12, atol=1e-12)
+    assert np.isclose(ckt2["v_anode_v"], ckt1["v_anode_v"], rtol=1e-12, atol=1e-12)
+    assert ckt2["steps"] == ckt1["steps"]
+    # Advance resumed sim cleanly to verify CUDA graph capture and continuation work seamlessly
+    sim2.advance(20, accumulate_from_step=40)
+    assert sim2.external_circuit_summary()["steps"] == ckt1["steps"] + 1
+
