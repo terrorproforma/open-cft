@@ -17,13 +17,13 @@ Merged UTC: `2026-12-01T08:46:44Z` | Reference workload: `brandt_1.4m` (`brandt2
 | `L0_explicit_cic` | Explicit CIC (ungraphed) | 384.6 | 1.728 | 1.00× | 181.8 | 3.657 | 1.00× | 335.8 | 1.979 | 1.00× |
 | `L1_ecsim_pregraph` | Exact ECsim-MG + TSC (ungraphed) | 64.9 | 9.425 | 0.17× | 27.3 | 22.371 | 0.15× | 49.3 | 12.391 | 0.15× |
 | `L2_ecsim_stepgraph` | + CUDA step graph capture | 180.3 | 3.392 | 0.47× | 97.1 | 6.295 | 0.53× | 135.6 | 4.511 | 0.40× |
-| `L3_plus_t11_hybrid_mg` | + T1.1 hybrid .cu smem MG | 333.6 | 1.834 | 0.87× | 180.1 | 3.394 | 0.99× | 335.1 | 1.822 | 1.00× |
-| `L4_plus_t13_async_sync` | + T1.3 async telemetry ring (sync=250) | 328.9 | 1.861 | 0.86× | 189.3 | 3.230 | 1.04× | 338.9 | 1.806 | 1.01× |
-| `L5_plus_w7_radix_coulomb` | + W7 radix-hash Coulomb shuffle | 370.7 | 1.649 | 0.96× | 208.6 | 2.930 | 1.15× | 364.1 | 1.678 | 1.08× |
-| `L6_plus_t21_cutcell` | + T2.1 cut-cell EB walls | 365.3 | 1.638 | 0.95× | 205.1 | 2.916 | 1.13× | 359.4 | 1.663 | 1.07× |
-| `L7_plus_t23_darwin` | + T2.3 Darwin EM | 366.7 | 1.630 | 0.95× | 204.8 | 2.921 | 1.13× | 364.3 | 1.641 | 1.09× |
-| `L8_t12_super_kernel` | + T1.2 native .cu super-kernel (CIC subset) | 631.5 | 0.965 | 1.64× | 428.8 | 1.422 | 2.36× | 637.9 | 0.954 | 1.90× |
-| `L9_baremetal_full_t12_fp32` | + T3 bare-metal full physics (T1.2 TSC + FP32) | 459.9 | 1.359 | 1.20× | 278.6 | 2.243 | 1.53× | 467.6 | 1.337 | 1.39× |
+| `L3` | + Hybrid fused-L0 / smem CUDA MG | 333.6 | 1.834 | 0.87× | 180.1 | 3.394 | 0.99× | 335.1 | 1.822 | 1.00× |
+| `L4` | + Async telemetry ring (sync=250) | 328.9 | 1.861 | 0.86× | 189.3 | 3.230 | 1.04× | 338.9 | 1.806 | 1.01× |
+| `L5` | + Radix-hash Coulomb shuffle | 370.7 | 1.649 | 0.96× | 208.6 | 2.930 | 1.15× | 364.1 | 1.678 | 1.08× |
+| `L6` | + Cut-cell EB walls | 365.3 | 1.638 | 0.95× | 205.1 | 2.916 | 1.13× | 359.4 | 1.663 | 1.07× |
+| `L7` | + Darwin EM (full FP64 stack) | 366.7 | 1.630 | 0.95× | 204.8 | 2.921 | 1.13× | 364.3 | 1.641 | 1.09× |
+| `L9` | + Fused TSC + FP32 SoA + Xe\*/Xe²⁺,³⁺ + CutCell | 447.9 | 1.353 | 1.16× | 268.1 | 2.258 | 1.47× | 450.6 | 1.345 | 1.34× |
+| `L8` | + Fused CUDA super-kernel (CIC/MCC/SEE/DSMC) | 631.5 | 0.965 | 1.64× | 428.8 | 1.422 | 2.36× | 637.9 | 0.954 | 1.90× |
 
 ## 3. Publication LaTeX Table
 
@@ -42,14 +42,14 @@ ID & Layer & st/s & ns/p-st & $\times$L0 & st/s & ns/p-st & $\times$L0 & st/s & 
 L0 & Explicit CIC (ungraphed) & 384.6 & 1.728 & 1.00$\times$ & 181.8 & 3.657 & 1.00$\times$ & 335.8 & 1.979 & 1.00$\times$ \\
 L1 & Exact ECsim-MG + TSC (ungraphed) & 64.9 & 9.425 & 0.17$\times$ & 27.3 & 22.371 & 0.15$\times$ & 49.3 & 12.391 & 0.15$\times$ \\
 L2 & + CUDA step graph capture & 180.3 & 3.392 & 0.47$\times$ & 97.1 & 6.295 & 0.53$\times$ & 135.6 & 4.511 & 0.40$\times$ \\
-L3 & + T1.1 hybrid .cu smem MG & 333.6 & 1.834 & 0.87$\times$ & 180.1 & 3.394 & 0.99$\times$ & 335.1 & 1.822 & 1.00$\times$ \\
-L4 & + T1.3 async telemetry ring (sync=250) & 328.9 & 1.861 & 0.86$\times$ & 189.3 & 3.230 & 1.04$\times$ & 338.9 & 1.806 & 1.01$\times$ \\
-L5 & + W7 radix-hash Coulomb shuffle & 370.7 & 1.649 & 0.96$\times$ & 208.6 & 2.930 & 1.15$\times$ & 364.1 & 1.678 & 1.08$\times$ \\
-L6 & + T2.1 cut-cell EB walls & 365.3 & 1.638 & 0.95$\times$ & 205.1 & 2.916 & 1.13$\times$ & 359.4 & 1.663 & 1.07$\times$ \\
-L7 & + T2.3 Darwin EM & 366.7 & 1.630 & 0.95$\times$ & 204.8 & 2.921 & 1.13$\times$ & 364.3 & 1.641 & 1.09$\times$ \\
+L3 & + Hybrid fused-L0 / smem CUDA MG & 333.6 & 1.834 & 0.87$\times$ & 180.1 & 3.394 & 0.99$\times$ & 335.1 & 1.822 & 1.00$\times$ \\
+L4 & + Async telemetry ring (sync=250) & 328.9 & 1.861 & 0.86$\times$ & 189.3 & 3.230 & 1.04$\times$ & 338.9 & 1.806 & 1.01$\times$ \\
+L5 & + Radix-hash Coulomb shuffle & 370.7 & 1.649 & 0.96$\times$ & 208.6 & 2.930 & 1.15$\times$ & 364.1 & 1.678 & 1.08$\times$ \\
+L6 & + Cut-cell EB walls & 365.3 & 1.638 & 0.95$\times$ & 205.1 & 2.916 & 1.13$\times$ & 359.4 & 1.663 & 1.07$\times$ \\
+L7 & + Darwin EM & 366.7 & 1.630 & 0.95$\times$ & 204.8 & 2.921 & 1.13$\times$ & 364.3 & 1.641 & 1.09$\times$ \\
 \midrule
-L8 & + T1.2 native .cu super-kernel (CIC subset) & 631.5 & 0.965 & 1.64$\times$ & 428.8 & 1.422 & 2.36$\times$ & 637.9 & 0.954 & 1.90$\times$ \\
-L9 & + T3 bare-metal full physics (T1.2 TSC + FP32) & 459.9 & 1.359 & 1.20$\times$ & 278.6 & 2.243 & 1.53$\times$ & 467.6 & 1.337 & 1.39$\times$ \\
+L9 & + Fused TSC + FP32 SoA + Xe$^*$/Xe$^{2+,3+}$ + CutCell & 447.9 & 1.353 & 1.16$\times$ & 268.1 & 2.258 & 1.47$\times$ & 450.6 & 1.345 & 1.34$\times$ \\
+L8 & + Fused CUDA super-kernel (CIC/MCC/SEE/DSMC) & 631.5 & 0.965 & 1.64$\times$ & 428.8 & 1.422 & 2.36$\times$ & 637.9 & 0.954 & 1.90$\times$ \\
 \bottomrule
 \end{tabular}
 \end{table*}
