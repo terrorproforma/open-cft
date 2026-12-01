@@ -1334,6 +1334,7 @@ class WarpECsimMG:
         device_coarsest: bool = False,
         coarsest_gs_sweeps: int = 24,
         block_iterations: int = 4,
+        fuse_l0: bool = True,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
@@ -1344,6 +1345,7 @@ class WarpECsimMG:
         self.device_coarsest = bool(device_coarsest)
         self.coarsest_gs_sweeps = int(max(4, coarsest_gs_sweeps))
         self.block_iterations = int(max(1, block_iterations))
+        self.fuse_l0 = bool(fuse_l0)
         self.nr, self.nz = masks.grid.cell_shape
         self.node_count = int(np.prod(masks.grid.node_shape))
         self.unknown_mask = masks.unknown_node
@@ -1775,6 +1777,78 @@ class WarpECsimMG:
                 )
             return
 
+        coarse = self.levels[depth + 1]
+        use_fused_l0 = (
+            self.fuse_l0
+            and self._cuda_mg is not None
+            and depth == 0
+            and self.config.smoother == "rbgs"
+        )
+        if use_fused_l0:
+            omega = float(self.config.gs_omega)
+            l0_in_t = False
+            if self.config.pre_sweeps >= 1:
+                for _ in range(self.config.pre_sweeps - 1):
+                    self._smooth_f32(0, reverse=False)
+                self._cuda_mg.rbgs_5pt_f32(lvl, omega, 0)
+                if self.config.post_sweeps >= 1:
+                    self._cuda_mg.l0_black_residual_restrict(
+                        lvl, coarse, omega, x_in=lvl.x, x_out=lvl.t
+                    )
+                    l0_in_t = True
+                elif omega == 1.0:
+                    self._cuda_mg.l0_black_residual_restrict(
+                        lvl, coarse, omega, x_in=lvl.x, x_out=lvl.x
+                    )
+                else:
+                    self._cuda_mg.l0_black_residual_restrict(
+                        lvl, coarse, omega, x_in=lvl.x, x_out=lvl.t
+                    )
+                    wp.copy(lvl.x, lvl.t)
+            else:
+                wp.launch(
+                    ecsim_mg_restrict_f32_kernel,
+                    dim=coarse.count,
+                    inputs=[
+                        lvl.x,
+                        lvl.b,
+                        lvl.active,
+                        lvl.ni,
+                        lvl.nj,
+                        lvl.diag,
+                        lvl.a_e,
+                        lvl.a_n,
+                        lvl.a_ne,
+                        lvl.a_nw,
+                        lvl.r_idx,
+                        lvl.r_w,
+                        coarse.b,
+                        coarse.x,
+                    ],
+                    device=self.device,
+                )
+
+            self._vcycle_device_f32(depth + 1)
+
+            if self.config.post_sweeps >= 1:
+                if not l0_in_t:
+                    wp.copy(lvl.t, lvl.x)
+                # Symmetric reverse post-smooth on L0 runs color=1 (Black) then color=0 (Red)
+                self._cuda_mg.l0_prolong_add_red(
+                    lvl, coarse, omega, color=1, x_in=lvl.t, x_out=lvl.x
+                )
+                self._cuda_mg.rbgs_5pt_f32(lvl, omega, 0)
+                for _ in range(self.config.post_sweeps - 1):
+                    self._smooth_f32(0, reverse=True)
+            else:
+                wp.launch(
+                    ecsim_mg_prolong_f32_kernel,
+                    dim=lvl.count,
+                    inputs=[coarse.x, lvl.p_idx, lvl.p_w, lvl.active, lvl.x],
+                    device=self.device,
+                )
+            return
+
         use_smem_smooth = (
             self._cuda_mg is not None
             and depth > 0
@@ -1788,7 +1862,6 @@ class WarpECsimMG:
             for _ in range(self.config.pre_sweeps):
                 self._smooth_f32(depth, reverse=False)
 
-        coarse = self.levels[depth + 1]
         wp.launch(
             ecsim_mg_restrict_f32_kernel,
             dim=coarse.count,

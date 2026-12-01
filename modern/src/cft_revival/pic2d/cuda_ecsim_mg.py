@@ -132,6 +132,8 @@ class CudaECsimMGKernels:
             self._fn_matvec_dot_f64 = ctypes.c_void_p()
             self._fn_rbgs_5pt = ctypes.c_void_p()
             self._fn_vcycle_persistent = ctypes.c_void_p()
+            self._fn_l0_black_res_restrict = ctypes.c_void_p()
+            self._fn_l0_prolong_add_red = ctypes.c_void_p()
             _cu_check(
                 drv.cuModuleGetFunction(
                     ctypes.byref(self._fn_coarsest), self._module, b"ecsim_mg_coarsest_sgs4_smem_f32_kernel"
@@ -173,6 +175,22 @@ class CudaECsimMGKernels:
                     ctypes.byref(self._fn_vcycle_persistent), self._module, b"ecsim_mg_vcycle_persistent_f32_kernel"
                 ),
                 "cuModuleGetFunction(vcycle_persistent)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_l0_black_res_restrict),
+                    self._module,
+                    b"mg_l0_black_residual_restrict_kernel",
+                ),
+                "cuModuleGetFunction(mg_l0_black_residual_restrict_kernel)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_l0_prolong_add_red),
+                    self._module,
+                    b"mg_l0_prolong_add_red_kernel",
+                ),
+                "cuModuleGetFunction(mg_l0_prolong_add_red_kernel)",
             )
             # Query device opt-in dynamic shared memory limit (e.g. 228 KB on RTX 5090 / H100, 164 KB on A100)
             self._max_optin_smem = 49152
@@ -488,6 +506,135 @@ class CudaECsimMGKernels:
                 ctypes.c_void_p(0),
             ),
             "cuLaunchKernel(rbgs_5pt)",
+        )
+
+    def l0_black_residual_restrict(
+        self,
+        fine: Any,
+        coarse: Any,
+        omega: float,
+        *,
+        x_in: Any | None = None,
+        x_out: Any | None = None,
+    ) -> None:
+        """Launch fused L0 Black RBGS + 5-pt residual + restriction into L1 (``coarse.b``, ``coarse.x=0``)."""
+
+        src = fine.x if x_in is None else x_in
+        dst = fine.t if x_out is None else x_out
+        if int(src.ptr) == int(dst.ptr) and float(omega) != 1.0:
+            raise PIC2DDeviceError("l0_black_residual_restrict requires distinct x_in/x_out when omega != 1.0")
+
+        c_xin = ctypes.c_void_p(int(src.ptr))
+        c_xout = ctypes.c_void_p(int(dst.ptr))
+        c_b = ctypes.c_void_p(int(fine.b.ptr))
+        c_act = ctypes.c_void_p(int(fine.active.ptr))
+        c_ni = ctypes.c_int(int(fine.ni))
+        c_nj = ctypes.c_int(int(fine.nj))
+        c_diag = ctypes.c_void_p(int(fine.diag.ptr))
+        c_id = ctypes.c_void_p(int(fine.inv_diag.ptr))
+        c_ae = ctypes.c_void_p(int(fine.a_e.ptr))
+        c_an = ctypes.c_void_p(int(fine.a_n.ptr))
+        c_om = ctypes.c_float(float(omega))
+        c_ri = ctypes.c_void_p(int(fine.r_idx.ptr))
+        c_rw = ctypes.c_void_p(int(fine.r_w.ptr))
+        c_nic = ctypes.c_int(int(coarse.ni))
+        c_njc = ctypes.c_int(int(coarse.nj))
+        c_bc = ctypes.c_void_p(int(coarse.b.ptr))
+        c_xc = ctypes.c_void_p(int(coarse.x.ptr))
+        params = (ctypes.c_void_p * 17)(
+            ctypes.addressof(c_xin),
+            ctypes.addressof(c_xout),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_act),
+            ctypes.addressof(c_ni),
+            ctypes.addressof(c_nj),
+            ctypes.addressof(c_diag),
+            ctypes.addressof(c_id),
+            ctypes.addressof(c_ae),
+            ctypes.addressof(c_an),
+            ctypes.addressof(c_om),
+            ctypes.addressof(c_ri),
+            ctypes.addressof(c_rw),
+            ctypes.addressof(c_nic),
+            ctypes.addressof(c_njc),
+            ctypes.addressof(c_bc),
+            ctypes.addressof(c_xc),
+        )
+        grid_x = max((int(fine.nj) + 15) // 16, 1)
+        grid_y = max((int(fine.ni) + 7) // 8, 1)
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_l0_black_res_restrict,
+                ctypes.c_uint(grid_x), ctypes.c_uint(grid_y), ctypes.c_uint(1),
+                ctypes.c_uint(16), ctypes.c_uint(8), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(mg_l0_black_residual_restrict_kernel)",
+        )
+
+    def l0_prolong_add_red(
+        self,
+        fine: Any,
+        coarse: Any,
+        omega: float,
+        color: int = 1,
+        *,
+        x_in: Any | None = None,
+        x_out: Any | None = None,
+    ) -> None:
+        """Launch fused L1 -> L0 prolongation + correction + immediate 5-pt RBGS pass."""
+
+        src = fine.t if x_in is None else x_in
+        dst = fine.x if x_out is None else x_out
+        if int(src.ptr) == int(dst.ptr):
+            raise PIC2DDeviceError("l0_prolong_add_red requires distinct x_in and x_out buffers")
+
+        c_xin = ctypes.c_void_p(int(src.ptr))
+        c_xout = ctypes.c_void_p(int(dst.ptr))
+        c_xc = ctypes.c_void_p(int(coarse.x.ptr))
+        c_pi = ctypes.c_void_p(int(fine.p_idx.ptr))
+        c_pw = ctypes.c_void_p(int(fine.p_w.ptr))
+        c_b = ctypes.c_void_p(int(fine.b.ptr))
+        c_act = ctypes.c_void_p(int(fine.active.ptr))
+        c_ni = ctypes.c_int(int(fine.ni))
+        c_nj = ctypes.c_int(int(fine.nj))
+        c_id = ctypes.c_void_p(int(fine.inv_diag.ptr))
+        c_ae = ctypes.c_void_p(int(fine.a_e.ptr))
+        c_an = ctypes.c_void_p(int(fine.a_n.ptr))
+        c_om = ctypes.c_float(float(omega))
+        c_col = ctypes.c_int(int(color))
+        params = (ctypes.c_void_p * 14)(
+            ctypes.addressof(c_xin),
+            ctypes.addressof(c_xout),
+            ctypes.addressof(c_xc),
+            ctypes.addressof(c_pi),
+            ctypes.addressof(c_pw),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_act),
+            ctypes.addressof(c_ni),
+            ctypes.addressof(c_nj),
+            ctypes.addressof(c_id),
+            ctypes.addressof(c_ae),
+            ctypes.addressof(c_an),
+            ctypes.addressof(c_om),
+            ctypes.addressof(c_col),
+        )
+        grid_x = max((int(fine.nj) + 15) // 16, 1)
+        grid_y = max((int(fine.ni) + 7) // 8, 1)
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_l0_prolong_add_red,
+                ctypes.c_uint(grid_x), ctypes.c_uint(grid_y), ctypes.c_uint(1),
+                ctypes.c_uint(16), ctypes.c_uint(8), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(mg_l0_prolong_add_red_kernel)",
         )
 
     def build_vcycle_plan(

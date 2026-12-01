@@ -846,4 +846,224 @@ __global__ void ecsim_mg_vcycle_persistent_f32_kernel(
     }
 }
 
+// ============================================================================
+// T3.2 Part A: Fused Multi-SM Fine-Level L0 RBGS + Residual + Restrict and
+//              Fused Bilinear Prolongation + Correction + RBGS Smoother
+// ============================================================================
+
+// Fuses the final Black (color=1) 5-point RBGS pass on L0 with immediate
+// residual evaluation r = b - A*x_new and 2D full-weighting / operator-dependent
+// restriction into L1's RHS b_coarse (and zeroes x_coarse), using a 2D shared-memory
+// tile (8x16 interior, 2-cell x halo -> 1-cell residual halo) so intermediate
+// residuals never touch global memory and each fine residual is computed once.
+//
+// Race-freedom:
+//   - When x_out != x_in: x_in is strictly read-only for all omega in (0, 2).
+//   - When x_out == x_in (allowed only when omega == 1.0f): Black updates read
+//     only Red neighbors (never modified) and write only interior Black nodes.
+__global__ void mg_l0_black_residual_restrict_kernel(
+    const float* __restrict__ x_in,
+    float* __restrict__ x_out,
+    const float* __restrict__ b,
+    const int* __restrict__ active,
+    int ni,
+    int nj,
+    const float* __restrict__ diag,
+    const float* __restrict__ inv_diag,
+    const float* __restrict__ a_e,
+    const float* __restrict__ a_n,
+    float omega,
+    const int* __restrict__ r_idx,
+    const float* __restrict__ r_w,
+    int ni_c,
+    int nj_c,
+    float* __restrict__ b_coarse,
+    float* __restrict__ x_coarse
+) {
+    constexpr int TILE_I = 8;
+    constexpr int TILE_J = 16;
+    constexpr int SX_I = TILE_I + 4;   // 12: [fi0 - 2, fi0 + 9]
+    constexpr int SX_J = TILE_J + 4;   // 20: [fj0 - 2, fj0 + 17]
+    constexpr int SR_I = TILE_I + 2;   // 10: [fi0 - 1, fi0 + 8]
+    constexpr int SR_J = TILE_J + 2;   // 18: [fj0 - 1, fj0 + 16]
+
+    __shared__ float s_x[SX_I][SX_J];
+    __shared__ float s_res[SR_I][SR_J];
+
+    const int fi0 = (int)blockIdx.y * TILE_I;
+    const int fj0 = (int)blockIdx.x * TILE_J;
+    const int tid = (int)threadIdx.y * TILE_J + (int)threadIdx.x;
+    const int bdim = TILE_I * TILE_J;  // 128
+    const bool in_place = (x_out == x_in);
+
+    // Stage 1: Populate s_x with post-Black (color=1) L0 values; write interior to x_out.
+    for (int idx = tid; idx < SX_I * SX_J; idx += bdim) {
+        const int si = idx / SX_J;
+        const int sj = idx - si * SX_J;
+        const int gi = fi0 - 2 + si;
+        const int gj = fj0 - 2 + sj;
+        float val = 0.0f;
+        if (gi >= 0 && gi < ni && gj >= 0 && gj < nj) {
+            const int n = gi * nj + gj;
+            const int act = active[n];
+            if (act != 0) {
+                if (((gi + gj) & 1) == 0) {
+                    val = x_in[n];
+                } else {
+                    float off = 0.0f;
+                    if (gj + 1 < nj) off += a_e[n] * x_in[n + 1];
+                    if (gj > 0)      off += a_e[n - 1] * x_in[n - 1];
+                    if (gi + 1 < ni) off += a_n[n] * x_in[n + nj];
+                    if (gi > 0)      off += a_n[n - nj] * x_in[n - nj];
+                    const float gs = (b[n] - off) * inv_diag[n];
+                    val = (omega == 1.0f) ? gs : ((1.0f - omega) * x_in[n] + omega * gs);
+                }
+            }
+            if (si >= 2 && si < TILE_I + 2 && sj >= 2 && sj < TILE_J + 2) {
+                if (!in_place || act == 0 || (((gi + gj) & 1) == 1)) {
+                    x_out[n] = val;
+                }
+            }
+        }
+        s_x[si][sj] = val;
+    }
+    __syncthreads();
+
+    // Stage 2: Compute 5-point residual r = b - A * x_new in 1-cell-halo shared tile s_res.
+    for (int idx = tid; idx < SR_I * SR_J; idx += bdim) {
+        const int ri = idx / SR_J;
+        const int rj = idx - ri * SR_J;
+        const int gi = fi0 - 1 + ri;
+        const int gj = fj0 - 1 + rj;
+        float rval = 0.0f;
+        if (gi >= 0 && gi < ni && gj >= 0 && gj < nj) {
+            const int n = gi * nj + gj;
+            if (active[n] != 0) {
+                const int si = ri + 1;
+                const int sj = rj + 1;
+                float ax = diag[n] * s_x[si][sj];
+                if (gj + 1 < nj) ax += a_e[n] * s_x[si][sj + 1];
+                if (gj > 0)      ax += a_e[n - 1] * s_x[si][sj - 1];
+                if (gi + 1 < ni) ax += a_n[n] * s_x[si + 1][sj];
+                if (gi > 0)      ax += a_n[n - nj] * s_x[si - 1][sj];
+                rval = b[n] - ax;
+            }
+        }
+        s_res[ri][rj] = rval;
+    }
+    __syncthreads();
+
+    // Stage 3: Restrict residuals from s_res into L1 coarse nodes owned by this tile.
+    const int ci_start = fi0 >> 1;
+    const int cj_start = fj0 >> 1;
+    const int ci_count = (TILE_I >> 1) + ((fi0 + TILE_I == ni && (ni & 1) == 0) ? 1 : 0);
+    const int cj_count = (TILE_J >> 1) + ((fj0 + TILE_J == nj && (nj & 1) == 0) ? 1 : 0);
+    const int n_coarse_tile = ci_count * cj_count;
+    if (tid < n_coarse_tile) {
+        const int lci = tid / cj_count;
+        const int lcj = tid - lci * cj_count;
+        const int ci = ci_start + lci;
+        const int cj = cj_start + lcj;
+        if (ci < ni_c && cj < nj_c) {
+            const int c = ci * nj_c + cj;
+            float acc = 0.0f;
+            const int base = c * 9;
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const int f = r_idx[base + k];
+                if (f >= 0 && active[f] != 0) {
+                    const int fi = f / nj;
+                    const int fj = f - fi * nj;
+                    const int ri = fi - (fi0 - 1);
+                    const int rj = fj - (fj0 - 1);
+                    acc += r_w[base + k] * s_res[ri][rj];
+                }
+            }
+            b_coarse[c] = acc;
+            x_coarse[c] = 0.0f;
+        }
+    }
+}
+
+// Fuses L1 -> L0 prolongation + correction (x_p = x_in + P * x_coarse) with an
+// immediate 5-point RBGS smoothing pass of the requested color (color=0 Red or
+// color=1 Black for symmetric reverse post-smoothing) via a 1-cell-halo shared tile.
+// Requires x_out != x_in so halo reads of x_in are strictly race-free.
+__global__ void mg_l0_prolong_add_red_kernel(
+    const float* __restrict__ x_in,
+    float* __restrict__ x_out,
+    const float* __restrict__ x_coarse,
+    const int* __restrict__ p_idx,
+    const float* __restrict__ p_w,
+    const float* __restrict__ b,
+    const int* __restrict__ active,
+    int ni,
+    int nj,
+    const float* __restrict__ inv_diag,
+    const float* __restrict__ a_e,
+    const float* __restrict__ a_n,
+    float omega,
+    int color
+) {
+    constexpr int TILE_I = 8;
+    constexpr int TILE_J = 16;
+    constexpr int SX_I = TILE_I + 2;   // 10: [fi0 - 1, fi0 + 8]
+    constexpr int SX_J = TILE_J + 2;   // 18: [fj0 - 1, fj0 + 16]
+
+    __shared__ float s_x[SX_I][SX_J];
+
+    const int fi0 = (int)blockIdx.y * TILE_I;
+    const int fj0 = (int)blockIdx.x * TILE_J;
+    const int tid = (int)threadIdx.y * TILE_J + (int)threadIdx.x;
+    const int bdim = TILE_I * TILE_J;  // 128
+
+    // Stage 1: Prolongate + add coarse correction into 1-cell-halo shared tile s_x.
+    for (int idx = tid; idx < SX_I * SX_J; idx += bdim) {
+        const int si = idx / SX_J;
+        const int sj = idx - si * SX_J;
+        const int gi = fi0 - 1 + si;
+        const int gj = fj0 - 1 + sj;
+        float val = 0.0f;
+        if (gi >= 0 && gi < ni && gj >= 0 && gj < nj) {
+            const int n = gi * nj + gj;
+            if (active[n] != 0) {
+                float acc = 0.0f;
+                const int base = n * 4;
+                #pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    const int c = p_idx[base + a];
+                    if (c >= 0) {
+                        acc += p_w[base + a] * x_coarse[c];
+                    }
+                }
+                val = x_in[n] + acc;
+            }
+        }
+        s_x[si][sj] = val;
+    }
+    __syncthreads();
+
+    // Stage 2: Immediate 5-point RBGS update on matching color; pass-through other color.
+    const int gi = fi0 + (int)threadIdx.y;
+    const int gj = fj0 + (int)threadIdx.x;
+    if (gi < ni && gj < nj) {
+        const int n = gi * nj + gj;
+        const int si = (int)threadIdx.y + 1;
+        const int sj = (int)threadIdx.x + 1;
+        if (active[n] == 0) {
+            x_out[n] = 0.0f;
+        } else if (((gi + gj) & 1) == color) {
+            float off = 0.0f;
+            if (gj + 1 < nj) off += a_e[n] * s_x[si][sj + 1];
+            if (gj > 0)      off += a_e[n - 1] * s_x[si][sj - 1];
+            if (gi + 1 < ni) off += a_n[n] * s_x[si + 1][sj];
+            if (gi > 0)      off += a_n[n - nj] * s_x[si - 1][sj];
+            const float gs = (b[n] - off) * inv_diag[n];
+            x_out[n] = (1.0f - omega) * s_x[si][sj] + omega * gs;
+        } else {
+            x_out[n] = s_x[si][sj];
+        }
+    }
+}
+
 } // extern "C"
