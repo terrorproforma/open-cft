@@ -336,6 +336,52 @@ window.OPEN_CFT_TRACKER = {
   ],
   items: [
     // ---- HALL THRUSTER GOLD-STANDARD BENCHMARKS (H1–H2): H100-VERIFIED ----
+    // ---- UNIVERSAL ELECTRIC PROPULSION EXPANSION (G1, G2, P6, M1, E4): BUILDING IN PARALLEL ----
+    {
+      id: "G1", tier: "P", status: "building", stage: 1,
+      title: "Gridded Ion Thruster (GIT) — NSTAR Single-Aperture 2D-rz Ion Optics & CEX Mo Erosion",
+      target: "Negative accel saddle (no backstreaming), ~40 km/s Xe+ beamlet, CEX Mo sputtering on -180 V grid",
+      contract: "Exact NSTAR TH15 aperture (d_s=1.91 mm +1100 V, d_a=1.14 mm -180 V, l_g=0.66 mm), FP64 <1e-11 Poisson, Miller CEX MCC, Yamamura Mo erosion.",
+      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU solver, CLI, and test suite before H100 fanout + 3D volumetric beamlet cutaway render.",
+      files: "git_ion_optics.py, bench_paper_git_optics.py, test_pic2d_git_optics.py",
+      commit: "in progress"
+    },
+    {
+      id: "G2", tier: "P", status: "building", stage: 1,
+      title: "Gridded Ion Thruster (GIT) — NSTAR Unscaled 30 cm Ring-Cusp Discharge Chamber",
+      target: "div(B)<1e-14 magnetic bucket (<5 mT interior, 150–200 mT cusps), eV/ion, η_u, Xe2+/Xe+ ratio",
+      contract: "Unscaled R=15 cm, L=16 cm 3-ring SmCo cusp chamber, Biagi Xe MCC + direct/stepwise Xe2+, screen flatness F_r vs Wirz & Katz (2005) / Goebel & Katz (2008).",
+      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU discharge solver, CLI, and test suite before H100 fanout + 3D magnetic bucket render.",
+      files: "git_discharge.py, bench_paper_git_discharge.py, test_pic2d_git_discharge.py",
+      commit: "in progress"
+    },
+    {
+      id: "P6", tier: "P", status: "building", stage: 1,
+      title: "LANDMARK 2D Radial-Azimuthal Penning Spoke Benchmark (Villafana 2021 / Powis 2025)",
+      target: "Spontaneous rotating m=1 Penning spoke (15–45 kHz), DST/FFT 2D Dirichlet Poisson <1e-13, <0.30 ns/p-st",
+      contract: "5×5 cm grounded cavity, B_z=10 mT, central Gaussian source S(r), exact int64 deposit, CUDA-graphed GPU stepping vs 6–7 code LANDMARK consensus.",
+      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU Penning spoke solver, CLI, and test suite before H100 fanout + 3D volumetric spoke render.",
+      files: "landmark_penning_2d.py, bench_paper_penning_spoke.py, test_pic2d_landmark_penning.py",
+      commit: "in progress"
+    },
+    {
+      id: "M1", tier: "P", status: "building", stage: 1,
+      title: "Magnetic Nozzle / Helicon Plume Expansion & Plasma Detachment (Ahedo–Merino / Takahashi)",
+      target: "Biot-Savart div(B)<1e-15 nozzle, ambipolar M>2.5 acceleration, diamagnetic J_θ thrust, inertial detachment",
+      contract: "2D3V kinetic magnetized e- + sonic Xe+ inflow across 30 mT throat, adiabatic mirror cooling, fitted polytropic γ_e, F_mag = ∫(-J_θ B_r)dV > 0, θ_ion < θ_B.",
+      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU magnetic nozzle solver, CLI, and test suite before H100 fanout + 3D nozzle plume render.",
+      files: "magnetic_nozzle.py, bench_paper_magnetic_nozzle.py, test_pic2d_magnetic_nozzle.py",
+      commit: "in progress"
+    },
+    {
+      id: "E4", tier: "P", status: "building", stage: 1,
+      title: "Electrospray / ILIS (MIT iEPS / BET-300) Hybrid GPU P3M Fragmenting Plume & ToF Spectrum",
+      target: "Exact 3D GPU PP 1/r^2 Coulomb (<1e-14) + PM extractor mesh, EMI-BF4 monomer/dimer/trimer fragmentation & ToF",
+      contract: "True hybrid P3M Ewald splitting off 5 µm Taylor-cone tip (+1.5 kV), field-induced dimer fragmentation, synthetic 0.5 m ToF ramp, θ_95(P3M) > θ_95(PM-only), η_p.",
+      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU P3M electrospray engine, CLI, and test suite before H100 fanout + 3D discrete-ion plume render.",
+      files: "electrospray_p3m.py, bench_paper_electrospray.py, test_pic2d_electrospray_p3m.py",
+      commit: "in progress"
+    },
     {
       id: "H1", tier: "P", status: "verified", stage: 3,
       title: "Charoy et al. (2019) LANDMARK 2D Axial-Azimuthal Hall Thruster Benchmark (H100)",
