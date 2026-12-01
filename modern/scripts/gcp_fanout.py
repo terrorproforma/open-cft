@@ -471,7 +471,7 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
             "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
             "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
             "--keeper-v", "15.0", "--keeper-r", "2.0",
-            "--stretched-mesh", "--stretch-r-beta", "2.5", "--async-sync", "--device-sync-steps", "250",
+            "--stretched-mesh", "--stretch-r-beta", "2.5", "--async-sync", "--device-sync-steps", "50",
         ],
     },
     {
