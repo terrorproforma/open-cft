@@ -556,7 +556,7 @@ def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
     ]
     if include_tests:
         include_paths.append("modern/tests")
-    exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints"}
+    exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints", "results"}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tar_path = Path(tmpdir) / bundle_name
