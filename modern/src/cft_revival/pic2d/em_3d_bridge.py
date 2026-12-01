@@ -275,6 +275,10 @@ class DarwinEMCoupler:
                 wp.copy(b_z_f32, wp.array(b_z_flat.astype(np.float32), dtype=wp.float32, device=dev))
             return b_r_tot, b_t_tot, b_z_tot
 
+        if hasattr(target, "set_magnetic_field") and callable(target.set_magnetic_field):
+            target.set_magnetic_field(b_r_tot, b_z_tot, b_t_tot)
+            return b_r_tot, b_t_tot, b_z_tot
+
         if hasattr(target, "field") and isinstance(target.field, MagneticFieldMap):
             target.field = MagneticFieldMap(
                 grid=self.grid,
@@ -285,7 +289,8 @@ class DarwinEMCoupler:
             return b_r_tot, b_t_tot, b_z_tot
 
         raise PIC2DValidationError(
-            f"unsupported update_backend of type {type(backend).__name__}: expected WarpBackend, CPUBackend, or Simulation"
+            f"unsupported update_backend of type {type(backend).__name__}: "
+            "expected WarpBackend, WarpAzimuthal3DEngine, Azimuthal3DMultiRankRunner, CPUBackend, or Simulation"
         )
 
     def step_from_state(

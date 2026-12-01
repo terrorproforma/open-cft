@@ -619,6 +619,38 @@ class AzimuthalPoissonResult3D:
     mode_residuals_l2: tuple[float, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class AzimuthalModalPoissonResult:
+    """Continuous spectral-azimuthal Fourier-mode Poisson output bundle.
+
+    Represents a real 3D field directly in cosine/sine harmonics without a
+    discrete ``theta`` grid:
+
+    .. math::
+
+        \\phi(r, z, \\theta) = \\phi_{\\cos}^{(0)}(r, z)
+        + \\sum_{m=1}^{M} \\left[
+            \\phi_{\\cos}^{(m)}(r, z) \\cos(m_{\\mathrm{eff}} \\theta)
+            + \\phi_{\\sin}^{(m)}(r, z) \\sin(m_{\\mathrm{eff}} \\theta)
+          \\right],
+
+    with ``phi_sin[0] == 0`` identically and exact axis regularity
+    ``phi_cos[m, 0, :] == phi_sin[m, 0, :] == 0`` for all ``m >= 1``.
+    """
+
+    phi_cos: np.ndarray
+    phi_sin: np.ndarray
+    e_r_cos: np.ndarray
+    e_r_sin: np.ndarray
+    e_theta_cos: np.ndarray
+    e_theta_sin: np.ndarray
+    e_z_cos: np.ndarray
+    e_z_sin: np.ndarray
+    mode_energies_j: np.ndarray
+    max_mode_residual_l2: float
+    mode_residuals_l2: tuple[float, ...]
+
+
 class AzimuthalPoisson3D:
     """Exact decoupled azimuthal Fourier-mode cylindrical Poisson solver.
 
@@ -1342,6 +1374,280 @@ class AzimuthalPoisson3D:
             extra_source_3d=extra_source_3d,
         )
 
+    def apply_mode_operator(self, mode: int, phi_m: np.ndarray) -> np.ndarray:
+        """Apply the discrete 2D cylindrical Helmholtz operator ``A_m`` for mode ``mode``."""
+
+        m = _integer("mode", mode, 0)
+        if m > self.active_max_mode:
+            raise PIC2DValidationError(f"mode ({m}) exceeds active_max_mode ({self.active_max_mode})")
+        arr = np.asarray(phi_m, dtype=np.float64)
+        if arr.shape != self.masks.grid.node_shape:
+            raise PIC2DValidationError(
+                f"phi_m must have shape {self.masks.grid.node_shape}, got {arr.shape}"
+            )
+        return self._apply_mode_operator(m, arr)
+
+    def electric_field_from_modal_potentials(
+        self,
+        phi_cos: np.ndarray,
+        phi_sin: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute modal ``(E_r, E_theta, E_z)`` cosine/sine arrays from ``(phi_cos, phi_sin)``."""
+
+        expected = (self.active_max_mode + 1, *self.masks.grid.node_shape)
+        pc = np.asarray(phi_cos, dtype=np.float64)
+        ps = np.asarray(phi_sin, dtype=np.float64)
+        if pc.shape != expected or ps.shape != expected:
+            raise PIC2DValidationError(f"phi_cos and phi_sin must have shape {expected}")
+        if not (np.isfinite(pc).all() and np.isfinite(ps).all()):
+            raise PIC2DValidationError("modal potentials must be finite")
+
+        n_modes = self.active_max_mode + 1
+        # Transpose to (nr+1, nz+1, 2*n_modes) to reuse exact 2nd-order FD stencils.
+        stacked = np.concatenate(
+            (np.moveaxis(pc, 0, -1), np.moveaxis(ps, 0, -1)),
+            axis=-1,
+        )
+        er_all = self._apply_rz_gradient(stacked, 0)
+        ez_all = self._apply_rz_gradient(stacked, 1)
+
+        e_r_cos = np.ascontiguousarray(np.moveaxis(er_all[:, :, :n_modes], -1, 0), dtype=np.float64)
+        e_r_sin = np.ascontiguousarray(np.moveaxis(er_all[:, :, n_modes:], -1, 0), dtype=np.float64)
+        e_z_cos = np.ascontiguousarray(np.moveaxis(ez_all[:, :, :n_modes], -1, 0), dtype=np.float64)
+        e_z_sin = np.ascontiguousarray(np.moveaxis(ez_all[:, :, n_modes:], -1, 0), dtype=np.float64)
+        e_theta_cos = np.zeros_like(e_r_cos)
+        e_theta_sin = np.zeros_like(e_r_sin)
+
+        plasma = self.masks.plasma_node
+        axis = self.masks.axis_node
+        r = self.masks.grid.r_m
+
+        e_r_cos[0, axis] = 0.0
+        e_r_sin[0, :, :] = 0.0
+        e_z_sin[0, :, :] = 0.0
+
+        for m in range(1, n_modes):
+            m_eff = self.config.effective_mode_number(m)
+            is_dipole = abs(m_eff - 1.0) <= 1.0e-12
+            if not is_dipole:
+                e_r_cos[m, axis] = 0.0
+                e_r_sin[m, axis] = 0.0
+            e_theta_cos[m, 1:, :] = -(m_eff / r[1:, None]) * ps[m, 1:, :]
+            e_theta_sin[m, 1:, :] = +(m_eff / r[1:, None]) * pc[m, 1:, :]
+            if is_dipole:
+                # Exact L'Hopital limit as r -> 0 for m_eff == 1:
+                # phi = (a cos + b sin) * r => E_r(0) = -(a cos + b sin), E_theta(0) = a sin - b cos
+                e_theta_cos[m, axis] = e_r_sin[m, axis]
+                e_theta_sin[m, axis] = -e_r_cos[m, axis]
+            else:
+                e_theta_cos[m, axis] = 0.0
+                e_theta_sin[m, axis] = 0.0
+
+        not_plasma = ~plasma
+        e_r_cos[:, not_plasma] = 0.0
+        e_r_sin[:, not_plasma] = 0.0
+        e_theta_cos[:, not_plasma] = 0.0
+        e_theta_sin[:, not_plasma] = 0.0
+        e_z_cos[:, not_plasma] = 0.0
+        e_z_sin[:, not_plasma] = 0.0
+        return e_r_cos, e_r_sin, e_theta_cos, e_theta_sin, e_z_cos, e_z_sin
+
+    def mode_energies_from_modal_potentials(
+        self,
+        phi_cos: np.ndarray,
+        phi_sin: np.ndarray,
+    ) -> np.ndarray:
+        """Exact Parseval 3D electrostatic field energy (joules) per mode ``m = 0 .. M``."""
+
+        n_modes = self.active_max_mode + 1
+        expected = (n_modes, *self.masks.grid.node_shape)
+        pc = np.asarray(phi_cos, dtype=np.float64)
+        ps = np.asarray(phi_sin, dtype=np.float64)
+        if pc.shape != expected or ps.shape != expected:
+            raise PIC2DValidationError(f"phi_cos and phi_sin must have shape {expected}")
+
+        cond_r = self.masks.cond_r
+        cond_z = self.masks.cond_z
+        sector = self.config.sector_fraction
+        energies = np.empty(n_modes, dtype=np.float64)
+
+        p0 = pc[0]
+        dr0 = p0[:-1, :] - p0[1:, :]
+        dz0 = p0[:, :-1] - p0[:, 1:]
+        energies[0] = 0.5 * sector * float(np.sum(cond_r * (dr0 * dr0)) + np.sum(cond_z * (dz0 * dz0)))
+
+        for m in range(1, n_modes):
+            cm = pc[m]
+            sm = ps[m]
+            drc = cm[:-1, :] - cm[1:, :]
+            drs = sm[:-1, :] - sm[1:, :]
+            dzc = cm[:, :-1] - cm[:, 1:]
+            dzs = sm[:, :-1] - sm[:, 1:]
+            rz_quad = float(
+                np.sum(cond_r * (drc * drc + drs * drs))
+                + np.sum(cond_z * (dzc * dzc + dzs * dzs))
+            )
+            th_quad = float(np.sum(self._mass_arrays[m][1:, :] * (cm[1:, :] ** 2 + sm[1:, :] ** 2)))
+            # Continuous azimuthal Parseval weight: mean(cos^2) = mean(sin^2) = 1/2 -> 0.5 * 0.5 = 0.25.
+            energies[m] = 0.25 * sector * (rz_quad + th_quad)
+
+        return energies
+
+    def solve_modal_coefficients(
+        self,
+        rho_cos: np.ndarray,
+        rho_sin: np.ndarray,
+        potentials: BoundaryPotentials | None = None,
+        *,
+        boundary_phi_cos: np.ndarray | None = None,
+        boundary_phi_sin: np.ndarray | None = None,
+        extra_source_cos: np.ndarray | None = None,
+        extra_source_sin: np.ndarray | None = None,
+    ) -> AzimuthalModalPoissonResult:
+        """Directly solve the per-mode cylindrical Poisson equations in continuous Fourier space.
+
+        Parameters
+        ----------
+        rho_cos, rho_sin:
+            Modal volume charge densities ``(M + 1, nr + 1, nz + 1)`` in :math:`\\mathrm{C/m^3}`
+            where ``rho(r, z, theta) = rho_cos[0] + sum_{m>=1} (rho_cos[m] cos(m_eff theta)
+            + rho_sin[m] sin(m_eff theta))``.
+        potentials:
+            Axisymmetric electrode boundary potentials (applied to ``m = 0`` cosine mode).
+            Mutually exclusive with ``boundary_phi_cos`` / ``boundary_phi_sin``.
+        boundary_phi_cos, boundary_phi_sin:
+            Optional modal Dirichlet potential arrays of shape ``(M + 1, nr + 1, nz + 1)``
+            applied on ``self.dirichlet_mask``.
+        extra_source_cos, extra_source_sin:
+            Optional additional integrated modal nodal sources (in full-ring coulombs,
+            e.g. modal dielectric wall surface charge) of shape ``(M + 1, nr + 1, nz + 1)``.
+        """
+
+        if potentials is not None and (boundary_phi_cos is not None or boundary_phi_sin is not None):
+            raise PIC2DValidationError(
+                "specify at most one of potentials or boundary_phi_cos/boundary_phi_sin"
+            )
+
+        n_modes = self.active_max_mode + 1
+        node_shape = self.masks.grid.node_shape
+        expected = (n_modes, *node_shape)
+
+        rc = np.asarray(rho_cos, dtype=np.float64)
+        rs = np.asarray(rho_sin, dtype=np.float64)
+        if rc.shape != expected or rs.shape != expected:
+            raise PIC2DValidationError(f"rho_cos and rho_sin must have shape {expected}")
+        if not (np.isfinite(rc).all() and np.isfinite(rs).all()):
+            raise PIC2DValidationError("rho_cos and rho_sin must be finite")
+
+        src_cos = rc * self._plasma_geom_vol[None, :, :]
+        src_sin = rs * self._plasma_geom_vol[None, :, :]
+        if extra_source_cos is not None:
+            ec = np.asarray(extra_source_cos, dtype=np.float64)
+            if ec.shape != expected or not np.isfinite(ec).all():
+                raise PIC2DValidationError(f"extra_source_cos must be finite with shape {expected}")
+            src_cos = src_cos + ec
+        if extra_source_sin is not None:
+            es = np.asarray(extra_source_sin, dtype=np.float64)
+            if es.shape != expected or not np.isfinite(es).all():
+                raise PIC2DValidationError(f"extra_source_sin must be finite with shape {expected}")
+            src_sin = src_sin + es
+
+        bc_cos = np.zeros(expected, dtype=np.float64)
+        bc_sin = np.zeros(expected, dtype=np.float64)
+        if boundary_phi_cos is not None:
+            b_c = np.asarray(boundary_phi_cos, dtype=np.float64)
+            if b_c.shape != expected or not np.isfinite(b_c).all():
+                raise PIC2DValidationError(f"boundary_phi_cos must be finite with shape {expected}")
+            bc_cos = np.where(self.dirichlet_mask[None, :, :], b_c, 0.0)
+        if boundary_phi_sin is not None:
+            b_s = np.asarray(boundary_phi_sin, dtype=np.float64)
+            if b_s.shape != expected or not np.isfinite(b_s).all():
+                raise PIC2DValidationError(f"boundary_phi_sin must be finite with shape {expected}")
+            bc_sin = np.where(self.dirichlet_mask[None, :, :], b_s, 0.0)
+        if potentials is not None:
+            bc_2d = boundary_potential_array(self.masks, potentials)
+            bc_cos[0] = np.where(self.dirichlet_mask, bc_2d, 0.0)
+        bc_sin[0, :, :] = 0.0
+
+        phi_cos = np.zeros(expected, dtype=np.float64)
+        phi_sin = np.zeros(expected, dtype=np.float64)
+        residuals: list[float] = []
+
+        for m in range(n_modes):
+            unknown_m = self._unknown_masks[m]
+            lu_m = self._lu_factors[m]
+
+            if m == 0:
+                bc_m = bc_cos[0].copy()
+                phi_m = bc_m.copy()
+                if lu_m is not None:
+                    rhs_full = src_cos[0] - self._apply_mode_operator(0, bc_m)
+                    rhs_u = rhs_full[unknown_m]
+                    if np.any(rhs_u):
+                        phi_m[unknown_m] = lu_m.solve(np.ascontiguousarray(rhs_u, dtype=np.float64))
+                    res_u = (src_cos[0] - self._apply_mode_operator(0, phi_m))[unknown_m]
+                    res_l2 = float(np.linalg.norm(res_u))
+                    rhs_l2 = float(np.linalg.norm(rhs_u))
+                    tol = self.relative_tolerance * max(rhs_l2, 1.0e-30)
+                    if not isfinite(res_l2) or (rhs_l2 > 0.0 and res_l2 > tol):
+                        raise PIC2DConvergenceError(
+                            f"AzimuthalPoisson3D modal solve m=0 failed residual contract: "
+                            f"residual={res_l2:.3e} > tol={tol:.3e}"
+                        )
+                    residuals.append(res_l2)
+                else:
+                    residuals.append(0.0)
+                phi_cos[0] = phi_m
+            else:
+                bc_c = bc_cos[m].copy()
+                bc_s = bc_sin[m].copy()
+                bc_c[self.masks.axis_node] = 0.0
+                bc_s[self.masks.axis_node] = 0.0
+                phi_c = bc_c.copy()
+                phi_s = bc_s.copy()
+                if lu_m is not None:
+                    rhs_c = src_cos[m] - self._apply_mode_operator(m, bc_c)
+                    rhs_s = src_sin[m] - self._apply_mode_operator(m, bc_s)
+                    rhs_pair = np.column_stack((rhs_c[unknown_m], rhs_s[unknown_m]))
+                    if np.any(rhs_pair):
+                        sol_pair = lu_m.solve(rhs_pair)
+                        phi_c[unknown_m] = sol_pair[:, 0]
+                        phi_s[unknown_m] = sol_pair[:, 1]
+                    res_c = (src_cos[m] - self._apply_mode_operator(m, phi_c))[unknown_m]
+                    res_s = (src_sin[m] - self._apply_mode_operator(m, phi_s))[unknown_m]
+                    res_l2 = float(np.hypot(np.linalg.norm(res_c), np.linalg.norm(res_s)))
+                    rhs_l2 = float(np.linalg.norm(rhs_pair))
+                    tol = self.relative_tolerance * max(rhs_l2, 1.0e-30)
+                    if not isfinite(res_l2) or (rhs_l2 > 0.0 and res_l2 > tol):
+                        raise PIC2DConvergenceError(
+                            f"AzimuthalPoisson3D modal solve m={m} failed residual contract: "
+                            f"residual={res_l2:.3e} > tol={tol:.3e}"
+                        )
+                    residuals.append(res_l2)
+                else:
+                    residuals.append(0.0)
+                phi_cos[m] = phi_c
+                phi_sin[m] = phi_s
+
+        e_r_cos, e_r_sin, e_theta_cos, e_theta_sin, e_z_cos, e_z_sin = (
+            self.electric_field_from_modal_potentials(phi_cos, phi_sin)
+        )
+        mode_energies = self.mode_energies_from_modal_potentials(phi_cos, phi_sin)
+        max_res = max(residuals) if residuals else 0.0
+        return AzimuthalModalPoissonResult(
+            phi_cos=phi_cos,
+            phi_sin=phi_sin,
+            e_r_cos=e_r_cos,
+            e_r_sin=e_r_sin,
+            e_theta_cos=e_theta_cos,
+            e_theta_sin=e_theta_sin,
+            e_z_cos=e_z_cos,
+            e_z_sin=e_z_sin,
+            mode_energies_j=mode_energies,
+            max_mode_residual_l2=max_res,
+            mode_residuals_l2=tuple(residuals),
+        )
+
 
 def charge_to_density_3d(
     masks: MeshMasks,
@@ -1591,6 +1897,7 @@ def gather_field_3d_cpu(
 
 
 __all__ = [
+    "AzimuthalModalPoissonResult",
     "AzimuthalModeConfig",
     "AzimuthalPoisson3D",
     "AzimuthalPoissonResult3D",
