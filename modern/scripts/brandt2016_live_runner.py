@@ -537,6 +537,8 @@ def main() -> None:
     parser.add_argument("--fast-atomic-append", action="store_true", help="Enable atomic-append SEE/spawn (Impact #1)")
     parser.add_argument("--particle-sort-interval", type=int, default=0, help="GPU cell-sort interval (Impact #1; 0=off)")
     parser.add_argument("--cuda-smem-deposit", action="store_true", help="Enable native .cu warp-aggregated / shared-memory int64 depositor")
+    parser.add_argument("--dsmc-nn", action="store_true", help="Enable 2D GPU DSMC VHS neutral-neutral elastic collisions")
+    parser.add_argument("--enforce-scl-see", action="store_true", help="Enable coarse-grid retarding-sheath Hobbs-Wesson SCL SEE clamping")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -722,6 +724,7 @@ def main() -> None:
             initial_profile="knudsen",
             max_ceiling_violation_fraction=5.0e-2,
             metastables=MetastableConfig(branching=(0.45, 0.35, 0.50, 0.35)),
+            neutral_neutral_collisions=bool(args.dsmc_nn),
         )
 
     masks = build_mesh_masks(grid, dielectric=diel_cfg)
@@ -745,7 +748,7 @@ def main() -> None:
         ),
         cathode=cathode_cfg,
         anomalous=AnomalousCollisionConfig(alpha=bohm_alpha, model=ANOMALOUS_MODEL_ROTATION, alpha_z_profile=an_profile),
-        see=SEEConfig(enabled=True, material=see_mat),
+        see=SEEConfig(enabled=True, material=see_mat, enforce_space_charge_limit=bool(args.enforce_scl_see)),
         coulomb=CoulombConfig(enabled=True, cycle_steps=5, ordering_mode="radix"),
         neutrals_spatial=spatial_cfg,
         xe2=Xe2PlusConfig(
@@ -826,7 +829,7 @@ def main() -> None:
         field,
         cross_sections=xs_v2,
         backend="warp-cuda",
-        step_graph=(not args.exact_ecsim),
+        step_graph=(args.ecsim_solver != "mass-matrix"),
         fast_atomic_append=bool(args.fast_atomic_append),
         particle_sort_interval=int(args.particle_sort_interval),
         use_cuda_smem_deposit=bool(args.cuda_smem_deposit),

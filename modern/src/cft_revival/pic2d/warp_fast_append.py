@@ -44,7 +44,7 @@ import numpy as np
 
 from .kernels import FIXED_POINT_SCALE
 from .models import ELECTRON_MASS_KG, ParticleArrays, PIC2DValidationError
-from .see import NORMAL_MINUS_R
+from .see import NORMAL_MINUS_R, NORMAL_MINUS_Z, NORMAL_PLUS_Z
 
 try:
     import warp as wp
@@ -156,11 +156,13 @@ if wp is not None:
     )
     from .warp_see import (
         P_BODY_RADIUS,
+        P_ENFORCE_SCL,
         P_ION_YIELD,
         P_MAX_EMITTED,
+        P_SCL_YIELD,
         P_THERMAL,
         SEE_STREAM,
-        see_impact_state,
+        see_impact_state_ex,
         see_orient,
         see_wall_crossing,
         see_yields,
@@ -348,6 +350,11 @@ if wp is not None:
         see_columns: wp.array(dtype=F64),
         see_column_energy: wp.array(dtype=F64),
         flag_bound: int,
+        phi_arr: wp.array(dtype=F64),
+        fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int,
+        shape_order: int,
+        pusher_mode: int,
     ):
         """Fused single-pass SEE sample + atomic-append spawn (zero prefix scan).
 
@@ -372,11 +379,12 @@ if wp is not None:
                     active = 1
         if active != 0:
             hit[p] = 0
-            state6 = see_impact_state(
-                p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, dr, dz, z_min, nr, nz, charge, mass, dt
+            state7 = see_impact_state_ex(
+                p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, phi_arr, fold_map, ec_gather, shape_order, pusher_mode,
+                dr, dz, z_min, nr, nz, charge, mass, dt,
             )
-            r_new = state6[0]
-            z_new = state6[1]
+            r_new = state7[0]
+            z_new = state7[1]
             if r_new < params[P_BODY_RADIUS]:
                 delta = F64(0.0)
                 p_elastic = F64(0.0)
@@ -387,6 +395,12 @@ if wp is not None:
                 code = 0
                 if is_ion != 0:
                     delta = params[P_ION_YIELD]
+                    crossing = see_wall_crossing(
+                        r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell
+                    )
+                    r_e = crossing[0]
+                    z_e = crossing[1]
+                    code = int(crossing[2])
                 else:
                     crossing = see_wall_crossing(
                         r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell
@@ -394,23 +408,35 @@ if wp is not None:
                     r_e = crossing[0]
                     z_e = crossing[1]
                     code = int(crossing[2])
-                    speed2 = state6[2] * state6[2] + state6[3] * state6[3] + state6[4] * state6[4]
+                    speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
                     speed = wp.sqrt(speed2)
-                    v_normal = state6[4]
+                    v_normal = state7[4]
                     if code == NORMAL_MINUS_R:
-                        v_normal = state6[2]
+                        v_normal = state7[2]
                     cos_inc = F64(1.0)
                     if speed > F64(0.0):
                         cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
                     theta = wp.acos(cos_inc)
                     energy_ev = kinetic_energy(
-                        state6[2], state6[3], state6[4], mass * weight
+                        state7[2], state7[3], state7[4], mass * weight
                     ) / (weight * F64(1.602176634e-19))
                     yields = see_yields(energy_ev, theta, params)
                     delta = yields[0]
                     if delta > F64(0.0):
                         p_elastic = yields[1] / delta
                         p_inelastic = yields[2] / delta
+                    if params[P_ENFORCE_SCL] > F64(0.5):
+                        ex_imp = state7[5]
+                        ez_imp = state7[6]
+                        retarding = 0
+                        if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
+                            retarding = 1
+                        if retarding != 0 and delta > params[P_SCL_YIELD]:
+                            delta = params[P_SCL_YIELD]
                     impact = F64(1.0)
                     yield_sum = delta
                     if delta > params[P_MAX_EMITTED]:
@@ -889,6 +915,11 @@ if wp is not None:
                 backend.d_see_e,
                 backend.d_see_energy,
                 dim,
+                backend.phi,
+                backend.tsc_fold_map,
+                2 if ((not is_ion) and getattr(backend, "exact_ecsim_active", False)) else (1 if getattr(backend, "ec_gather_active", False) else 0),
+                int(getattr(backend, "shape_order", 1)),
+                int(getattr(backend, "pusher_mode_int", 0)),
             ],
             device=dev,
         )

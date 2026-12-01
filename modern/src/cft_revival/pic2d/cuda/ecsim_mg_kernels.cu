@@ -307,4 +307,143 @@ __global__ void ecsim_mg_galerkin_f32_cuda_kernel(
     c_anw[c] = acc_nw;
 }
 
+// Single-launch deterministic 1-block FP64 dot product <a, b> -> scalars[slot].
+// Replaces 3-stage reduction (dot_stride + reduce_stage + final_sum) with 1 launch.
+__global__ void ecsim_mg_dot_f64_cuda_kernel(
+    const double* __restrict__ a,
+    const double* __restrict__ b,
+    int n,
+    double* __restrict__ scalars,
+    int slot
+) {
+    __shared__ double s_warp[16];
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        acc += a[i] * b[i];
+    }
+    const unsigned mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(mask, acc, offset);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_warp[warp_id] = acc;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int num_warps = blockDim.x >> 5;
+        double val = (lane < num_warps) ? s_warp[lane] : 0.0;
+        #pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            val += __shfl_down_sync(mask, val, offset);
+        }
+        if (lane == 0) {
+            scalars[slot] = val;
+        }
+    }
+}
+
+// Fused FP64 conductance-Laplacian matvec q = A * p AND dot product scalars[slot] += <p, q>.
+// Caller guarantees scalars[slot] == 0.0 before launch (reset by ecsim_mg_pcg_alpha_kernel).
+__global__ void ecsim_mg_matvec_dot_f64_cuda_kernel(
+    const double* __restrict__ p,
+    const int* __restrict__ unknown,
+    const double* __restrict__ cond_r,
+    const double* __restrict__ cond_z,
+    int nr,
+    int nz,
+    double* __restrict__ q_out,
+    double* __restrict__ scalars,
+    int slot
+) {
+    __shared__ double s_warp[8];
+    const int stride = nz + 1;
+    const int n_nodes = (nr + 1) * stride;
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+
+    double contrib = 0.0;
+    if (n < n_nodes) {
+        if (unknown[n] == 0) {
+            q_out[n] = 0.0;
+        } else {
+            const int i = n / stride;
+            const int j = n - i * stride;
+            const double pv = p[n];
+            double acc = 0.0;
+            if (i < nr) {
+                acc += cond_r[i * stride + j] * (pv - p[n + stride]);
+            }
+            if (i > 0) {
+                acc += cond_r[(i - 1) * stride + j] * (pv - p[n - stride]);
+            }
+            if (j < nz) {
+                acc += cond_z[i * nz + j] * (pv - p[n + 1]);
+            }
+            if (j > 0) {
+                acc += cond_z[i * nz + (j - 1)] * (pv - p[n - 1]);
+            }
+            q_out[n] = acc;
+            contrib = pv * acc;
+        }
+    }
+
+    const unsigned mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        contrib += __shfl_down_sync(mask, contrib, offset);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_warp[warp_id] = contrib;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const int num_warps = blockDim.x >> 5;
+        double bsum = (lane < num_warps) ? s_warp[lane] : 0.0;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            bsum += __shfl_down_sync(mask, bsum, offset);
+        }
+        if (lane == 0 && bsum != 0.0) {
+            atomicAdd(&scalars[slot], bsum);
+        }
+    }
+}
+
+// Fast native CUDA 2-color Red-Black Gauss-Seidel on the 5-point finest level (L0).
+__global__ void ecsim_mg_rbgs_5pt_f32_cuda_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ b,
+    const int* __restrict__ active,
+    int ni,
+    int nj,
+    const float* __restrict__ inv_diag,
+    const float* __restrict__ a_e,
+    const float* __restrict__ a_n,
+    float omega,
+    int color
+) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int count = ni * nj;
+    if (n >= count) return;
+    if (active[n] == 0) {
+        x[n] = 0.0f;
+        return;
+    }
+    const int i = n / nj;
+    const int j = n - i * nj;
+    if (((i + j) & 1) != color) return;
+
+    float off = 0.0f;
+    if (j + 1 < nj) off += a_e[n] * x[n + 1];
+    if (j > 0)      off += a_e[n - 1] * x[n - 1];
+    if (i + 1 < ni) off += a_n[n] * x[n + nj];
+    if (i > 0)      off += a_n[n - nj] * x[n - nj];
+    const float gs = (b[n] - off) * inv_diag[n];
+    x[n] = (1.0f - omega) * x[n] + omega * gs;
+}
+
 } // extern "C"

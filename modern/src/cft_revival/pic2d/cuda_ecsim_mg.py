@@ -85,6 +85,9 @@ class CudaECsimMGKernels:
             self._fn_coarsest = ctypes.c_void_p()
             self._fn_smooth4 = ctypes.c_void_p()
             self._fn_galerkin = ctypes.c_void_p()
+            self._fn_dot_f64 = ctypes.c_void_p()
+            self._fn_matvec_dot_f64 = ctypes.c_void_p()
+            self._fn_rbgs_5pt = ctypes.c_void_p()
             _cu_check(
                 drv.cuModuleGetFunction(
                     ctypes.byref(self._fn_coarsest), self._module, b"ecsim_mg_coarsest_sgs4_smem_f32_kernel"
@@ -102,6 +105,24 @@ class CudaECsimMGKernels:
                     ctypes.byref(self._fn_galerkin), self._module, b"ecsim_mg_galerkin_f32_cuda_kernel"
                 ),
                 "cuModuleGetFunction(galerkin_f32)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_dot_f64), self._module, b"ecsim_mg_dot_f64_cuda_kernel"
+                ),
+                "cuModuleGetFunction(dot_f64)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_matvec_dot_f64), self._module, b"ecsim_mg_matvec_dot_f64_cuda_kernel"
+                ),
+                "cuModuleGetFunction(matvec_dot_f64)",
+            )
+            _cu_check(
+                drv.cuModuleGetFunction(
+                    ctypes.byref(self._fn_rbgs_5pt), self._module, b"ecsim_mg_rbgs_5pt_f32_cuda_kernel"
+                ),
+                "cuModuleGetFunction(rbgs_5pt)",
             )
         self.arch = arch
 
@@ -284,6 +305,124 @@ class CudaECsimMGKernels:
                 ctypes.c_void_p(0),
             ),
             "cuLaunchKernel(galerkin_f32)",
+        )
+
+    def dot_f64(self, a: Any, b: Any, n: int, scalars: Any, slot: int) -> None:
+        """Single-launch deterministic 1-block FP64 dot product ``<a, b> -> scalars[slot]``."""
+
+        c_a = ctypes.c_void_p(int(a.ptr))
+        c_b = ctypes.c_void_p(int(b.ptr))
+        c_n = ctypes.c_int(int(n))
+        c_s = ctypes.c_void_p(int(scalars.ptr))
+        c_slot = ctypes.c_int(int(slot))
+        params = (ctypes.c_void_p * 5)(
+            ctypes.addressof(c_a),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_n),
+            ctypes.addressof(c_s),
+            ctypes.addressof(c_slot),
+        )
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_dot_f64,
+                ctypes.c_uint(1), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(512), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(dot_f64)",
+        )
+
+    def matvec_dot_f64(
+        self,
+        p: Any,
+        unknown: Any,
+        cond_r: Any,
+        cond_z: Any,
+        nr: int,
+        nz: int,
+        q_out: Any,
+        scalars: Any,
+        slot: int,
+    ) -> None:
+        """Fused FP64 matvec ``q = A*p`` + atomic block-reduced ``<p, q>`` into ``scalars[slot]``."""
+
+        c_p = ctypes.c_void_p(int(p.ptr))
+        c_u = ctypes.c_void_p(int(unknown.ptr))
+        c_cr = ctypes.c_void_p(int(cond_r.ptr))
+        c_cz = ctypes.c_void_p(int(cond_z.ptr))
+        c_nr = ctypes.c_int(int(nr))
+        c_nz = ctypes.c_int(int(nz))
+        c_q = ctypes.c_void_p(int(q_out.ptr))
+        c_s = ctypes.c_void_p(int(scalars.ptr))
+        c_slot = ctypes.c_int(int(slot))
+        params = (ctypes.c_void_p * 9)(
+            ctypes.addressof(c_p),
+            ctypes.addressof(c_u),
+            ctypes.addressof(c_cr),
+            ctypes.addressof(c_cz),
+            ctypes.addressof(c_nr),
+            ctypes.addressof(c_nz),
+            ctypes.addressof(c_q),
+            ctypes.addressof(c_s),
+            ctypes.addressof(c_slot),
+        )
+        block = 256
+        n_nodes = (int(nr) + 1) * (int(nz) + 1)
+        grid_x = max((n_nodes + block - 1) // block, 1)
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_matvec_dot_f64,
+                ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(matvec_dot_f64)",
+        )
+
+    def rbgs_5pt_f32(self, lvl: Any, omega: float, color: int) -> None:
+        """Launch native CUDA 2-color Red-Black Gauss-Seidel on the 5-point finest level."""
+
+        c_x = ctypes.c_void_p(int(lvl.x.ptr))
+        c_b = ctypes.c_void_p(int(lvl.b.ptr))
+        c_act = ctypes.c_void_p(int(lvl.active.ptr))
+        c_ni = ctypes.c_int(int(lvl.ni))
+        c_nj = ctypes.c_int(int(lvl.nj))
+        c_id = ctypes.c_void_p(int(lvl.inv_diag.ptr))
+        c_ae = ctypes.c_void_p(int(lvl.a_e.ptr))
+        c_an = ctypes.c_void_p(int(lvl.a_n.ptr))
+        c_om = ctypes.c_float(float(omega))
+        c_col = ctypes.c_int(int(color))
+        params = (ctypes.c_void_p * 10)(
+            ctypes.addressof(c_x),
+            ctypes.addressof(c_b),
+            ctypes.addressof(c_act),
+            ctypes.addressof(c_ni),
+            ctypes.addressof(c_nj),
+            ctypes.addressof(c_id),
+            ctypes.addressof(c_ae),
+            ctypes.addressof(c_an),
+            ctypes.addressof(c_om),
+            ctypes.addressof(c_col),
+        )
+        block = 256
+        grid_x = max((int(lvl.count) + block - 1) // block, 1)
+        _cu_check(
+            self._drv.cuLaunchKernel(
+                self._fn_rbgs_5pt,
+                ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                ctypes.c_uint(0),
+                self._stream(),
+                params,
+                ctypes.c_void_p(0),
+            ),
+            "cuLaunchKernel(rbgs_5pt)",
         )
 
 

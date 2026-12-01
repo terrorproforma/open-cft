@@ -73,6 +73,8 @@ if wp is not None:
         half_kick: F64,
         qw_theta_dt: F64,
         mass_coeff: F64,
+        weight_mult: wp.array(dtype=F64),
+        weighted: int,
         d_jhat_div: wp.array(dtype=F64),
         d_cond_r: wp.array(dtype=F64),
         d_cond_z: wp.array(dtype=F64),
@@ -127,15 +129,16 @@ if wp is not None:
         gz01 = (F64(1.0) - s) * inv_dz
         gz11 = s * inv_dz
 
-        jr = qw_theta_dt * vhat_r
-        jz = qw_theta_dt * vhat_z
+        w_p = weight_mult[p] if weighted != 0 else F64(1.0)
+        jr = qw_theta_dt * w_p * vhat_r
+        jz = qw_theta_dt * w_p * vhat_z
         wp.atomic_add(d_jhat_div, n00, gr00 * jr + gz00 * jz)
         wp.atomic_add(d_jhat_div, n10, gr10 * jr + gz10 * jz)
         wp.atomic_add(d_jhat_div, n01, gr01 * jr + gz01 * jz)
         wp.atomic_add(d_jhat_div, n11, gr11 * jr + gz11 * jz)
 
-        wr = mass_coeff * a_rr * inv_dr * inv_dr
-        wz = mass_coeff * a_zz * inv_dz * inv_dz
+        wr = mass_coeff * w_p * a_rr * inv_dr * inv_dr
+        wz = mass_coeff * w_p * a_zz * inv_dz * inv_dz
         wp.atomic_add(d_cond_r, i * stride + j, wr * (F64(1.0) - t))
         wp.atomic_add(d_cond_r, i * stride + (j + 1), wr * t)
         wp.atomic_add(d_cond_z, i * nz + j, wz * (F64(1.0) - s))
@@ -255,6 +258,7 @@ class WarpProductionECsim:
         use_mass_matrix: bool = False,
         use_graph: bool = True,
         fixed_iterations: int | None = None,
+        precond_update_interval: int = 5,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
@@ -263,6 +267,7 @@ class WarpProductionECsim:
         self.exact_ecsim = bool(exact_ecsim)
         self.implicit_theta = float(implicit_theta)
         self.use_mass_matrix = bool(use_mass_matrix) and self.exact_ecsim
+        self.precond_update_interval = max(1, int(precond_update_interval))
         if fixed_iterations is None:
             rel_tol = max(float(poisson_config.relative_tolerance), 1.0e-15)
             # Each FP32-V-cycle-preconditioned FP64 CG iteration reduces residual ~1.75 decades
@@ -349,11 +354,14 @@ class WarpProductionECsim:
         surface: Any,
         chi_scale: float,
         phi_out: Any,
+        *,
+        update_precond: bool = True,
     ) -> None:
         """Graph-capturable zero-sync fixed-cycle ECsim-MG solve (raw launches, warm-started).
 
-        Writes directly into ``self.mg.d_cond_r/z``, updates FP32 Galerkin stencils on GPU,
-        runs ``self.fixed_iterations`` warm-started MG-PCG iterations in FP64 with FP32
+        Writes directly into ``self.mg.d_cond_r/z`` (exact FP64 operator every step),
+        optionally refreshes FP32 Galerkin preconditioner stencils on GPU, runs
+        ``self.fixed_iterations`` warm-started MG-PCG iterations in FP64 with FP32
         V-cycle preconditioning, and writes full ``phi_out`` with Dirichlet boundaries.
         """
 
@@ -383,7 +391,102 @@ class WarpProductionECsim:
             inputs=[self.d_base_cond_z, self.d_plasma_cond_z, self.d_chi, self.nz, self.mg.d_cond_z],
             device=dev,
         )
-        self.mg._update_operator_device_sequence()
+        if update_precond:
+            self.mg._update_operator_device_sequence()
+        wp.launch(
+            ecsim_prod_source_kernel,
+            dim=self.node_count,
+            inputs=[q_e, q_i, ratio, surface, self.d_jhat_div, self.d_source],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_mg_matvec_all_kernel,
+            dim=self.node_count,
+            inputs=[self.d_boundary, self.mg.d_cond_r, self.mg.d_cond_z, self.nr, self.nz, self.mg.d_ax],
+            device=dev,
+        )
+        wp.launch(
+            ecsim_mg_rhs_with_boundary_kernel,
+            dim=self.node_count,
+            inputs=[self.d_source, self.mg.d_ax, self.mg.unknown, self.mg.d_rhs],
+            device=dev,
+        )
+        self.mg._init_pcg_sequence()
+        self.mg._fixed_pcg_sequence(self.fixed_iterations)
+        wp.launch(
+            apply_dirichlet_kernel,
+            dim=self.node_count,
+            inputs=[self.mg.d_x, self.d_boundary, self.mg.unknown, phi_out],
+            device=dev,
+        )
+
+    def solve_exact_ecsim_mg_sequence(
+        self,
+        electrons: Any,
+        slots: Any,
+        e_dim: int,
+        b_r: Any,
+        b_z: Any,
+        q_e: Any,
+        q_i: Any,
+        ratio: Any,
+        surface: Any,
+        charge_c: float,
+        mass_kg: float,
+        macro_weight: float,
+        dt_s: float,
+        phi_out: Any,
+        *,
+        weighted: bool = False,
+        update_precond: bool = True,
+    ) -> None:
+        """Graph-capturable zero-sync Full Exact ECsim solve (anisotropic magnetized predictor + MG-PCG)."""
+
+        from .warp_backend import apply_dirichlet_kernel
+
+        dev = self.device
+        grid = self.masks.grid
+        theta = self.implicit_theta
+        half_kick = charge_c * dt_s / (2.0 * mass_kg)
+        qw_theta_dt = charge_c * macro_weight * theta * dt_s
+        mass_coeff = (0.5 * theta * dt_s * dt_s) * (charge_c * charge_c * macro_weight / mass_kg)
+
+        self.d_jhat_div.zero_()
+        wp.copy(self.mg.d_cond_r, self.d_base_cond_r)
+        wp.copy(self.mg.d_cond_z, self.d_base_cond_z)
+        if e_dim > 0:
+            wp.launch(
+                ecsim_prod_predict_and_cond_kernel,
+                dim=e_dim,
+                inputs=[
+                    electrons.r,
+                    electrons.z,
+                    electrons.vr,
+                    electrons.vt,
+                    electrons.vz,
+                    electrons.alive_flags,
+                    slots,
+                    0,
+                    b_r,
+                    b_z,
+                    grid.dr_m,
+                    grid.dz_m,
+                    grid.geometry.z_min_m,
+                    self.nr,
+                    self.nz,
+                    half_kick,
+                    qw_theta_dt,
+                    mass_coeff,
+                    electrons.weight_mult,
+                    1 if weighted else 0,
+                    self.d_jhat_div,
+                    self.mg.d_cond_r,
+                    self.mg.d_cond_z,
+                ],
+                device=dev,
+            )
+        if update_precond:
+            self.mg._update_operator_device_sequence()
         wp.launch(
             ecsim_prod_source_kernel,
             dim=self.node_count,
@@ -426,7 +529,8 @@ class WarpProductionECsim:
         if not np.isfinite(true_res):
             raise PIC2DConvergenceError("WarpProductionECsim fixed-cycle residual became nonfinite")
         if true_res > tol:
-            # Self-healing polish: finish converging from warm d_x to strict FP64 tolerance
+            # Refresh preconditioner to exact current operator before self-healing polish
+            self.mg._update_operator_device_sequence()
             _, true_res, tol = self.mg.solve_device(
                 self.d_source, self.d_boundary, phi_out, warm_start=True
             )
@@ -502,6 +606,8 @@ class WarpProductionECsim:
         macro_weight: float,
         dt_s: float,
         phi_out: Any,
+        *,
+        weighted: bool = False,
     ) -> tuple[int, float, float]:
         """Solve Full Exact ECsim implicit-midpoint field system for ``phi^{n+theta}`` on GPU."""
 
@@ -538,6 +644,8 @@ class WarpProductionECsim:
                     half_kick,
                     qw_theta_dt,
                     mass_coeff,
+                    electrons.weight_mult,
+                    1 if weighted else 0,
                     self.d_jhat_div,
                     self.d_cond_r_eff,
                     self.d_cond_z_eff,

@@ -598,6 +598,170 @@ if wp is not None:
         state2[d] = state[p]
         alive2[d] = 1
 
+    # ------------------------------------------------------------------ stage 4b: 2D DSMC VHS neutral-neutral collisions (Bird 1994 NTC)
+    @wp.kernel
+    def dsmc_bin_count_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        nslots: wp.array(dtype=wp.int32),
+        dr: F64,
+        dz: F64,
+        z_min: F64,
+        nr: int,
+        nz: int,
+        cell_count: wp.array(dtype=wp.int32),
+        local_rank: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            local_rank[p] = -1
+            return
+        c = cell_of(r[p], z[p], dr, dz, z_min, nr, nz)
+        local_rank[p] = wp.atomic_add(cell_count, c, 1)
+
+    @wp.kernel
+    def dsmc_bin_scatter_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        nslots: wp.array(dtype=wp.int32),
+        dr: F64,
+        dz: F64,
+        z_min: F64,
+        nr: int,
+        nz: int,
+        cell_start: wp.array(dtype=wp.int32),
+        local_rank: wp.array(dtype=wp.int32),
+        perm: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            return
+        rank = local_rank[p]
+        if rank < 0:
+            return
+        c = cell_of(r[p], z[p], dr, dz, z_min, nr, nz)
+        perm[cell_start[c] + rank] = p
+
+    @wp.kernel
+    def dsmc_vhs_ntc_cell_kernel(
+        cell_count: wp.array(dtype=wp.int32),
+        cell_start: wp.array(dtype=wp.int32),
+        perm: wp.array(dtype=wp.int32),
+        inv_volume: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64),
+        vt: wp.array(dtype=F64),
+        vz: wp.array(dtype=F64),
+        w: wp.array(dtype=F64),
+        s_max_cell: wp.array(dtype=F64),
+        pair_carry: wp.array(dtype=F64),
+        seed_table: wp.array(dtype=wp.int32),
+        seed_streams: int,
+        stream_col: int,
+        counter: wp.array(dtype=wp.int32),
+        dt_sub: F64,
+        c_vhs: F64,
+        vhs_exp: F64,
+        collision_counter: wp.array(dtype=wp.int64),
+    ):
+        """Per-cell Bird NTC Variable Hard Sphere (VHS) elastic neutral-neutral scattering.
+
+        Uses exact weighted center-of-mass isotropic scattering so weighted momentum
+        ``w1 v1 + w2 v2`` and weighted kinetic energy ``w1 |v1|^2 + w2 |v2|^2`` are
+        conserved to machine precision for both uniform and depleted neutral weights.
+        """
+
+        c = wp.tid()
+        nc = cell_count[c]
+        if nc < 2:
+            return
+        inv_v = inv_volume[c]
+        if inv_v <= F64(0.0):
+            return
+        base = cell_start[c]
+        s_max = s_max_cell[c]
+        if s_max <= F64(0.0):
+            return
+
+        # Bird NTC candidate pair count with fractional carry
+        cand_f = F64(0.5) * F64(nc) * F64(nc - 1) * dt_sub * s_max * inv_v + pair_carry[c]
+        n_cand = int(wp.floor(cand_f))
+        max_cand = 4 * nc
+        if n_cand > max_cand:
+            n_cand = max_cand
+            pair_carry[c] = F64(0.0)
+        else:
+            pair_carry[c] = cand_f - F64(n_cand)
+
+        if n_cand <= 0:
+            return
+
+        seed = seed_table[seed_streams * counter[0] + stream_col]
+        rng = wp.rand_init(seed ^ 0x5A17D5C3, c)
+        accepted = wp.int64(0)
+
+        for _ in range(n_cand):
+            a = wp.min(int(F64(wp.randf(rng)) * F64(nc)), nc - 1)
+            b = wp.min(int(F64(wp.randf(rng)) * F64(nc - 1)), nc - 2)
+            if b >= a:
+                b = b + 1
+            p1 = perm[base + a]
+            p2 = perm[base + b]
+
+            v1r = vr[p1]
+            v1t = vt[p1]
+            v1z = vz[p1]
+            v2r = vr[p2]
+            v2t = vt[p2]
+            v2z = vz[p2]
+
+            dr_v = v1r - v2r
+            dt_v = v1t - v2t
+            dz_v = v1z - v2z
+            cr2 = dr_v * dr_v + dt_v * dt_v + dz_v * dz_v
+            if cr2 <= F64(1.0e-24):
+                continue
+            cr = wp.sqrt(cr2)
+            w1 = w[p1]
+            w2 = w[p2]
+            w_sum = w1 + w2
+            if w_sum <= F64(0.0):
+                continue
+            w_max = wp.max(w1, w2)
+            s_val = w_max * c_vhs * wp.pow(cr, vhs_exp)
+            if s_val > s_max:
+                s_max = s_val
+            u_acc = F64(wp.randf(rng))
+            if u_acc * s_max < s_val:
+                u1 = F64(wp.randf(rng))
+                u2 = F64(wp.randf(rng))
+                cos_chi = F64(1.0) - F64(2.0) * u1
+                sin_chi = wp.sqrt(wp.max(F64(0.0), F64(1.0) - cos_chi * cos_chi))
+                ang = F64(TWO_PI) * u2
+                er = cr * sin_chi * wp.cos(ang)
+                et = cr * sin_chi * wp.sin(ang)
+                ez = cr * cos_chi
+
+                inv_w = F64(1.0) / w_sum
+                f1 = w2 * inv_w
+                f2 = w1 * inv_w
+                cm_r = (w1 * v1r + w2 * v2r) * inv_w
+                cm_t = (w1 * v1t + w2 * v2t) * inv_w
+                cm_z = (w1 * v1z + w2 * v2z) * inv_w
+
+                vr[p1] = cm_r + f1 * er
+                vt[p1] = cm_t + f1 * et
+                vz[p1] = cm_z + f1 * ez
+                vr[p2] = cm_r - f2 * er
+                vt[p2] = cm_t - f2 * et
+                vz[p2] = cm_z - f2 * ez
+                accepted += wp.int64(1)
+
+        s_max_cell[c] = s_max
+        if accepted > wp.int64(0):
+            wp.atomic_add(collision_counter, 0, accepted)
+
 
 def padded(count: int, block: int = NEUTRAL_BLOCK) -> int:
     return ((max(int(count), 1) + block - 1) // block) * block
@@ -645,6 +809,18 @@ class WarpNeutralModel:
         self._count_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=dev.is_cuda)
         self.d2h_bytes = 0
         # particle arrays
+        self.dsmc_on = bool(spatial.config.neutral_neutral_collisions)
+        self.dsmc_c_vhs = spatial.config.vhs_collision_coeff(spatial.mass_kg) if self.dsmc_on else 0.0
+        self.dsmc_vhs_exp = 2.0 * (1.0 - float(spatial.config.vhs_omega))
+        if self.dsmc_on:
+            self.dsmc_cell_count = cells(wp.int32)
+            self.dsmc_cell_start = cells(wp.int32)
+            s_max_init = float(spatial.config.macro_weight) * self.dsmc_c_vhs * (2000.0**self.dsmc_vhs_exp)
+            self.dsmc_s_max = f64(np.full(self.n_cells, s_max_init, dtype=np.float64))
+            self.dsmc_pair_carry = cells()
+            self.dsmc_collisions = wp.zeros(1, dtype=wp.int64, device=dev)
+            self.dsmc_local_rank = None
+            self.dsmc_perm = None
         self.capacity = 0
         self.alive_count = 0
         self.arrays: list[Any] = []
@@ -671,6 +847,9 @@ class WarpNeutralModel:
         self.arrays = [wp.zeros(capacity, dtype=wp.float64, device=dev) for _ in range(6)] + [wp.zeros(capacity, dtype=wp.int32, device=dev) for _ in range(2)]
         self.tmp = [wp.zeros(capacity, dtype=wp.float64, device=dev) for _ in range(6)] + [wp.zeros(capacity, dtype=wp.int32, device=dev) for _ in range(2)]
         self.scan_offsets = wp.zeros(capacity, dtype=wp.int32, device=dev)
+        if self.dsmc_on:
+            self.dsmc_local_rank = wp.zeros(capacity, dtype=wp.int32, device=dev)
+            self.dsmc_perm = wp.zeros(capacity, dtype=wp.int32, device=dev)
 
     @property
     def r(self):
@@ -871,6 +1050,47 @@ class WarpNeutralModel:
                           spatial.mass_kg, cfg.accommodation_coefficient, spatial.wall_thermal_speed, meta_on,
                           meta_cfg.wall_deexcitation_probability if meta_cfg is not None else 0.0, self.radiative_survival, self.march_limit,
                           self.nstats], device=dev)
+        # 4b) optional 2D DSMC VHS neutral-neutral elastic collisions (Bird 1994 NTC, 100% graph-capturable)
+        if self.dsmc_on:
+            self.dsmc_cell_count.zero_()
+            wp.launch(
+                dsmc_bin_count_kernel,
+                dim=self.capacity,
+                inputs=[self.r, self.z, self.alive, self.nslots, *common, self.dsmc_cell_count, self.dsmc_local_rank],
+                device=dev,
+            )
+            wp.utils.array_scan(self.dsmc_cell_count, self.dsmc_cell_start, inclusive=False)
+            wp.launch(
+                dsmc_bin_scatter_kernel,
+                dim=self.capacity,
+                inputs=[self.r, self.z, self.alive, self.nslots, *common, self.dsmc_cell_start, self.dsmc_local_rank, self.dsmc_perm],
+                device=dev,
+            )
+            wp.launch(
+                dsmc_vhs_ntc_cell_kernel,
+                dim=self.n_cells,
+                inputs=[
+                    self.dsmc_cell_count,
+                    self.dsmc_cell_start,
+                    self.dsmc_perm,
+                    self.inv_volume,
+                    self.vr,
+                    self.vt,
+                    self.vz,
+                    self.w,
+                    self.dsmc_s_max,
+                    self.dsmc_pair_carry,
+                    seed_table,
+                    self.seed_streams,
+                    self.stream_column,
+                    counter,
+                    spatial.substep_dt_s,
+                    self.dsmc_c_vhs,
+                    self.dsmc_vhs_exp,
+                    self.dsmc_collisions,
+                ],
+                device=dev,
+            )
         # 5) deposit + publish (the fields the MCC kernels read until the next sub-step)
         for array in (self.sum_g, self.sum_m, self.mom_r, self.mom_t, self.mom_z, self.mom_v2):
             array.zero_()

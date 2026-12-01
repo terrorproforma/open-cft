@@ -1187,6 +1187,7 @@ if wp is not None:
         rz = scalars[0]
         pq = scalars[1]
         scalars[2] = rz / pq if (pq > F64(0.0) and rz > F64(0.0)) else F64(0.0)
+        scalars[1] = F64(0.0)
 
     @wp.kernel
     def ecsim_mg_pcg_xr_update_kernel(
@@ -1413,6 +1414,9 @@ class WarpECsimMG:
             self.update_operator(masks.cond_r, masks.cond_z)
 
     def _dot_to_slot(self, a: Any, b: Any, slot: int) -> None:
+        if self._cuda_mg is not None:
+            self._cuda_mg.dot_f64(a, b, self.node_count, self.d_scalars, slot)
+            return
         wp.launch(
             dot_stride_kernel,
             dim=self.threads,
@@ -1431,6 +1435,15 @@ class WarpECsimMG:
             inputs=[self.stage, self.groups, self.d_scalars, slot],
             device=self.device,
         )
+
+    def _matvec_and_dot_to_slot(self, p_dev: Any, q_dev: Any, slot: int) -> None:
+        if self._cuda_mg is not None:
+            self._cuda_mg.matvec_dot_f64(
+                p_dev, self.unknown, self.d_cond_r, self.d_cond_z, self.nr, self.nz, q_dev, self.d_scalars, slot
+            )
+            return
+        self._matvec_f64(p_dev, q_dev)
+        self._dot_to_slot(p_dev, q_dev, slot)
 
     def _dot_f64(self, a: Any, b: Any) -> float:
         wp.launch(
@@ -1657,13 +1670,17 @@ class WarpECsimMG:
             omega = float(self.config.gs_omega)
             if depth == 0:
                 colors = (1, 0) if reverse else (0, 1)
-                for c in colors:
-                    wp.launch(
-                        ecsim_mg_rbgs_5pt_f32_kernel,
-                        dim=lvl.count,
-                        inputs=[lvl.x, lvl.b, lvl.active, lvl.ni, lvl.nj, lvl.inv_diag, lvl.a_e, lvl.a_n, omega, c],
-                        device=self.device,
-                    )
+                if self._cuda_mg is not None:
+                    for c in colors:
+                        self._cuda_mg.rbgs_5pt_f32(lvl, omega, c)
+                else:
+                    for c in colors:
+                        wp.launch(
+                            ecsim_mg_rbgs_5pt_f32_kernel,
+                            dim=lvl.count,
+                            inputs=[lvl.x, lvl.b, lvl.active, lvl.ni, lvl.nj, lvl.inv_diag, lvl.a_e, lvl.a_n, omega, c],
+                            device=self.device,
+                        )
             else:
                 colors = (3, 2, 1, 0) if reverse else (0, 1, 2, 3)
                 for c in colors:
@@ -1846,6 +1863,7 @@ class WarpECsimMG:
         )
 
     def _init_pcg_sequence(self) -> None:
+        wp.launch(ecsim_mg_zero_slot_kernel, dim=1, inputs=[self.d_scalars, 1], device=self.device)
         self._dot_to_slot(self.d_rhs, self.d_rhs, 6)
         self._matvec_f64(self.d_x, self.d_ax)
         wp.launch(
@@ -1864,8 +1882,7 @@ class WarpECsimMG:
 
         count = max(1, int(n_iters))
         for k in range(count):
-            self._matvec_f64(self.d_p, self.d_q)
-            self._dot_to_slot(self.d_p, self.d_q, 1)
+            self._matvec_and_dot_to_slot(self.d_p, self.d_q, 1)
             wp.launch(ecsim_mg_pcg_alpha_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
             wp.launch(
                 ecsim_mg_pcg_xr_update_kernel,
@@ -1899,8 +1916,7 @@ class WarpECsimMG:
 
     def _pcg_block_sequence(self) -> None:
         for _ in range(self.block_iterations):
-            self._matvec_f64(self.d_p, self.d_q)
-            self._dot_to_slot(self.d_p, self.d_q, 1)
+            self._matvec_and_dot_to_slot(self.d_p, self.d_q, 1)
             wp.launch(ecsim_mg_pcg_alpha_kernel, dim=1, inputs=[self.d_scalars], device=self.device)
             wp.launch(
                 ecsim_mg_pcg_xr_update_kernel,

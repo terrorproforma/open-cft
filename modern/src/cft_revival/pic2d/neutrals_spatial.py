@@ -62,7 +62,7 @@ electron), tested through the metastable atom ledger.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite, pi, sqrt
+from math import gamma, isfinite, pi, sqrt
 from typing import Any
 
 import numpy as np
@@ -318,10 +318,23 @@ class SpatialNeutralConfig:
     # when the violating cell-substeps exceed this fraction of the plasma cell-substeps of a series interval (0 = any violation)
     max_ceiling_violation_fraction: float = 1.0e-3
     metastables: MetastableConfig | None = None
+    # General 2D DSMC VHS neutral-neutral elastic collisions (Bird 1994 NTC; Xe defaults: d_ref=5.74e-10 m, T_ref=273 K, omega=0.85)
+    neutral_neutral_collisions: bool = False
+    vhs_d_ref_m: float = 5.74e-10
+    vhs_t_ref_k: float = 273.0
+    vhs_omega: float = 0.85
 
     def __post_init__(self) -> None:
         if not isfinite(self.feed_atoms_per_s) or self.feed_atoms_per_s <= 0.0:
             raise PIC2DValidationError("neutral feed must be positive")
+        if not isinstance(self.neutral_neutral_collisions, bool):
+            raise PIC2DValidationError("neutral_neutral_collisions must be a bool")
+        if not isfinite(self.vhs_d_ref_m) or self.vhs_d_ref_m <= 0.0:
+            raise PIC2DValidationError("vhs_d_ref_m must be positive")
+        if not isfinite(self.vhs_t_ref_k) or self.vhs_t_ref_k <= 0.0:
+            raise PIC2DValidationError("vhs_t_ref_k must be positive")
+        if not isfinite(self.vhs_omega) or not 0.5 <= self.vhs_omega <= 1.0:
+            raise PIC2DValidationError("vhs_omega must lie in [0.5, 1.0]")
         if not isfinite(self.max_ceiling_violation_fraction) or not 0.0 <= self.max_ceiling_violation_fraction <= 1.0:
             raise PIC2DValidationError("max_ceiling_violation_fraction must lie in [0, 1]")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -362,7 +375,20 @@ class SpatialNeutralConfig:
         }
         if self.metastables is not None:
             record["metastables"] = self.metastables.to_dict()
+        if self.neutral_neutral_collisions:
+            record["neutral_neutral_collisions"] = True
+            record["vhs_d_ref_m"] = self.vhs_d_ref_m
+            record["vhs_t_ref_k"] = self.vhs_t_ref_k
+            record["vhs_omega"] = self.vhs_omega
         return record
+
+    def vhs_collision_coeff(self, mass_kg: float = XENON_MASS_KG) -> float:
+        """Return ``C_vhs`` such that ``sigma(c_r) * c_r = C_vhs * c_r**(2 * (1 - omega))``."""
+
+        alpha = self.vhs_omega - 0.5
+        sigma_ref = pi * self.vhs_d_ref_m * self.vhs_d_ref_m
+        c_ref_sq = 4.0 * BOLTZMANN_J_PER_K * self.vhs_t_ref_k / mass_kg
+        return float((sigma_ref / gamma(2.5 - self.vhs_omega)) * (c_ref_sq**alpha))
 
 
 @dataclass(slots=True)

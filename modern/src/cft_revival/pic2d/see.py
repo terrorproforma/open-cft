@@ -248,11 +248,14 @@ class SEEConfig:
     ion_induced_yield: float = 0.0
     max_emitted_per_impact: int = DEFAULT_MAX_EMITTED_PER_IMPACT
     space_charge_limit_yield: float = HOBBS_WESSON_CRITICAL_YIELD_XE
+    enforce_space_charge_limit: bool = False
     overrides: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise PIC2DValidationError("see.enabled must be a bool")
+        if not isinstance(self.enforce_space_charge_limit, bool):
+            raise PIC2DValidationError("see.enforce_space_charge_limit must be a bool")
         if self.material not in MATERIALS:
             raise PIC2DValidationError(f"see.material must be one of {sorted(MATERIALS)}")
         if self.yield_model not in YIELD_MODELS:

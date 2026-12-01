@@ -414,6 +414,16 @@ class NullCollisionMCC:
     def collision_probability(self, dt_s: float) -> float:
         return -_expm1(-self.nu_max * dt_s)
 
+    def ionization_probability(self, dt_s: float) -> float:
+        """Exact upper bound on per-step ionization probability (ground + metastable stepwise)."""
+
+        grid_ev = np.arange(self.table.point_count, dtype=np.float64) * self.table.energy_step_ev
+        speeds = electron_speed_from_energy(grid_ev)
+        nu_iz = float(np.max(self.table.table_m2[self.table.ionization_row] * speeds)) * self.config.neutral_density_per_m3
+        if self.metastables is not None:
+            nu_iz += self.metastables.maximum_collision_frequency()
+        return min(self.collision_probability(dt_s), -_expm1(-nu_iz * dt_s))
+
     def apply(
         self, electrons: ParticleArrays, dt_s: float, rng: np.random.Generator, *, density_shape: np.ndarray | None = None,
         density_per_particle: np.ndarray | None = None, metastable_density_per_particle: np.ndarray | None = None,

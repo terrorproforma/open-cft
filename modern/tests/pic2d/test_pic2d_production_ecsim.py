@@ -286,3 +286,173 @@ def test_cuda_step_graph_all6_combined_with_smem_deposit() -> None:
     assert sim.backend.graph_captures > 0
     assert sim.backend.prod_ecsim is not None
     assert sim.backend.prod_ecsim.last_verified_residual <= sim.backend.prod_ecsim.last_verified_tolerance
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+def test_cuda_step_graph_full_exact_ecsim_matches_uncaptured() -> None:
+    """Full Exact ECsim (exact_ecsim=True) captures inside step_graph=True and matches uncaptured to < 1e-6 V."""
+
+    cfg = _make_dense_thruster_config(
+        field_scheme=FieldSchemeConfig("ec", 0.0, True, exact_ecsim=True, implicit_theta=0.5, ecsim_solver="mg"),
+        dt_s=1.5e-11,
+        with_injection=False,
+    )
+    field = uniform_field_map(cfg.grid, b_z_t=0.05)
+
+    st_ref = Simulation(cfg, field, backend="warp", device="cuda:0", step_graph=False).run(15)
+    sim_g = Simulation(cfg, field, backend="warp", device="cuda:0", step_graph=True)
+    st_g = sim_g.run(15)
+
+    assert sim_g.backend.step_graph is True
+    assert sim_g.backend.step_graph_active is True
+    assert sim_g.backend.graph_captures > 0
+    assert sim_g.backend.prod_ecsim is not None
+    assert sim_g.backend.prod_ecsim.last_verified_residual <= sim_g.backend.prod_ecsim.last_verified_tolerance
+    assert st_g.electrons.count == st_ref.electrons.count
+    assert st_g.ions.count == st_ref.ions.count
+    phi_diff = float(np.max(np.abs(st_g.phi_v - st_ref.phi_v)))
+    assert phi_diff < 1.0e-6, f"step_graph exact ECsim phi max diff = {phi_diff:.3e} V"
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+def test_cuda_floating_dielectric_tsc_see_scl_stability() -> None:
+    """Floating ceramic dielectric (eps_r=9.8) + TSC + exact-gather SEE + SCL clamp runs cleanly in step_graph."""
+
+    from cft_revival.pic2d.see import SEEConfig
+
+    grid = Grid2D(CFT_GEOM, 12, 48)
+    cfg = PIC2DConfig(
+        grid=grid,
+        potentials=BoundaryPotentials(250.0, 0.0),
+        dt_s=1.0e-11,
+        macro_weight=5.0e6,
+        poisson=PoissonConfig2D(method="pcg", relative_tolerance=1.0e-8, max_iterations=4000),
+        limits=StabilityLimits(0.2, 2.0, 1.0, 1.0, 0.2),
+        seed_plasma=SeedPlasmaConfig(density_per_m3=5.0e17, electron_temperature_ev=8.0, ion_temperature_ev=0.1),
+        injection=InjectionConfig(electron_current_a=0.05, electron_temperature_ev=2.0),
+        dielectric=DielectricWallConfig(enabled=True, relative_permittivity=9.8, backing_potential_v=0.0),
+        field_scheme=FieldSchemeConfig("ec", 0.5, True, ecsim_solver="mg", shape_order=2, pusher_mode="exact_angle"),
+        see=SEEConfig(enabled=True, material="Al2O3", enforce_space_charge_limit=True),
+        series_interval_steps=10,
+        runtime_stability_check_steps=10,
+        device_sync_steps=10,
+        ion_subcycle=5,
+        seed=42,
+    )
+    field = uniform_field_map(cfg.grid, b_z_t=0.05)
+    sim = Simulation(
+        cfg,
+        field,
+        backend="warp",
+        device="cuda:0",
+        step_graph=True,
+        fast_atomic_append=True,
+        use_cuda_smem_deposit=True,
+    )
+    st = sim.run(40)
+    assert st.step == 40
+    assert np.isfinite(st.phi_v).all()
+    assert float(np.max(np.abs(st.phi_v))) < 1.0e3
+    assert sim.backend.step_graph_active is True
+    assert sim.backend.prod_ecsim.last_verified_residual <= sim.backend.prod_ecsim.last_verified_tolerance
+
+
+@pytest.mark.skipif(not _has_cuda(), reason="CUDA device unavailable")
+def test_cuda_dsmc_vhs_neutral_collisions_conserve_momentum_and_energy() -> None:
+    """GPU 2D DSMC VHS NTC collisions conserve exact weighted momentum & KE and isotropize an anisotropic Xe gas."""
+
+    from cft_revival.pic2d.neutrals_spatial import SpatialNeutralConfig
+    from cft_revival.pic2d.warp_neutrals import (
+        dsmc_bin_count_kernel,
+        dsmc_bin_scatter_kernel,
+        dsmc_vhs_ntc_cell_kernel,
+    )
+
+    assert wp is not None
+    dev = resolve_device("cuda:0")
+    nr, nz = 4, 8
+    n_cells = nr * nz
+    n_part = 8192
+    dr = 5.0e-4
+    dz = 5.0e-4
+    z_min = 0.0
+    rng = np.random.default_rng(123)
+    r_np = rng.uniform(0.1 * dr, (nr - 0.1) * dr, size=n_part)
+    z_np = rng.uniform(0.1 * dz, (nz - 0.1) * dz, size=n_part)
+    # Strongly anisotropic gas: hot axial (vz ~ 600 m/s), cold transverse (vr, vt ~ 100 m/s), unequal weights
+    vr_np = rng.normal(0.0, 100.0, size=n_part)
+    vt_np = rng.normal(0.0, 100.0, size=n_part)
+    vz_np = rng.normal(50.0, 600.0, size=n_part)
+    w_np = rng.uniform(0.5e11, 1.5e11, size=n_part)  # high weight -> high density -> many collisions
+
+    p0 = np.array([np.sum(w_np * vr_np), np.sum(w_np * vt_np), np.sum(w_np * vz_np)])
+    ke0 = float(np.sum(w_np * (vr_np**2 + vt_np**2 + vz_np**2)))
+    var_r0 = float(np.average(vr_np**2, weights=w_np))
+    var_z0 = float(np.average((vz_np - np.average(vz_np, weights=w_np)) ** 2, weights=w_np))
+
+    cfg_n = SpatialNeutralConfig(
+        feed_atoms_per_s=1.0e17,
+        macro_weight=1.0e11,
+        substep_steps=50,
+        neutral_neutral_collisions=True,
+    )
+    c_vhs = cfg_n.vhs_collision_coeff()
+    vhs_exp = 2.0 * (1.0 - cfg_n.vhs_omega)
+    cell_vol = np.full(n_cells, 2.0 * np.pi * (2.0 * dr) * dr * dz, dtype=np.float64)
+
+    d_r = wp.array(r_np, dtype=wp.float64, device=dev)
+    d_z = wp.array(z_np, dtype=wp.float64, device=dev)
+    d_vr = wp.array(vr_np, dtype=wp.float64, device=dev)
+    d_vt = wp.array(vt_np, dtype=wp.float64, device=dev)
+    d_vz = wp.array(vz_np, dtype=wp.float64, device=dev)
+    d_w = wp.array(w_np, dtype=wp.float64, device=dev)
+    d_alive = wp.ones(n_part, dtype=wp.int32, device=dev)
+    d_nslots = wp.array(np.array([n_part], dtype=np.int32), dtype=wp.int32, device=dev)
+    d_count = wp.zeros(n_cells, dtype=wp.int32, device=dev)
+    d_start = wp.zeros(n_cells, dtype=wp.int32, device=dev)
+    d_rank = wp.zeros(n_part, dtype=wp.int32, device=dev)
+    d_perm = wp.zeros(n_part, dtype=wp.int32, device=dev)
+    d_inv_v = wp.array(1.0 / cell_vol, dtype=wp.float64, device=dev)
+    d_smax = wp.array(np.full(n_cells, 1.5e11 * c_vhs * (2000.0**vhs_exp), dtype=np.float64), dtype=wp.float64, device=dev)
+    d_carry = wp.zeros(n_cells, dtype=wp.float64, device=dev)
+    d_seeds = wp.array(np.arange(1, 32, dtype=np.int32) * 9973, dtype=wp.int32, device=dev)
+    d_ctr = wp.zeros(1, dtype=wp.int32, device=dev)
+    d_col = wp.zeros(1, dtype=wp.int64, device=dev)
+
+    # Capture into a CUDA graph to prove 100% graph-capturability!
+    def run_dsmc_step() -> None:
+        d_count.zero_()
+        wp.launch(dsmc_bin_count_kernel, dim=n_part, inputs=[d_r, d_z, d_alive, d_nslots, dr, dz, z_min, nr, nz, d_count, d_rank], device=dev)
+        wp.utils.array_scan(d_count, d_start, inclusive=False)
+        wp.launch(dsmc_bin_scatter_kernel, dim=n_part, inputs=[d_r, d_z, d_alive, d_nslots, dr, dz, z_min, nr, nz, d_start, d_rank, d_perm], device=dev)
+        wp.launch(
+            dsmc_vhs_ntc_cell_kernel,
+            dim=n_cells,
+            inputs=[d_count, d_start, d_perm, d_inv_v, d_vr, d_vt, d_vz, d_w, d_smax, d_carry, d_seeds, 1, 0, d_ctr, 1.0e-5, c_vhs, vhs_exp, d_col],
+            device=dev,
+        )
+
+    run_dsmc_step()
+    wp.synchronize_device(dev)
+    with wp.ScopedCapture(device=dev) as cap:
+        run_dsmc_step()
+    for _ in range(3):
+        wp.capture_launch(cap.graph)
+    wp.synchronize_device(dev)
+
+    accepted = int(d_col.numpy()[0])
+    assert accepted > 500, f"Expected >500 VHS collisions, got {accepted}"
+
+    vr1, vt1, vz1 = d_vr.numpy(), d_vt.numpy(), d_vz.numpy()
+    p1 = np.array([np.sum(w_np * vr1), np.sum(w_np * vt1), np.sum(w_np * vz1)])
+    ke1 = float(np.sum(w_np * (vr1**2 + vt1**2 + vz1**2)))
+    p_scale = float(np.sum(w_np * np.sqrt(vr_np**2 + vt_np**2 + vz_np**2)))
+
+    assert float(np.linalg.norm(p1 - p0)) / p_scale < 1.0e-13
+    assert abs(ke1 - ke0) / ke0 < 1.0e-13
+
+    # Anisotropy must relax toward isotropy (T_r rises, T_z drops)
+    var_r1 = float(np.average(vr1**2, weights=w_np))
+    var_z1 = float(np.average((vz1 - np.average(vz1, weights=w_np)) ** 2, weights=w_np))
+    assert var_r1 > 1.5 * var_r0
+    assert var_z1 < 0.85 * var_z0

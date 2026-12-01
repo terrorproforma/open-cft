@@ -66,7 +66,9 @@ P_ION_YIELD = 15
 P_MAX_EMITTED = 16
 P_BODY_RADIUS = 17      # front-face conductor starts here (plume geometries); huge otherwise
 P_CONSTANT_THRESHOLD = 18
-P_SIZE = 19
+P_SCL_YIELD = 19        # Hobbs-Wesson space-charge-limited yield cap
+P_ENFORCE_SCL = 20      # 1.0 when coarse-grid retarding-sheath SCL clamping is enabled
+P_SIZE = 21
 
 SEE_STREAM = 4          # 5th per-step seed-table column (0 MCC, 1 injection, 2 anomalous, 3 ion-neutral MCC, 4 SEE)
 
@@ -95,6 +97,8 @@ def see_params_array(config: SEEConfig, body_dielectric_radius_m: float | None, 
     values[P_MAX_EMITTED] = float(config.max_emitted_per_impact)
     values[P_BODY_RADIUS] = 1.0e30 if body_dielectric_radius_m is None else float(body_dielectric_radius_m)
     values[P_CONSTANT_THRESHOLD] = config.constant_yield_threshold_ev
+    values[P_SCL_YIELD] = float(config.space_charge_limit_yield)
+    values[P_ENFORCE_SCL] = 1.0 if config.enforce_space_charge_limit else 0.0
     return wp.array(values, dtype=wp.float64, device=device)
 
 
@@ -117,7 +121,139 @@ if wp is not None:
         relativistic_boris,
     )
 
+    from .bspline_tsc import tsc_dweights_vec, tsc_indices_1d, tsc_weights_vec
+    from .magnetized_pusher import exact_angle_boris_wp
+
     vec6d = wp.types.vector(length=6, dtype=wp.float64)
+    vec7d = wp.types.vector(length=7, dtype=wp.float64)
+
+    @wp.func
+    def see_impact_state_ex(
+        p: int, r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64),
+        vz: wp.array(dtype=F64), e_r: wp.array(dtype=F64), e_z: wp.array(dtype=F64), b_r: wp.array(dtype=F64),
+        b_z: wp.array(dtype=F64), phi: wp.array(dtype=F64), fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int, shape_order: int, pusher_mode: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int, charge: F64, mass: F64, dt: F64,
+    ) -> vec7d:
+        """Repeat the push of slot ``p`` with exact TSC/EC/CIC field gather & pusher parity: (r_new, z_new, vr_new, vt_new, vz_new, ex, ez)."""
+
+        rp = r[p]
+        zp = z[p]
+        fr = rp / dr
+        fz = (zp - z_min) / dz
+        i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+        j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+        s = fr - F64(i)
+        t = fz - F64(j)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        n00 = i * stride + j
+        n10 = n00 + stride
+        n01 = n00 + 1
+        n11 = n10 + 1
+        if shape_order == 2:
+            ur = wp.clamp(rp / dr, F64(0.0), F64(nr))
+            uz = wp.clamp((zp - z_min) / dz, F64(0.0), F64(nz))
+            kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+            kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+            dr_off = ur - F64(kr)
+            dz_off = uz - F64(kz)
+            ir_t = tsc_indices_1d(kr, nr + 1, 1)
+            jz_t = tsc_indices_1d(kz, nz + 1, 0)
+            wr_t = tsc_weights_vec(dr_off)
+            wz_t = tsc_weights_vec(dz_off)
+            dwr_t = tsc_dweights_vec(dr_off, F64(1.0) / dr)
+            dwz_t = tsc_dweights_vec(dz_off, F64(1.0) / dz)
+            r0 = ir_t[0] * stride
+            r1 = ir_t[1] * stride
+            r2 = ir_t[2] * stride
+            j0 = jz_t[0]
+            j1 = jz_t[1]
+            j2 = jz_t[2]
+            tp00 = phi[fold_map[r0 + j0]]
+            tp10 = phi[fold_map[r1 + j0]]
+            tp20 = phi[fold_map[r2 + j0]]
+            tp01 = phi[fold_map[r0 + j1]]
+            tp11 = phi[fold_map[r1 + j1]]
+            tp21 = phi[fold_map[r2 + j1]]
+            tp02 = phi[fold_map[r0 + j2]]
+            tp12 = phi[fold_map[r1 + j2]]
+            tp22 = phi[fold_map[r2 + j2]]
+            grad_r = (
+                wz_t[0] * (dwr_t[0] * (tp00 - tp10) + dwr_t[2] * (tp20 - tp10))
+                + wz_t[1] * (dwr_t[0] * (tp01 - tp11) + dwr_t[2] * (tp21 - tp11))
+                + wz_t[2] * (dwr_t[0] * (tp02 - tp12) + dwr_t[2] * (tp22 - tp12))
+            )
+            if rp <= F64(0.0):
+                grad_r = F64(0.0)
+            tq0 = wr_t[0] * tp00 + wr_t[1] * tp10 + wr_t[2] * tp20
+            tq1 = wr_t[0] * tp01 + wr_t[1] * tp11 + wr_t[2] * tp21
+            tq2 = wr_t[0] * tp02 + wr_t[1] * tp12 + wr_t[2] * tp22
+            grad_z = dwz_t[0] * (tq0 - tq1) + dwz_t[2] * (tq2 - tq1)
+            ex = -grad_r
+            ez = -grad_z
+        elif ec_gather != 0:
+            p00 = phi[n00]
+            p10 = phi[n10]
+            p01 = phi[n01]
+            p11 = phi[n11]
+            ex = -((F64(1.0) - t) * (p10 - p00) + t * (p11 - p01)) / dr
+            ez = -((F64(1.0) - s) * (p01 - p00) + s * (p11 - p10)) / dz
+        else:
+            ex = w00 * e_r[n00] + w10 * e_r[n10] + w01 * e_r[n01] + w11 * e_r[n11]
+            ez = w00 * e_z[n00] + w10 * e_z[n10] + w01 * e_z[n01] + w11 * e_z[n11]
+        bx = w00 * b_r[n00] + w10 * b_r[n10] + w01 * b_r[n01] + w11 * b_r[n11]
+        bz = w00 * b_z[n00] + w10 * b_z[n10] + w01 * b_z[n01] + w11 * b_z[n11]
+        vx0 = vr[p]
+        vy0 = vt[p]
+        vz0 = vz[p]
+        if ec_gather == 2:
+            hk = charge * dt / (F64(2.0) * mass)
+            br_b = hk * bx
+            bz_b = hk * bz
+            inv_d = F64(1.0) / (F64(1.0) + br_b * br_b + bz_b * bz_b)
+            ux = vx0 + hk * ex
+            uy = vy0
+            uz = vz0 + hk * ez
+            vbar_r = ((F64(1.0) + br_b * br_b) * ux + bz_b * uy + (br_b * bz_b) * uz) * inv_d
+            vbar_t = (-bz_b * ux + uy + br_b * uz) * inv_d
+            vbar_z = ((br_b * bz_b) * ux - br_b * uy + (F64(1.0) + bz_b * bz_b) * uz) * inv_d
+            v_x = F64(2.0) * vbar_r - vx0
+            v_y = F64(2.0) * vbar_t - vy0
+            v_z = F64(2.0) * vbar_z - vz0
+            x_new = rp + vbar_r * dt
+            y_new = vbar_t * dt
+            r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+            cos_a = F64(1.0)
+            sin_a = F64(0.0)
+            if r_new > F64(0.0):
+                cos_a = x_new / r_new
+                sin_a = y_new / r_new
+            vr_new = v_x * cos_a + v_y * sin_a
+            vt_new = -v_x * sin_a + v_y * cos_a
+            vz_new = v_z
+            z_new = zp + vbar_z * dt
+            return vec7d(r_new, z_new, vr_new, vt_new, vz_new, ex, ez)
+        if pusher_mode == 1:
+            v = exact_angle_boris_wp(vx0, vy0, vz0, ex, ez, bx, bz, charge, mass, dt)
+        else:
+            v = relativistic_boris(vx0, vy0, vz0, ex, ez, bx, bz, charge, mass, dt)
+        x_new = rp + v[0] * dt
+        y_new = v[1] * dt
+        r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+        cos_a = F64(1.0)
+        sin_a = F64(0.0)
+        if r_new > F64(0.0):
+            cos_a = x_new / r_new
+            sin_a = y_new / r_new
+        vr_new = v[0] * cos_a + v[1] * sin_a
+        vt_new = -v[0] * sin_a + v[1] * cos_a
+        vz_new = v[2]
+        z_new = zp + vz_new * dt
+        return vec7d(r_new, z_new, vr_new, vt_new, vz_new, ex, ez)
 
     @wp.func
     def see_impact_state(
@@ -125,7 +261,7 @@ if wp is not None:
         vz: wp.array(dtype=F64), e_r: wp.array(dtype=F64), e_z: wp.array(dtype=F64), b_r: wp.array(dtype=F64),
         b_z: wp.array(dtype=F64), dr: F64, dz: F64, z_min: F64, nr: int, nz: int, charge: F64, mass: F64, dt: F64,
     ) -> vec6d:
-        """Repeat the push of slot ``p`` from its retained pre-push state: (r_new, z_new, vr_new, vt_new, vz_new, 0)."""
+        """Repeat the CIC relativistic-Boris push of slot ``p`` from its retained pre-push state."""
 
         rp = r[p]
         zp = z[p]
@@ -304,6 +440,8 @@ if wp is not None:
         scale: F64, wall_accumulator: wp.array(dtype=wp.int64), stats: wp.array(dtype=F64),
         accumulate: int, see_columns: wp.array(dtype=F64), flag_bound: int,
         in_weight: wp.array(dtype=F64), weighted: int,
+        phi_arr: wp.array(dtype=F64), fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int, shape_order: int, pusher_mode: int,
     ):
         p = wp.tid()
         n = 0
@@ -317,9 +455,12 @@ if wp is not None:
                     active = 1
         if active != 0:
             hit[p] = 0
-            state6 = see_impact_state(p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, dr, dz, z_min, nr, nz, charge, mass, dt)
-            r_new = state6[0]
-            z_new = state6[1]
+            state7 = see_impact_state_ex(
+                p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, phi_arr, fold_map, ec_gather, shape_order, pusher_mode,
+                dr, dz, z_min, nr, nz, charge, mass, dt,
+            )
+            r_new = state7[0]
+            z_new = state7[1]
             if r_new < params[P_BODY_RADIUS]:      # the grounded front-face conductor of a plume box does not emit
                 delta = F64(0.0)
                 if is_ion != 0:
@@ -327,18 +468,30 @@ if wp is not None:
                 else:
                     crossing = see_wall_crossing(r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell)
                     code = int(crossing[2])
-                    speed2 = state6[2] * state6[2] + state6[3] * state6[3] + state6[4] * state6[4]
+                    speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
                     speed = wp.sqrt(speed2)
-                    v_normal = state6[4]
+                    v_normal = state7[4]
                     if code == NORMAL_MINUS_R:
-                        v_normal = state6[2]
+                        v_normal = state7[2]
                     cos_inc = F64(1.0)
                     if speed > F64(0.0):
                         cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
                     theta = wp.acos(cos_inc)
-                    energy_ev = kinetic_energy(state6[2], state6[3], state6[4], mass * weight) / (weight * F64(1.602176634e-19))
+                    energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
                     yields = see_yields(energy_ev, theta, params)
                     delta = yields[0]
+                    if params[P_ENFORCE_SCL] > F64(0.5):
+                        ex_imp = state7[5]
+                        ez_imp = state7[6]
+                        retarding = 0
+                        if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
+                            retarding = 1
+                        if retarding != 0 and delta > params[P_SCL_YIELD]:
+                            delta = params[P_SCL_YIELD]
                     impact = F64(1.0)
                     yield_sum = delta
                     if delta > params[P_MAX_EMITTED]:
@@ -411,6 +564,8 @@ if wp is not None:
         stats: wp.array(dtype=F64), emitted_slot: int, electron_mass_weight: F64,
         accumulate: int, see_column_energy: wp.array(dtype=F64), flag_bound: int,
         in_weight: wp.array(dtype=F64), out_weight: wp.array(dtype=F64), weighted: int,
+        phi_arr: wp.array(dtype=F64), fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int, shape_order: int, pusher_mode: int,
     ):
         p = wp.tid()
         n = 0
@@ -421,9 +576,12 @@ if wp is not None:
         ke = F64(0.0)
         pz = F64(0.0)
         if n > 0:
-            state6 = see_impact_state(p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, dr, dz, z_min, nr, nz, charge, mass, dt)
-            r_new = state6[0]
-            z_new = state6[1]
+            state7 = see_impact_state_ex(
+                p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, phi_arr, fold_map, ec_gather, shape_order, pusher_mode,
+                dr, dz, z_min, nr, nz, charge, mass, dt,
+            )
+            r_new = state7[0]
+            z_new = state7[1]
             crossing = see_wall_crossing(r[p], z[p], r_new, z_new, dr, dz, z_min, nr, nz, plasma_cell)
             r_e = crossing[0]
             z_e = crossing[1]
@@ -432,16 +590,16 @@ if wp is not None:
             p_inelastic = F64(0.0)
             speed = F64(0.0)
             if is_ion == 0:
-                speed2 = state6[2] * state6[2] + state6[3] * state6[3] + state6[4] * state6[4]
+                speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
                 speed = wp.sqrt(speed2)
-                v_normal = state6[4]
+                v_normal = state7[4]
                 if code == NORMAL_MINUS_R:
-                    v_normal = state6[2]
+                    v_normal = state7[2]
                 cos_inc = F64(1.0)
                 if speed > F64(0.0):
                     cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
                 theta = wp.acos(cos_inc)
-                energy_ev = kinetic_energy(state6[2], state6[3], state6[4], mass * weight) / (weight * F64(1.602176634e-19))
+                energy_ev = kinetic_energy(state7[2], state7[3], state7[4], mass * weight) / (weight * F64(1.602176634e-19))
                 yields = see_yields(energy_ev, theta, params)
                 if yields[0] > F64(0.0):
                     p_elastic = yields[1] / yields[0]
@@ -520,6 +678,9 @@ if wp is not None:
         emitted_slot = STATS_SEE_ION_EMITTED if is_ion else STATS_SEE_EMITTED
         if dim == 0:
             return
+        ec_g = 2 if ((not is_ion) and getattr(backend, "exact_ecsim_active", False)) else (1 if getattr(backend, "ec_gather_active", False) else 0)
+        shape_ord = int(getattr(backend, "shape_order", 1))
+        pusher_m = int(getattr(backend, "pusher_mode_int", 0))
         wp.launch(
             see_sample_kernel, dim=padded_dim(dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
             inputs=[species.r, species.z, species.vr, species.vt, species.vz, hit, backend.see_count, backend.slots, slot,
@@ -527,7 +688,8 @@ if wp is not None:
                     backend.plasma_cell, backend.plasma_node, sp.charge_c, sp.mass_kg, sp.macro_weight, species_dt, 1 if is_ion else 0,
                     backend.see_params, backend.seed_table, backend.step_counter, FIXED_POINT_SCALE, backend.acc_wall, backend.stats,
                     1 if accumulate else 0, backend.d_see_e, dim,
-                    species.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0],
+                    species.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
+                    backend.phi, backend.tsc_fold_map, ec_g, shape_ord, pusher_m],
             device=dev,
         )
         wp.utils.array_scan(backend.see_count[:dim], backend.see_offsets[:dim], inclusive=False)
@@ -539,7 +701,8 @@ if wp is not None:
                     backend.see_params, backend.seed_table, backend.step_counter,
                     electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags,
                     backend.stats, emitted_slot, ELECTRON_MASS_KG * config.macro_weight, 1 if accumulate else 0, backend.d_see_energy, dim,
-                    species.weight_mult, electrons.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0],
+                    species.weight_mult, electrons.weight_mult, 1 if getattr(backend, "weighted_particles", False) else 0,
+                    backend.phi, backend.tsc_fold_map, ec_g, shape_ord, pusher_m],
             device=dev,
         )
         wp.launch(see_commit_kernel, dim=1, inputs=[backend.see_count, backend.see_offsets, backend.slots, dim, electrons.capacity], device=dev)

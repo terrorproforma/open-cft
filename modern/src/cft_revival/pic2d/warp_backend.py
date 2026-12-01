@@ -2290,7 +2290,7 @@ class WarpBackend:
         self.step_graph = (
             bool(step_graph) and self.device.is_cuda and (
                 (not self.ecsim_active and config.poisson.method in ("device-direct", "device-mg"))
-                or (self.prod_ecsim is not None and not self.exact_ecsim_active)
+                or (self.prod_ecsim is not None and not self.prod_ecsim.use_mass_matrix)
             )
         )
         self._ecsim_res_queued = False
@@ -2388,6 +2388,7 @@ class WarpBackend:
             self.table = f64(self.mcc.table.table_m2)
             self.table_points = self.mcc.table.point_count
             self.probability = self.mcc.collision_probability(config.dt_s)
+            self.ionization_probability = self.mcc.ionization_probability(config.dt_s)
             # device-resident instantaneous neutral density (graph-safe; see set_neutral_scale)
             self.neutral_density_ctrl = wp.array(np.array([self.mcc.neutral_density_per_m3]), dtype=wp.float64, device=dev)
             # v2.3.0: excitation-level thresholds (one for the legacy set) and the ion-neutral table
@@ -2407,12 +2408,21 @@ class WarpBackend:
                 self.meta_points = 2
         else:
             self.probability = 0.0
+            self.ionization_probability = 0.0
             self.neutral_density_ctrl = wp.zeros(1, dtype=wp.float64, device=dev)
+        self._obs_e_growth = 0
+        self._obs_i_growth = 0
+        self._has_obs_growth = False
+        self._defer_sync_sort = False
         self.sync_count = 0
         self.sync_wall_s = 0.0
         self._d2h_bytes = 0
         self.steps_since_sync = 0
         self.injected_since_sync = 0
+        self._obs_e_growth = 0
+        self._obs_i_growth = 0
+        self._has_obs_growth = False
+        self._defer_sync_sort = False
         self.ions_dirty = True
         self._e_predeposited = False
         self.last_iterations = 0
@@ -2620,8 +2630,9 @@ class WarpBackend:
         electrons = self.species["e"].bound if "e" in self.species else bound
         ions_b = self.species["i"].bound if "i" in self.species else bound
         ion_sub = max(1, int(self.config.ion_subcycle))
+        p_iz = self.ionization_probability
         for k in range(steps):
-            births = birth_bound(electrons, self.probability) if self.mcc is not None else 0
+            births = birth_bound(electrons, p_iz) if self.mcc is not None else 0
             mi_i = birth_bound(electrons, self.multispecies.direct_probability) if self.multispecies is not None else 0
             stepwise_e = (max(64, ions_b // 50) if (k + 1) % ion_sub == 0 else 0) if self.multispecies is not None else 0
             mi_e = (3 * mi_i + stepwise_e) if self.multispecies is not None else 0
@@ -2630,6 +2641,10 @@ class WarpBackend:
             electrons += births + mi_e + injected_per_step + secondaries
             ions_b += births + mi_i
             bound += (births + mi_e + injected_per_step + secondaries) if is_electron else (births + mi_i)
+        if self._has_obs_growth and self.step_graph:
+            obs = self._obs_e_growth if is_electron else self._obs_i_growth
+            adaptive = species.bound + max(int(4.0 * obs), 4096, int(0.35 * species.bound)) + injected_per_step * steps
+            return min(bound, adaptive)
         return bound
 
     # ------------------------------------------------------------------ state exchange
@@ -2736,6 +2751,10 @@ class WarpBackend:
             self._fast_append.reset_counters()
         self.steps_since_sync = 0
         self.injected_since_sync = 0
+        self._obs_e_growth = 0
+        self._obs_i_growth = 0
+        self._has_obs_growth = False
+        self._defer_sync_sort = False
         self.ions_dirty = True
         self._e_predeposited = False
         self._begin_interval()
@@ -2898,13 +2917,21 @@ class WarpBackend:
         # v2.5.0: the neutral sub-step runs every substep_steps PIC steps (its own graph variant)
         neutral_step = self.spatial_on and (step_index + 1) % config.neutrals_spatial.substep_steps == 0   # type: ignore[union-attr]
         sort_step = self.particle_sort_interval > 0 and (step_index + 1) % self.particle_sort_interval == 0
-
         use_step_graph = self.step_graph and (self.prod_ecsim is None or self.prod_ecsim._has_warm_start)
+        if sort_step and use_step_graph and self._fast_append is not None and (self.steps_since_sync + 1 >= self.sync_interval):
+            # Defer sync-boundary cell-sort to _sync() so it runs on compacted N_alive instead of full capacity
+            sort_step = False
+            self._defer_sync_sort = True
+        update_precond = (
+            self.prod_ecsim is None
+            or self.prod_ecsim.precond_update_interval <= 1
+            or (step_index % self.prod_ecsim.precond_update_interval == 0)
+        )
         if use_step_graph:
-            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e)
+            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e, update_precond)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
-                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e)
+                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=True)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
         if self.prod_ecsim is not None and use_step_graph and self.steps_since_sync + 1 >= self.sync_interval:
@@ -2915,7 +2942,7 @@ class WarpBackend:
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
         self._e_predeposited = self.mixed_precision_active
         if self.mcc is not None and n_bound:
-            births = birth_bound(n_bound, self.probability)
+            births = birth_bound(n_bound, self.ionization_probability)
             electrons.bound = min(electrons.bound + births, electrons.capacity)
             ions.bound = min(ions.bound + births, ions.capacity)
         if self.multispecies is not None:
@@ -2941,12 +2968,12 @@ class WarpBackend:
         return None
 
     def _step_graph_launch(self, ion_step: bool, redo_ions: bool, accumulate: bool, moments: bool, coulomb_step: bool = False,
-                           neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True) -> None:
+                           neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True, update_precond: bool = True) -> None:
         """Replay (capturing on first use) the CUDA graph of this step variant for the current particle arrays."""
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
@@ -2997,7 +3024,7 @@ class WarpBackend:
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
                     self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=True, coulomb_step=coulomb_step,
-                                      neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e)
+                                      neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=update_precond)
             finally:
                 self.profile = profile
             graph = capture.graph
@@ -3008,7 +3035,8 @@ class WarpBackend:
         self._mark("graph-step")
 
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
-                     coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True) -> None:
+                     coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True,
+                     update_precond: bool = True) -> None:
         """Issue every device operation of one step.
 
         With ``fixed_shape`` the launch dimensions are the array capacities and nothing
@@ -3068,11 +3096,32 @@ class WarpBackend:
                 self._mark("window")
         if self.prod_ecsim is not None:
             if fixed_shape:
+                if self.prod_ecsim.use_mass_matrix:
+                    raise PIC2DValidationError("the matrix-free mass-matrix ECsim solve cannot be step-graph-captured")
                 if self.exact_ecsim_active:
-                    raise PIC2DValidationError("the exact ECsim field solve cannot be step-graph-captured")
-                self.prod_ecsim.solve_modified_mg_sequence(
-                    self.q_e, self.q_i, self.ratio, self.surface, self.ecsim_chi_scale, self.phi
-                )
+                    self.prod_ecsim.solve_exact_ecsim_mg_sequence(
+                        electrons,
+                        self.slots,
+                        e_dim,
+                        self.b_r,
+                        self.b_z,
+                        self.q_e,
+                        self.q_i,
+                        self.ratio,
+                        self.surface,
+                        self.electron.charge_c,
+                        self.electron.mass_kg,
+                        self.electron.macro_weight,
+                        dt,
+                        self.phi,
+                        weighted=self.weighted_particles,
+                        update_precond=update_precond,
+                    )
+                else:
+                    self.prod_ecsim.solve_modified_mg_sequence(
+                        self.q_e, self.q_i, self.ratio, self.surface, self.ecsim_chi_scale, self.phi,
+                        update_precond=update_precond,
+                    )
                 iterations = self.prod_ecsim.fixed_iterations
             elif self.exact_ecsim_active:
                 iterations, _, _ = self.prod_ecsim.solve_exact_ecsim(
@@ -3090,6 +3139,7 @@ class WarpBackend:
                     self.electron.macro_weight,
                     dt,
                     self.phi,
+                    weighted=self.weighted_particles,
                 )
             else:
                 iterations, _, _ = self.prod_ecsim.solve_modified_mg(
@@ -3567,6 +3617,11 @@ class WarpBackend:
             absorbed_i = int(stats[STATS_I_COUNTS] + stats[STATS_I_COUNTS + 1] + stats[STATS_I_COUNTS + 2])
             expected_e = electrons.alive + n_ion + mi_e_born + self.injected_since_sync - absorbed_e + n_see
             expected_i = ions.alive + n_ion + mi_i_born - absorbed_i
+            obs_e_added = max(int(slots[0]) - electrons.alive, 0)
+            obs_i_added = max(int(slots[1]) - ions.alive, 0)
+            self._obs_e_growth = max(int(0.95 * self._obs_e_growth), obs_e_added)
+            self._obs_i_growth = max(int(0.95 * self._obs_i_growth), obs_i_added)
+            self._has_obs_growth = True
             self._compact(electrons, 0, int(slots[0]), expected_e)
             self._compact(ions, 1, int(slots[1]), expected_i)
             if self.resampling_active and (self.state_meta["step"] - self._last_resample_step) >= config.resampling_interval_steps:
@@ -3616,6 +3671,15 @@ class WarpBackend:
                 self.ions_dirty = True
                 self._e_predeposited = False
             self._set_slots(electrons.alive, ions.alive)
+            if self._defer_sync_sort and self._fast_append is not None:
+                from .warp_fast_append import launch_sort_species_by_cell
+
+                self._defer_sync_sort = False
+                if electrons.alive > 1:
+                    launch_sort_species_by_cell(self, electrons, 0, electrons.alive)
+                if ions.alive > 1:
+                    launch_sort_species_by_cell(self, ions, 1, ions.alive)
+                self._set_slots(electrons.alive, ions.alive)
             if self.spatial_on:
                 self.neutral_model.compact()
                 self.sync_count += 3
