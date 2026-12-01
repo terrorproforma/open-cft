@@ -791,6 +791,59 @@ def _build_pytest_shard_cmd(
     return ["bash", "-lc"], [bash_script]
 
 
+def _build_bench_job_cmd(
+    bundle_name: str,
+    job_id: str,
+    script: str,
+    script_args: list[str],
+    run_prefix: str,
+) -> tuple[list[str], list[str]]:
+    """Build remote container command for an arbitrary GPU benchmark script."""
+
+    gcs_job_dir = f"/gcs/{GCS_BUCKET}/{run_prefix}/{job_id}"
+    gcs_bundle = f"/gcs/{GCS_BUCKET}/code/{bundle_name}"
+    expanded_args = [a.replace("{out_dir}", "/tmp/bench_out") for a in script_args]
+    quoted_cmd = " ".join(json.dumps(x) for x in [script, *expanded_args])
+    summary_py = (
+        "import json, pathlib, sys\n"
+        "rc = int(sys.argv[1])\n"
+        "wall_s = float(sys.argv[2])\n"
+        "out_dir = pathlib.Path('/tmp/bench_out')\n"
+        "files = sorted(p.name for p in out_dir.iterdir() if p.is_file()) if out_dir.exists() else []\n"
+        "out = {\n"
+        f"    'job_id': {job_id!r},\n"
+        f"    'script': {script!r},\n"
+        f"    'args': {expanded_args!r},\n"
+        "    'returncode': rc,\n"
+        "    'wall_s': round(wall_s, 3),\n"
+        "    'files': files,\n"
+        "}\n"
+        "out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(out_dir / 'summary.json').write_text(json.dumps(out, indent=2), encoding='utf-8')\n"
+    )
+    bash_script = (
+        "set -euo pipefail; "
+        'export PATH="/usr/local/nvidia/bin:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"; '
+        'export LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH:-}"; '
+        'export PYTHONPATH="/tmp/opencft_work/modern/src:/tmp/opencft_work/modern:${PYTHONPATH:-}"; '
+        "mkdir -p /tmp/opencft_work /tmp/bench_out /tmp/warp_cache; "
+        f"tar -xzf {json.dumps(gcs_bundle)} -C /tmp/opencft_work; "
+        "cd /tmp/opencft_work; "
+        "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true; fi; "
+        "t0=$(date +%s); "
+        "set +e; "
+        f"python3 -u {quoted_cmd} 2>&1 | tee /tmp/bench_out/run.log; "
+        'rc=${PIPESTATUS[0]}; '
+        "set -e; "
+        "t1=$(date +%s); wall_s=$((t1 - t0)); "
+        f"python3 -c {shlex.quote(summary_py)} \"$rc\" \"$wall_s\"; "
+        f"mkdir -p {json.dumps(gcs_job_dir)}; "
+        f"cp -r /tmp/bench_out/. {json.dumps(gcs_job_dir)}/; "
+        'exit "$rc"'
+    )
+    return ["bash", "-lc"], [bash_script]
+
+
 def submit_sweep(args: argparse.Namespace) -> dict[str, Any]:
     gpu_info = GPU_SPECS[args.gpu]
     region = args.region
@@ -1005,9 +1058,130 @@ def submit_test_gpu(args: argparse.Namespace) -> dict[str, Any]:
     return manifest
 
 
+def submit_bench(args: argparse.Namespace) -> dict[str, Any]:
+    """Launch parallel arbitrary GPU benchmark scripts from --jobs-json or --job specs."""
+
+    raw_specs: list[dict[str, Any]] = []
+    if getattr(args, "jobs_json", None):
+        loaded = json.loads(Path(args.jobs_json).read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise SystemExit("--jobs-json must contain a JSON list of job objects")
+        raw_specs.extend(loaded)
+    for item in getattr(args, "job", None) or []:
+        if "::" not in item:
+            raise SystemExit(f"--job must be formatted 'id::script [args...]', got {item!r}")
+        jid, cmd_str = item.split("::", 1)
+        parts = shlex.split(cmd_str)
+        if not parts:
+            raise SystemExit(f"Empty command in --job {item!r}")
+        raw_specs.append({"id": jid.strip(), "script": parts[0], "args": parts[1:]})
+    if not raw_specs:
+        raise SystemExit("run-bench requires at least one --job or --jobs-json entry")
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    run_id = str(getattr(args, "run_id", "") or f"bench_{stamp}")
+    run_prefix = f"bench-runs/{run_id}"
+
+    if dry_run:
+        bundle_name = f"opencft_bench_dryrun_{stamp}.tar.gz"
+        gcs_bundle_uri = f"gs://{GCS_BUCKET}/code/{bundle_name}"
+    else:
+        gcs_bundle_uri, bundle_name = package_and_upload_code(include_tests=False)
+
+    timeout_s = int(args.timeout_s)
+    jobs: list[dict[str, Any]] = []
+    total_cap_usd = 0.0
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for spec_in in raw_specs:
+            job_id = str(spec_in["id"])
+            gpu_key = str(spec_in.get("gpu", args.gpu))
+            region = str(spec_in.get("region", args.region))
+            job_timeout = int(spec_in.get("timeout_s", timeout_s))
+            gpu_info = GPU_SPECS[gpu_key]
+            if region not in gpu_info["regions"]:
+                raise SystemExit(f"GPU '{gpu_key}' is available in {gpu_info['regions']}, not '{region}'")
+            image_uri = f"{region}-docker.pkg.dev/{GCP_PROJECT}/gu/gu-base@{IMAGE_DIGEST}"
+            total_cap_usd += gpu_info["spot_rate_usd_hr"] * (job_timeout / 3600.0)
+
+            cmd, cmd_args = _build_bench_job_cmd(
+                bundle_name=bundle_name,
+                job_id=job_id,
+                script=str(spec_in["script"]),
+                script_args=[str(x) for x in spec_in.get("args", [])],
+                run_prefix=run_prefix,
+            )
+            spec = _build_vertex_job_spec(
+                gpu_info=gpu_info,
+                image_uri=image_uri,
+                cmd=cmd,
+                cmd_args=cmd_args,
+                timeout_s=job_timeout,
+            )
+            safe_id = job_id.replace("_", "-")
+            display_name = f"opencft-bench-{safe_id}-{stamp}"[:63]
+            gcs_dir = f"gs://{GCS_BUCKET}/{run_prefix}/{job_id}"
+            if dry_run:
+                job_name = f"dryrun/{region}/{display_name}"
+                print(f"  [dry-run] {job_id} ({gpu_key.upper()}) -> {gcs_dir}", flush=True)
+            else:
+                spec_path = Path(tmpdir) / f"{job_id}.spec.json"
+                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                job_name = _run_gcloud(
+                    [
+                        "ai", "custom-jobs", "create",
+                        f"--project={GCP_PROJECT}",
+                        f"--region={region}",
+                        f"--display-name={display_name}",
+                        "--labels=venue=opencft,project=opencft,kind=bench",
+                        f"--config={spec_path}",
+                        "--format=value(name)",
+                    ],
+                    timeout_s=180,
+                )
+                print(f"  [launched] {job_id} ({gpu_key.upper()}) -> {job_name}", flush=True)
+            job_entry: dict[str, Any] = {
+                "id": job_id,
+                "label": str(spec_in.get("label", job_id)),
+                "script": str(spec_in["script"]),
+                "args": [str(x) for x in spec_in.get("args", [])],
+                "job_name": job_name,
+                "region": region,
+                "gpu": gpu_key,
+                "spot_rate_usd_hr": gpu_info["spot_rate_usd_hr"],
+                "gcs_dir": gcs_dir,
+                "submitted_at": time.time(),
+            }
+            if dry_run:
+                job_entry["spec"] = spec
+            jobs.append(job_entry)
+
+    mode_tag = "[dry-run]" if dry_run else "[run-bench]"
+    print(f"{mode_tag} Submitted {len(jobs)} parallel GPU benchmark jobs | worst-case cap=${total_cap_usd:.2f} USD", flush=True)
+    manifest: dict[str, Any] = {
+        "mode": "bench",
+        "dry_run": dry_run,
+        "run_id": run_id,
+        "project": GCP_PROJECT,
+        "bucket": GCS_BUCKET,
+        "bundle_uri": gcs_bundle_uri,
+        "run_prefix": run_prefix,
+        "created_at": time.time(),
+        "jobs": jobs,
+    }
+    if getattr(args, "manifest", None):
+        manifest_path = Path(args.manifest)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"\n[manifest] Wrote {manifest_path}", flush=True)
+    return manifest
+
+
 def check_status(args: argparse.Namespace) -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    is_pytest = manifest.get("mode") == "pytest"
+    mode = manifest.get("mode", "sim")
+    is_pytest = mode == "pytest"
+    is_bench = mode == "bench"
     total_est_usd = 0.0
     for job in manifest["jobs"]:
         raw = _run_gcloud(
@@ -1041,6 +1215,21 @@ def check_status(args: argparse.Namespace) -> None:
                 total_est_usd += float(job["spot_rate_usd_hr"]) * (float(sm.get("wall_s", 0.0)) / 3600.0)
             except Exception:
                 pass
+        elif is_bench:
+            try:
+                sm_raw = _run_gcloud(
+                    ["storage", "cat", f"{job['gcs_dir']}/summary.json", f"--project={GCP_PROJECT}"],
+                    timeout_s=60,
+                )
+                sm = json.loads(sm_raw)
+                print(
+                    f"    bench: rc={sm.get('returncode')} wall={sm.get('wall_s', 0.0):.1f}s "
+                    f"files={sm.get('files', [])}",
+                    flush=True,
+                )
+                total_est_usd += float(job["spot_rate_usd_hr"]) * (float(sm.get("wall_s", 0.0)) / 3600.0)
+            except Exception:
+                pass
         else:
             # Try reading live status.json from GCS if present
             try:
@@ -1066,9 +1255,23 @@ def fetch_results(args: argparse.Namespace) -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    mode = manifest.get("mode", "sim")
+    if mode == "bench":
+        for job in manifest["jobs"]:
+            dst = out_root / job["id"]
+            dst.mkdir(parents=True, exist_ok=True)
+            try:
+                _run_gcloud(
+                    ["storage", "cp", "-r", f"{job['gcs_dir']}/*", str(dst), f"--project={GCP_PROJECT}"],
+                    timeout_s=180,
+                )
+            except Exception:
+                pass
+            print(f"  [fetched] {job['id']} -> {dst}", flush=True)
+        return
     fnames = (
         ("junit.xml", "summary.json", "pytest.log")
-        if manifest.get("mode") == "pytest"
+        if mode == "pytest"
         else ("status.json", "telemetry.jsonl", "latest_snapshot.json", "latest_frame.json")
     )
     for job in manifest["jobs"]:
@@ -1121,6 +1324,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tst.add_argument("--manifest", default=None, help="Output manifest JSON path (required unless --dry-run)")
     p_tst.add_argument("--dry-run", action="store_true", help="Build shard specs offline without invoking gcloud")
 
+    p_bn = sub.add_parser("run-bench", help="Launch parallel arbitrary GPU benchmark scripts on A100/H100")
+    p_bn.add_argument("--gpu", choices=("a100", "h100"), default="h100")
+    p_bn.add_argument("--region", default="us-central1")
+    p_bn.add_argument("--jobs-json", default=None, help="JSON file with list of {id, script, args, gpu?, timeout_s?}")
+    p_bn.add_argument("--job", action="append", default=[], help="Repeatable 'id::script [args...]' ({out_dir} expands to /tmp/bench_out)")
+    p_bn.add_argument("--run-id", default="", help="Optional run identifier under gs://<bucket>/bench-runs/<run_id>/")
+    p_bn.add_argument("--timeout-s", type=int, default=3600)
+    p_bn.add_argument("--manifest", default=None, help="Output manifest JSON path (required unless --dry-run)")
+    p_bn.add_argument("--dry-run", action="store_true", help="Build job specs offline without invoking gcloud")
+
     p_st = sub.add_parser("status", help="Inspect Vertex AI job states and live GCS progress")
     p_st.add_argument("--manifest", required=True)
 
@@ -1145,6 +1358,10 @@ def main(argv: list[str] | None = None) -> None:
         if not args.dry_run and not args.manifest:
             parser.error("test-gpu requires --manifest unless --dry-run is set")
         submit_test_gpu(args)
+    elif args.cmd == "run-bench":
+        if not args.dry_run and not args.manifest:
+            parser.error("run-bench requires --manifest unless --dry-run is set")
+        submit_bench(args)
     elif args.cmd == "status":
         check_status(args)
     elif args.cmd == "fetch":
