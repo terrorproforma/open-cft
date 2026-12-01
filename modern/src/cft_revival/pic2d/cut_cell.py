@@ -55,6 +55,42 @@ except ImportError:  # pragma: no cover - optional dependency
 _SNAP_TOL: float = 1.0e-13
 _GEOM_TOL_FACTOR: float = 1.0e-9
 
+# Wall material IDs shared by CPU piecewise wall profiles and GPU cut-cell wall kernels.
+WALL_MAT_CONDUCTOR: int = 0
+WALL_MAT_AL2O3: int = 1
+WALL_MAT_BN: int = 2
+
+_WALL_MATERIAL_IDS: dict[str, int] = {
+    "conductor": WALL_MAT_CONDUCTOR,
+    "metal": WALL_MAT_CONDUCTOR,
+    "al2o3": WALL_MAT_AL2O3,
+    "alumina": WALL_MAT_AL2O3,
+    "bn": WALL_MAT_BN,
+    "boron_nitride": WALL_MAT_BN,
+}
+
+
+def resolve_wall_material_id(material: str | int) -> int:
+    """Resolve a ceramic/conductor wall material name or integer ID."""
+
+    if isinstance(material, bool):
+        raise PIC2DValidationError("wall material must be a string or non-negative integer")
+    if isinstance(material, (int, np.integer)):
+        mat_id = int(material)
+        if mat_id < 0:
+            raise PIC2DValidationError(f"wall material ID must be >= 0, got {mat_id}")
+        return mat_id
+    if not isinstance(material, str):
+        raise PIC2DValidationError(
+            f"wall material must be a string or integer, not {type(material).__name__}"
+        )
+    key = material.strip().lower()
+    if key not in _WALL_MATERIAL_IDS:
+        raise PIC2DValidationError(
+            f"unknown wall material {material!r}; expected one of {sorted(_WALL_MATERIAL_IDS)}"
+        )
+    return _WALL_MATERIAL_IDS[key]
+
 
 def _validate_fraction(name: str, value: object) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
@@ -985,6 +1021,217 @@ def incidence_angle_rad_cpu(
     return theta
 
 
+@dataclass(frozen=True, slots=True)
+class PiecewiseWallProfile:
+    """Compact piecewise-linear axisymmetric wall polyline with exact inward normals and frustum areas.
+
+    Each segment ``k`` runs from ``(r0_m[k], z0_m[k])`` to ``(r1_m[k], z1_m[k])`` with
+    the plasma on its interior side (``r < R(z)`` for radial walls, ``z > z_max`` for
+    an exit front face).  The unit inward normal pointing INTO the plasma is:
+
+        n_r_in = -(z1 - z0) / L,   n_z_in = +(r1 - r0) / L,   L = hypot(r1 - r0, z1 - z0)
+
+    and the exact conical-frustum surface area is:
+
+        dA = 2 * pi * r_mid * L = pi * (r0 + r1) * sqrt((r1 - r0)^2 + (z1 - z0)^2).
+    """
+
+    r0_m: np.ndarray
+    z0_m: np.ndarray
+    r1_m: np.ndarray
+    z1_m: np.ndarray
+    normal_r_in: np.ndarray
+    normal_z_in: np.ndarray
+    length_m: np.ndarray
+    area_m2: np.ndarray
+    mat_id: np.ndarray
+    z_min_m: float
+    z_max_m: float
+    axial_bins: int
+    bin_area_m2: np.ndarray
+
+    @property
+    def n_segments(self) -> int:
+        return int(self.r0_m.size)
+
+    @property
+    def dz_bin_m(self) -> float:
+        return (self.z_max_m - self.z_min_m) / float(self.axial_bins)
+
+    @property
+    def total_area_m2(self) -> float:
+        return float(np.sum(self.area_m2))
+
+
+def _compute_axial_bin_areas(
+    r0_m: np.ndarray,
+    z0_m: np.ndarray,
+    r1_m: np.ndarray,
+    z1_m: np.ndarray,
+    z_min_m: float,
+    z_max_m: float,
+    axial_bins: int,
+) -> np.ndarray:
+    """Exact conical-frustum lateral wall surface area ``dA = 2*pi*r_mid*sqrt(dr^2+dz^2)`` per axial bin."""
+
+    bin_areas = np.zeros(axial_bins, dtype=np.float64)
+    dz_bin = (z_max_m - z_min_m) / float(axial_bins)
+    z_edges = z_min_m + np.arange(axial_bins + 1, dtype=np.float64) * dz_bin
+
+    for k in range(r0_m.size):
+        ra = float(r0_m[k])
+        za = float(z0_m[k])
+        rb = float(r1_m[k])
+        zb = float(z1_m[k])
+        dz_s = zb - za
+        dr_s = rb - ra
+        if abs(dz_s) <= 1.0e-15:
+            # Vertical face (e.g. plume front face at z = z_max): assign to nearest axial bin.
+            j_bin = int(np.clip(np.floor((za - z_min_m) / dz_bin), 0, axial_bins - 1))
+            bin_areas[j_bin] += pi * (ra + rb) * abs(dr_s)
+            continue
+        z_lo_s = min(za, zb)
+        z_hi_s = max(za, zb)
+        slope = dr_s / dz_s
+        for j in range(axial_bins):
+            ov_lo = max(z_lo_s, float(z_edges[j]))
+            ov_hi = min(z_hi_s, float(z_edges[j + 1]))
+            if ov_hi > ov_lo:
+                r_lo = ra + slope * (ov_lo - za)
+                r_hi = ra + slope * (ov_hi - za)
+                bin_areas[j] += pi * (r_lo + r_hi) * float(np.hypot(r_hi - r_lo, ov_hi - ov_lo))
+    return bin_areas
+
+
+def build_piecewise_wall_profile(
+    geom: ChannelGeometry | Grid2D | CutCellGeometry | list[tuple[float, float, float, float, int | str]],
+    *,
+    wall_material: str | int = "Al2O3",
+    cone_material: str | int | None = None,
+    front_face_material: str | int | None = None,
+    include_plume_outer: bool = False,
+    axial_bins: int | None = None,
+) -> PiecewiseWallProfile:
+    """Build a ``PiecewiseWallProfile`` from a channel geometry, grid, cut-cell geometry, or segment list.
+
+    When passing an explicit segment list, each entry is ``(r0_m, z0_m, r1_m, z1_m, mat_id)``.
+    """
+
+    if isinstance(geom, list):
+        if len(geom) == 0:
+            raise PIC2DValidationError("segment list must be non-empty")
+        raw_segs: list[tuple[float, float, float, float, int]] = []
+        for idx, item in enumerate(geom):
+            if len(item) != 5:
+                raise PIC2DValidationError(
+                    f"segment {idx} must be a 5-tuple (r0_m, z0_m, r1_m, z1_m, mat_id)"
+                )
+            ra, za, rb, zb, mat = item
+            ra_f, za_f, rb_f, zb_f = float(ra), float(za), float(rb), float(zb)
+            if not all(isfinite(v) for v in (ra_f, za_f, rb_f, zb_f)):
+                raise PIC2DValidationError(f"segment {idx} coordinates must be finite")
+            if ra_f < 0.0 or rb_f < 0.0:
+                raise PIC2DValidationError(f"segment {idx} radii must be non-negative")
+            if float(np.hypot(rb_f - ra_f, zb_f - za_f)) <= 0.0:
+                raise PIC2DValidationError(f"segment {idx} must have positive length")
+            raw_segs.append((ra_f, za_f, rb_f, zb_f, resolve_wall_material_id(mat)))
+        z_min_m = min(min(s[1], s[3]) for s in raw_segs)
+        z_max_m = max(max(s[1], s[3]) for s in raw_segs)
+        if z_max_m <= z_min_m:
+            z_max_m = z_min_m + 1.0
+        n_bins = _validate_positive_int("axial_bins", axial_bins if axial_bins is not None else max(len(raw_segs), 16), 1)
+    else:
+        channel = _resolve_channel_geometry(geom)
+        if axial_bins is not None:
+            n_bins = _validate_positive_int("axial_bins", axial_bins, 1)
+        elif isinstance(geom, Grid2D):
+            n_bins = geom.axial_cells
+        elif isinstance(geom, CutCellGeometry):
+            n_bins = geom.grid.axial_cells
+        else:
+            n_bins = 32
+
+        mat_bore = resolve_wall_material_id(wall_material)
+        mat_cone = mat_bore if cone_material is None else resolve_wall_material_id(cone_material)
+        mat_ff = mat_bore if front_face_material is None else resolve_wall_material_id(front_face_material)
+
+        raw_segs = []
+        if channel.cone_start_z_m > channel.z_min_m:
+            raw_segs.append(
+                (channel.bore_radius_m, channel.z_min_m, channel.bore_radius_m, channel.cone_start_z_m, mat_bore)
+            )
+        if channel.cone_start_z_m < channel.z_max_m:
+            raw_segs.append(
+                (channel.bore_radius_m, channel.cone_start_z_m, channel.exit_radius_m, channel.z_max_m, mat_cone)
+            )
+        if channel.has_plume:
+            assert channel.plume_radius_m is not None
+            assert channel.body_dielectric_radius_m is not None
+            if channel.body_dielectric_radius_m > channel.exit_radius_m:
+                raw_segs.append(
+                    (
+                        channel.exit_radius_m,
+                        channel.z_max_m,
+                        float(channel.body_dielectric_radius_m),
+                        channel.z_max_m,
+                        mat_ff,
+                    )
+                )
+            if float(channel.plume_radius_m) > float(channel.body_dielectric_radius_m):
+                raw_segs.append(
+                    (
+                        float(channel.body_dielectric_radius_m),
+                        channel.z_max_m,
+                        float(channel.plume_radius_m),
+                        channel.z_max_m,
+                        WALL_MAT_CONDUCTOR,
+                    )
+                )
+            if include_plume_outer:
+                raw_segs.append(
+                    (
+                        float(channel.plume_radius_m),
+                        channel.z_max_m,
+                        float(channel.plume_radius_m),
+                        channel.domain_z_max_m,
+                        WALL_MAT_CONDUCTOR,
+                    )
+                )
+        z_min_m = channel.z_min_m
+        z_max_m = channel.domain_z_max_m if (channel.has_plume and include_plume_outer) else channel.z_max_m
+
+    r0_m = np.array([s[0] for s in raw_segs], dtype=np.float64)
+    z0_m = np.array([s[1] for s in raw_segs], dtype=np.float64)
+    r1_m = np.array([s[2] for s in raw_segs], dtype=np.float64)
+    z1_m = np.array([s[3] for s in raw_segs], dtype=np.float64)
+    mat_id = np.array([s[4] for s in raw_segs], dtype=np.int32)
+
+    dr = r1_m - r0_m
+    dz = z1_m - z0_m
+    length_m = np.hypot(dr, dz)
+    # Unit inward normal pointing into the plasma: (-dz/L, +dr/L)
+    normal_r_in = -dz / length_m
+    normal_z_in = dr / length_m
+    area_m2 = pi * (r0_m + r1_m) * length_m
+    bin_area_m2 = _compute_axial_bin_areas(r0_m, z0_m, r1_m, z1_m, z_min_m, z_max_m, n_bins)
+
+    return PiecewiseWallProfile(
+        r0_m=r0_m,
+        z0_m=z0_m,
+        r1_m=r1_m,
+        z1_m=z1_m,
+        normal_r_in=normal_r_in,
+        normal_z_in=normal_z_in,
+        length_m=length_m,
+        area_m2=area_m2,
+        mat_id=mat_id,
+        z_min_m=float(z_min_m),
+        z_max_m=float(z_max_m),
+        axial_bins=int(n_bins),
+        bin_area_m2=bin_area_m2,
+    )
+
+
 if wp is not None:
     F64 = wp.float64
     vec2d = wp.types.vector(length=2, dtype=wp.float64)
@@ -1125,13 +1372,19 @@ if wp is not None:
 
 
 __all__ = [
+    "WALL_MAT_AL2O3",
+    "WALL_MAT_BN",
+    "WALL_MAT_CONDUCTOR",
     "CutCellConfig",
     "CutCellGeometry",
+    "PiecewiseWallProfile",
     "analytic_channel_volume_m3",
     "apply_eb_operator",
     "build_cut_cell_geometry",
+    "build_piecewise_wall_profile",
     "incidence_angle_rad_cpu",
     "intersect_wall_segment_cpu",
+    "resolve_wall_material_id",
     "specular_reflect_velocity_cpu",
 ]
 if wp is not None:
