@@ -407,6 +407,47 @@ def sample_local_alpha_bilinear_cpu(
     )
 
 
+def sample_local_alpha_bilinear_stretched_cpu(
+    alpha_node: np.ndarray,
+    grid_or_masks: Any,
+    rp: np.ndarray | float,
+    zp: np.ndarray | float,
+) -> np.ndarray:
+    """Clamped bilinear interpolation of ``alpha(r, z)`` on a stretched mesh."""
+    from .stretched_mesh import stretched_cell_index
+
+    sgrid = getattr(grid_or_masks, "stretched_grid", grid_or_masks)
+    nr, nz = sgrid.cell_shape
+    alpha_flat = np.asarray(alpha_node, dtype=np.float64).ravel()
+    expected = (nr + 1) * (nz + 1)
+    if alpha_flat.size != expected:
+        raise PIC2DValidationError(
+            f"alpha_node has {alpha_flat.size} entries, expected (nr+1)*(nz+1) = {expected}"
+        )
+    rp_arr = np.clip(np.asarray(rp, dtype=np.float64), 0.0, float(sgrid.geometry.max_radius_m))
+    zp_arr = np.clip(
+        np.asarray(zp, dtype=np.float64),
+        float(sgrid.geometry.z_min_m),
+        float(sgrid.geometry.domain_z_max_m),
+    )
+    i, j, s, t = stretched_cell_index(sgrid, rp_arr, zp_arr)
+    w00 = (1.0 - s) * (1.0 - t)
+    w10 = s * (1.0 - t)
+    w01 = (1.0 - s) * t
+    w11 = s * t
+    stride = nz + 1
+    n00 = i * stride + j
+    n10 = n00 + stride
+    n01 = n00 + 1
+    n11 = n10 + 1
+    return (
+        w00 * alpha_flat[n00]
+        + w10 * alpha_flat[n10]
+        + w01 * alpha_flat[n01]
+        + w11 * alpha_flat[n11]
+    )
+
+
 if wp is not None:
     F64 = wp.float64
 
@@ -512,6 +553,52 @@ if wp is not None:
         j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
         s = fr - F64(i)
         t = fz - F64(j)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        n00 = i * stride + j
+        n10 = n00 + stride
+        n01 = n00 + 1
+        n11 = n10 + 1
+        return (
+            w00 * alpha_node[n00]
+            + w10 * alpha_node[n10]
+            + w01 * alpha_node[n01]
+            + w11 * alpha_node[n11]
+        )
+
+    from .stretched_mesh import wp_stretched_cell_index_1d
+
+    @wp.func
+    def sample_local_alpha_bilinear_stretched(
+        alpha_node: wp.array(dtype=F64),
+        nr: int,
+        nz: int,
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        dr_cells: wp.array(dtype=F64),
+        dz_cells: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        rp: F64,
+        zp: F64,
+    ) -> F64:
+        """Clamped bilinear interpolation of ``alpha(r, z)`` on a stretched ``(nr+1, nz+1)`` mesh."""
+        rc = wp.clamp(rp, F64(0.0), r_max)
+        zc = wp.clamp(zp, z_min, z_max)
+        i = wp_stretched_cell_index_1d(rc, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+        j = wp_stretched_cell_index_1d(zc, z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+        s = wp.clamp((rc - r_nodes[i]) / dr_cells[i], F64(0.0), F64(1.0))
+        t = wp.clamp((zc - z_nodes[j]) / dz_cells[j], F64(0.0), F64(1.0))
         w00 = (F64(1.0) - s) * (F64(1.0) - t)
         w10 = s * (F64(1.0) - t)
         w01 = (F64(1.0) - s) * t

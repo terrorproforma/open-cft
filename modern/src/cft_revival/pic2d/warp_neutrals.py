@@ -13,10 +13,12 @@ owned here and are rewritten at every sub-step (never a kernel scalar: the 2026-
 
 from __future__ import annotations
 
+from math import pi, ceil
 from typing import Any
 
 import numpy as np
 
+from .models import PIC2DValidationError
 from .neutrals_spatial import (
     NEUTRAL_SPATIAL_LEDGER_KEYS,
     SINK_FIXED_POINT,
@@ -25,6 +27,8 @@ from .neutrals_spatial import (
     NeutralParticles,
     SpatialNeutrals,
     SpatialNeutralState,
+    gaussian_pair,
+    knudsen_profile_per_m3,
 )
 
 try:
@@ -762,6 +766,421 @@ if wp is not None:
         if accepted > wp.int64(0):
             wp.atomic_add(collision_counter, 0, accepted)
 
+    # ------------------------------------------------------------------ stretched-mesh kernels (Tier 2.2 / E2)
+    from .stretched_mesh import wp_stretched_cell_index_1d
+
+    @wp.func
+    def cell_of_stretched(
+        r: F64,
+        z: F64,
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+    ) -> int:
+        i = wp_stretched_cell_index_1d(r, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+        j = wp_stretched_cell_index_1d(z, z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+        return i * nz + j
+
+    @wp.kernel
+    def neutral_cell_sum_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), w: wp.array(dtype=F64), state: wp.array(dtype=wp.int32),
+        alive: wp.array(dtype=wp.int32), nslots: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int, weight_scale: F64,
+        sum_g: wp.array(dtype=wp.int64), sum_m: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            return
+        c = cell_of_stretched(
+            r[p], z[p], r_nodes, z_nodes, r_max, z_min, z_max,
+            r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor, nr, nz,
+        )
+        if state[p] == STATE_GROUND:
+            wp.atomic_add(sum_g, c, wp.int64(wp.rint(w[p] * weight_scale)))
+        else:
+            wp.atomic_add(sum_m, c, wp.int64(wp.rint(w[p] * weight_scale)))
+
+    @wp.kernel
+    def neutral_deplete_apply_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), w: wp.array(dtype=F64), state: wp.array(dtype=wp.int32),
+        alive: wp.array(dtype=wp.int32), nslots: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int, factor_g: wp.array(dtype=F64), factor_m: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            return
+        c = cell_of_stretched(
+            r[p], z[p], r_nodes, z_nodes, r_max, z_min, z_max,
+            r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor, nr, nz,
+        )
+        if state[p] == STATE_GROUND:
+            w[p] = w[p] * factor_g[c]
+        else:
+            w[p] = w[p] * factor_m[c]
+
+    @wp.kernel
+    def neutral_spawn_stretched_kernel(
+        counts: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32),
+        n_feed: wp.array(dtype=wp.int32), n_rec: wp.array(dtype=wp.int32), n_ret: wp.array(dtype=wp.int32), n_meta: wp.array(dtype=wp.int32),
+        nslots: wp.array(dtype=wp.int32), capacity: int, seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream: int,
+        counter: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64), dz_cells: wp.array(dtype=F64),
+        z_min: F64, nr: int, nz: int, thermal_feed: F64, thermal_wall: F64, w_n: F64, w_m: F64,
+        drift_r: wp.array(dtype=F64), drift_t: wp.array(dtype=F64), drift_z: wp.array(dtype=F64), thermal_cell: wp.array(dtype=F64),
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        w: wp.array(dtype=F64), state: wp.array(dtype=wp.int32), alive: wp.array(dtype=wp.int32), nstats: wp.array(dtype=F64),
+    ):
+        c = wp.tid()
+        n = counts[c]
+        if n == 0:
+            return
+        base = nslots[0] + offsets[c]
+        i = c / nz
+        j = c - i * nz
+        r_lo = r_nodes[i]
+        r_hi = r_nodes[i + 1]
+        z_lo = z_nodes[j]
+        dz_j = dz_cells[j]
+        dz_0 = dz_cells[0]
+        seed = seed_table[seed_streams * counter[0] + stream]
+        rng = wp.rand_init(seed, c)
+        kf = n_feed[c]
+        kr = n_rec[c]
+        kt = n_ret[c]
+        k = int(0)
+        while k < n:
+            d = base + k
+            if d >= capacity:
+                wp.atomic_add(nstats, NSTATS_OVERFLOW, F64(1.0))
+            else:
+                u0 = F64(wp.randf(rng))
+                u1 = F64(wp.randf(rng))
+                u2 = F64(wp.randf(rng))
+                u3 = F64(wp.randf(rng))
+                u4 = F64(wp.randf(rng))
+                u5 = F64(wp.randf(rng))
+                rr = wp.sqrt(r_lo * r_lo + u0 * (r_hi * r_hi - r_lo * r_lo)) * (F64(1.0) - F64(1.0e-12))
+                g12 = gaussian(u2, u3)
+                g34 = gaussian(u4, u5)
+                if k < kf:
+                    r[d] = rr
+                    z[d] = z_min + F64(1.0e-6) * dz_0
+                    vr[d] = thermal_feed * g12[0]
+                    vt[d] = thermal_feed * g12[1]
+                    vz[d] = thermal_feed * wp.sqrt(F64(-2.0) * wp.log(wp.max(u1, F64(1.0e-300))))
+                    w[d] = w_n
+                    state[d] = STATE_GROUND
+                elif k < kf + kr:
+                    r[d] = rr
+                    z[d] = z_lo + u1 * dz_j
+                    vr[d] = thermal_wall * g12[0]
+                    vt[d] = thermal_wall * g12[1]
+                    vz[d] = thermal_wall * g34[0]
+                    w[d] = w_n
+                    state[d] = STATE_GROUND
+                elif k < kf + kr + kt:
+                    r[d] = rr
+                    z[d] = z_lo + u1 * dz_j
+                    vr[d] = thermal_feed * g12[0]
+                    vt[d] = thermal_feed * g12[1]
+                    vz[d] = thermal_feed * g34[0]
+                    w[d] = w_n
+                    state[d] = STATE_GROUND
+                else:
+                    th = thermal_cell[c]
+                    if th <= F64(0.0):
+                        th = thermal_feed
+                    r[d] = rr
+                    z[d] = z_lo + u1 * dz_j
+                    vr[d] = drift_r[c] + th * g12[0]
+                    vt[d] = drift_t[c] + th * g12[1]
+                    vz[d] = drift_z[c] + th * g34[0]
+                    w[d] = w_m
+                    state[d] = STATE_METASTABLE
+                alive[d] = 1
+            k = k + 1
+
+    @wp.kernel
+    def neutral_march_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        w: wp.array(dtype=F64), state: wp.array(dtype=wp.int32), alive: wp.array(dtype=wp.int32), nslots: wp.array(dtype=wp.int32),
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream: int, counter: wp.array(dtype=wp.int32), rng_offset: int,
+        plasma_cell: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        z_min: F64, z_exit: F64, z_domain_max: F64, r_exit: F64, r_max: F64,
+        nr: int, nz: int, has_plume: int, substep_dt: F64, march_step: F64, mass: F64,
+        accommodation: F64, thermal_wall: F64, meta_on: int, wall_deexcitation: F64, radiative_survival: F64, max_pieces: int,
+        nstats: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        active = 0
+        if p < nslots[0]:
+            if alive[p] != 0:
+                active = 1
+        effused_g = F64(0.0)
+        effused_m = F64(0.0)
+        pz_exit = F64(0.0)
+        ke_exit = F64(0.0)
+        wall_hits = F64(0.0)
+        anode_hits = F64(0.0)
+        pz_wall = F64(0.0)
+        meta_wall = F64(0.0)
+        meta_rad = F64(0.0)
+        unresolved = F64(0.0)
+        if active != 0:
+            seed = seed_table[seed_streams * counter[0] + stream]
+            rng = wp.rand_init(seed, p + rng_offset)
+            rp = r[p]
+            zp = z[p]
+            vrp = vr[p]
+            vtp = vt[p]
+            vzp = vz[p]
+            wp_ = w[p]
+            st = state[p]
+            if meta_on != 0 and st == STATE_METASTABLE and radiative_survival < F64(1.0):
+                if F64(wp.randf(rng)) > radiative_survival:
+                    st = STATE_GROUND
+                    meta_rad = wp_
+            remaining = F64(substep_dt)
+            pieces = int(0)
+            done = int(0)
+            while done == 0:
+                speed = wp.sqrt(vrp * vrp + vtp * vtp + vzp * vzp)
+                dt = remaining
+                if speed > F64(0.0):
+                    dt = wp.min(remaining, march_step / speed)
+                x_new = rp + vrp * dt
+                y_new = vtp * dt
+                r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+                cos_a = F64(1.0)
+                sin_a = F64(0.0)
+                if r_new > F64(0.0):
+                    cos_a = x_new / r_new
+                    sin_a = y_new / r_new
+                vr_new = vrp * cos_a + vtp * sin_a
+                vt_new = -vrp * sin_a + vtp * cos_a
+                z_new = zp + vzp * dt
+                i0 = wp_stretched_cell_index_1d(rp, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j0 = wp_stretched_cell_index_1d(zp, z_min, z_domain_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                exited = 0
+                if z_new >= z_domain_max:
+                    if has_plume != 0:
+                        exited = 1
+                    elif r_new < r_exit:
+                        exited = 1
+                if has_plume != 0 and z_new >= z_exit and r_new >= r_max:
+                    exited = 1
+                is_anode = 0
+                if z_new < z_min:
+                    is_anode = 1
+                i1 = nr
+                if r_new < r_max:
+                    i1 = wp_stretched_cell_index_1d(r_new, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j1 = wp_stretched_cell_index_1d(z_new, z_min, z_domain_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                inside = 0
+                if exited == 0 and is_anode == 0 and i1 < nr:
+                    if plasma_cell[i1 * nz + j1] != 0:
+                        inside = 1
+                if exited != 0:
+                    alive[p] = 0
+                    if st == STATE_GROUND:
+                        effused_g = wp_
+                    else:
+                        effused_m = wp_
+                    pz_exit = wp_ * mass * vzp
+                    ke_exit = F64(0.5) * mass * wp_ * (vr_new * vr_new + vt_new * vt_new + vzp * vzp)
+                    done = 1
+                elif inside != 0:
+                    rp = r_new
+                    zp = z_new
+                    vrp = vr_new
+                    vtp = vt_new
+                    remaining = remaining - dt
+                else:
+                    normal_r = F64(0.0)
+                    normal_z = F64(0.0)
+                    if is_anode != 0:
+                        normal_z = F64(1.0)
+                        anode_hits += wp_
+                    elif i1 != i0 or i1 >= nr:
+                        if i1 > i0:
+                            normal_r = F64(-1.0)
+                        else:
+                            normal_r = F64(1.0)
+                    else:
+                        if j1 < j0:
+                            normal_z = F64(1.0)
+                        else:
+                            normal_z = F64(-1.0)
+                    wall_hits += wp_
+                    pz_wall += wp_ * mass * vzp
+                    u0 = F64(wp.randf(rng))
+                    u1 = F64(wp.randf(rng))
+                    u2 = F64(wp.randf(rng))
+                    u3 = F64(wp.randf(rng))
+                    u4 = F64(wp.randf(rng))
+                    if u0 < accommodation:
+                        vn = thermal_wall * wp.sqrt(F64(-2.0) * wp.log(wp.max(u1, F64(1.0e-300))))
+                        g = gaussian(u2, u3)
+                        if normal_r != F64(0.0):
+                            vrp = normal_r * vn
+                            vzp = thermal_wall * g[0]
+                        else:
+                            vzp = normal_z * vn
+                            vrp = thermal_wall * g[0]
+                        vtp = thermal_wall * g[1]
+                    else:
+                        if normal_r != F64(0.0):
+                            vrp = -vrp
+                        if normal_z != F64(0.0):
+                            vzp = -vzp
+                    pz_wall -= wp_ * mass * vzp
+                    if meta_on != 0 and st == STATE_METASTABLE:
+                        if u4 < wall_deexcitation:
+                            st = STATE_GROUND
+                            meta_wall += wp_
+                    remaining = remaining - F64(1.0e-3) * dt
+                pieces = pieces + 1
+                if done == 0:
+                    if remaining <= F64(1.0e-15) * substep_dt:
+                        done = 1
+                    elif pieces >= max_pieces:
+                        done = 1
+                        unresolved = F64(1.0)
+            if alive[p] != 0:
+                r[p] = rp
+                z[p] = zp
+                vr[p] = vrp
+                vt[p] = vtp
+                vz[p] = vzp
+                state[p] = st
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(effused_g)), offset=SLOT_EFFUSED)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(effused_m)), offset=SLOT_META_EFFUSED)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(pz_exit)), offset=SLOT_PZ_EXIT)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(ke_exit)), offset=SLOT_KE_EXIT)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(wall_hits)), offset=SLOT_WALL_HITS)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(anode_hits)), offset=SLOT_ANODE_HITS)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(pz_wall)), offset=SLOT_PZ_WALL)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(meta_wall)), offset=SLOT_META_WALL)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(meta_rad)), offset=SLOT_META_RAD)
+        wp.tile_atomic_add(nstats, wp.tile_sum(wp.tile(unresolved)), offset=NSTATS_MARCH_UNRESOLVED)
+
+    @wp.kernel
+    def dsmc_bin_count_stretched_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        nslots: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+        cell_count: wp.array(dtype=wp.int32),
+        local_rank: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            local_rank[p] = -1
+            return
+        c = cell_of_stretched(
+            r[p], z[p], r_nodes, z_nodes, r_max, z_min, z_max,
+            r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor, nr, nz,
+        )
+        local_rank[p] = wp.atomic_add(cell_count, c, 1)
+
+    @wp.kernel
+    def dsmc_bin_scatter_stretched_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        nslots: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+        cell_start: wp.array(dtype=wp.int32),
+        local_rank: wp.array(dtype=wp.int32),
+        perm: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            return
+        rank = local_rank[p]
+        if rank < 0:
+            return
+        c = cell_of_stretched(
+            r[p], z[p], r_nodes, z_nodes, r_max, z_min, z_max,
+            r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor, nr, nz,
+        )
+        perm[cell_start[c] + rank] = p
+
+    @wp.kernel
+    def neutral_deposit_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        w: wp.array(dtype=F64), state: wp.array(dtype=wp.int32), alive: wp.array(dtype=wp.int32), nslots: wp.array(dtype=wp.int32),
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int, weight_scale: F64, moment_scale: F64, moment2_scale: F64,
+        sum_g: wp.array(dtype=wp.int64), sum_m: wp.array(dtype=wp.int64), mom_r: wp.array(dtype=wp.int64), mom_t: wp.array(dtype=wp.int64),
+        mom_z: wp.array(dtype=wp.int64), mom_v2: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        if p >= nslots[0] or alive[p] == 0:
+            return
+        c = cell_of_stretched(
+            r[p], z[p], r_nodes, z_nodes, r_max, z_min, z_max,
+            r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor, nr, nz,
+        )
+        wpp = w[p]
+        if state[p] == STATE_GROUND:
+            wp.atomic_add(sum_g, c, wp.int64(wp.rint(wpp * weight_scale)))
+            wp.atomic_add(mom_r, c, wp.int64(wp.rint(wpp * vr[p] * moment_scale)))
+            wp.atomic_add(mom_t, c, wp.int64(wp.rint(wpp * vt[p] * moment_scale)))
+            wp.atomic_add(mom_z, c, wp.int64(wp.rint(wpp * vz[p] * moment_scale)))
+            wp.atomic_add(mom_v2, c, wp.int64(wp.rint(wpp * (vr[p] * vr[p] + vt[p] * vt[p] + vz[p] * vz[p]) * moment2_scale)))
+        else:
+            wp.atomic_add(sum_m, c, wp.int64(wp.rint(wpp * weight_scale)))
+
 
 def padded(count: int, block: int = NEUTRAL_BLOCK) -> int:
     return ((max(int(count), 1) + block - 1) // block) * block
@@ -771,7 +1190,7 @@ class WarpNeutralModel:
     """Device state and launch sequence of the spatial neutral model for ``WarpBackend``."""
 
     def __init__(self, spatial: SpatialNeutrals, device: Any, *, ion_capacity: int, seed_streams: int, stream_column: int,
-                 stream_id: int) -> None:
+                 stream_id: int, stretched_mesh: Any = None) -> None:
         self.spatial = spatial
         self.config = spatial.config
         self.device = device
@@ -781,6 +1200,31 @@ class WarpNeutralModel:
         self.stream_column = stream_column
         self.stream_id = stream_id
         dev = device
+        self.sgrid = getattr(spatial.masks, "stretched_grid", None)
+        if self.sgrid is not None:
+            if stretched_mesh is not None:
+                self.stretched_mesh = stretched_mesh
+            else:
+                from .warp_stretched_kernels import StretchedDeviceMesh
+
+                self.stretched_mesh = StretchedDeviceMesh.from_stretched_grid(self.sgrid, dev)
+            r_nodes = self.sgrid.r_nodes
+            dz_cells = self.sgrid.dz_cells
+            cell_vol_2d = pi * (r_nodes[1:] ** 2 - r_nodes[:-1] ** 2)[:, None] * dz_cells[None, :]
+            self.cell_volume = np.where(spatial.masks.plasma_cell, cell_vol_2d, 0.0).ravel()
+            bore = np.flatnonzero(spatial.masks.plasma_cell[:, 0])
+            share = np.zeros((self.nr, self.nz), dtype=np.float64)
+            share[bore, 0] = (r_nodes[bore + 1] ** 2 - r_nodes[bore] ** 2) / (r_nodes[bore.max() + 1] ** 2)
+            self.feed_share_host = share.ravel()
+            self.march_step_m = 0.5 * min(float(self.sgrid.min_dr_m), float(self.sgrid.min_dz_m))
+            refine = max(float(self.sgrid.radial_refinement_ratio), float(self.sgrid.axial_refinement_ratio), 1.0)
+            self.march_limit = int(ceil((64 * (self.nr + self.nz) + 64) * refine))
+        else:
+            self.stretched_mesh = None
+            self.cell_volume = spatial.cell_volume
+            self.feed_share_host = spatial.feed_share
+            self.march_step_m = spatial.march_step_m
+            self.march_limit = 64 * (self.nr + self.nz) + 64
         f64 = lambda values: wp.array(np.ascontiguousarray(np.asarray(values, dtype=np.float64)), dtype=wp.float64, device=dev)  # noqa: E731
         cells = lambda dtype=wp.float64: wp.zeros(self.n_cells, dtype=dtype, device=dev)  # noqa: E731
         # per-cell fields (the plasma's sinks and the deposit sums are int64 fixed point: order-independent, bitwise replay)
@@ -797,9 +1241,9 @@ class WarpNeutralModel:
         self.sink_quantum = spatial.ion_macro_weight / SINK_FIXED_POINT
         self.d_density, self.d_meta = cells(), cells()
         with np.errstate(divide="ignore"):
-            inv_volume = np.where(spatial.cell_volume > 0.0, 1.0 / np.where(spatial.cell_volume > 0.0, spatial.cell_volume, 1.0), 0.0)
+            inv_volume = np.where(self.cell_volume > 0.0, 1.0 / np.where(self.cell_volume > 0.0, self.cell_volume, 1.0), 0.0)
         self.inv_volume = f64(inv_volume)
-        self.feed_share = f64(spatial.feed_share)
+        self.feed_share = f64(self.feed_share_host)
         branching = spatial.config.metastables.branching if spatial.config.metastables is not None else (0.0,)
         self.branching_units = wp.array(np.rint(np.asarray(branching) * SINK_FIXED_POINT).astype(np.int64), dtype=wp.int64, device=dev)
         self.nstats = wp.zeros(NSTATS_SIZE, dtype=wp.float64, device=dev)
@@ -835,7 +1279,6 @@ class WarpNeutralModel:
         self.neutral_time_s = 0.0
         self.substeps = 0
         self.metastable_weight = spatial.metastable_weight
-        self.march_limit = 64 * (self.nr + self.nz) + 64
         self.radiative_survival = 1.0
         if spatial.config.metastables is not None and spatial.config.metastables.radiative_decay_rate_per_s > 0.0:
             self.radiative_survival = float(np.exp(-spatial.config.metastables.radiative_decay_rate_per_s * spatial.substep_dt_s))
@@ -914,10 +1357,100 @@ class WarpNeutralModel:
 
         used = self._read_scalar_i32(self.nslots, 0)
         substeps = sync_interval // self.config.substep_steps
-        feed_per_substep = int(np.ceil(self.config.feed_atoms_per_s * self.spatial.substep_dt_s / self.config.macro_weight)) + int(np.count_nonzero(self.spatial.feed_share))
+        feed_per_substep = int(np.ceil(self.config.feed_atoms_per_s * self.spatial.substep_dt_s / self.config.macro_weight)) + int(np.count_nonzero(self.feed_share_host))
         # recycling / return / metastable spawns are bounded by the plasma; reserve a generous margin and fail closed on overflow
         margin = substeps * (feed_per_substep + 2 * self.n_cells) + int(0.05 * ion_bound) + 1024
         return self.grow(used + margin)
+
+    def initial_state(self, rng: np.random.Generator) -> SpatialNeutralState:
+        """Build the initial neutral particle state on uniform or stretched meshes."""
+
+        if self.sgrid is None:
+            return self.spatial.initial_state(rng)
+        from .stretched_mesh import stretched_cell_index
+
+        spatial = self.spatial
+        masks = spatial.masks
+        sgrid = self.sgrid
+        r_nodes = sgrid.r_nodes
+        z_nodes = sgrid.z_nodes
+        dz_cells = sgrid.dz_cells
+        z_mid = 0.5 * (z_nodes[:-1] + z_nodes[1:])
+        n_exit = spatial.exit_density if self.config.initial_density_per_m3 is None else self.config.initial_density_per_m3
+        if self.config.initial_profile == "empty":
+            profile = np.zeros(self.nz)
+        elif self.config.initial_profile == "uniform":
+            profile = np.full(self.nz, n_exit)
+        else:
+            profile = knudsen_profile_per_m3(
+                spatial.geometry, z_mid, self.config.feed_atoms_per_s, spatial.temperature_k,
+                exit_density_per_m3=n_exit, mass_kg=spatial.mass_kg,
+            )
+        density_2d = np.where(masks.plasma_cell, profile[None, :], 0.0)
+        if spatial.geometry.has_plume:
+            from .simulation import plume_neutral_shape
+
+            r_mid = 0.5 * (r_nodes[:-1] + r_nodes[1:])
+            shape = plume_neutral_shape(spatial.grid, r_mid[:, None], z_mid[None, :])
+            density_2d = np.where(masks.plume_cell, n_exit * shape, density_2d)
+        if np.any(density_2d > spatial.ceiling * (1.0 + 1e-9)):
+            raise PIC2DValidationError(
+                f"initial neutral density {density_2d.max():.4g} exceeds the null-collision ceiling {spatial.ceiling:.4g} m^-3 "
+                "(the Knudsen anode density is ~(1 + 3 L / 8 a) x the exit density: raise mcc.neutral_density_per_m3)"
+            )
+        expected = density_2d.ravel() * self.cell_volume / self.config.macro_weight
+        counts = np.floor(expected).astype(np.int64)
+        counts += (rng.random(self.n_cells) < (expected - counts)).astype(np.int64)
+        cells = np.repeat(np.arange(self.n_cells), counts)
+        n = int(cells.size)
+        if n == 0:
+            particles = NeutralParticles.empty()
+        else:
+            ci = cells // self.nz
+            cj = cells % self.nz
+            u = rng.random((6, n))
+            r_lo = r_nodes[ci]
+            r_hi = r_nodes[ci + 1]
+            r = np.sqrt(r_lo**2 + u[0] * (r_hi**2 - r_lo**2)) * (1.0 - 1e-12)
+            z = z_nodes[cj] + u[1] * dz_cells[cj]
+            g1, g2 = gaussian_pair(u[2], u[3])
+            g3, _ = gaussian_pair(u[4], u[5])
+            th = spatial.thermal_speed
+            particles = NeutralParticles(
+                r, z, th * g1, th * g2, th * g3,
+                np.full(n, self.config.macro_weight, dtype=np.float64),
+                np.full(n, STATE_GROUND, dtype=np.int32),
+            )
+        state = SpatialNeutralState(particles, *(np.zeros(self.n_cells) for _ in range(len(SpatialNeutralState.CELL_ARRAY_KEYS))))
+        if particles.count > 0:
+            ci_p, cj_p, _, _ = stretched_cell_index(sgrid, particles.r_m, particles.z_m)
+            c_p = ci_p * self.nz + cj_p
+            ground = particles.state == STATE_GROUND
+            sum_g = np.bincount(c_p[ground], weights=particles.weight[ground], minlength=self.n_cells)
+            sum_m = np.bincount(c_p[~ground], weights=particles.weight[~ground], minlength=self.n_cells)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                inv_vol = np.where(self.cell_volume > 0.0, 1.0 / np.where(self.cell_volume > 0.0, self.cell_volume, 1.0), 0.0)
+                n_g = sum_g * inv_vol
+                n_m = sum_m * inv_vol
+                safe = np.where(sum_g > 0.0, sum_g, 1.0)
+                w_g = particles.weight[ground]
+                c_g = c_p[ground]
+                m_r = np.bincount(c_g, weights=w_g * particles.vr_m_per_s[ground], minlength=self.n_cells)
+                m_t = np.bincount(c_g, weights=w_g * particles.vt_m_per_s[ground], minlength=self.n_cells)
+                m_z = np.bincount(c_g, weights=w_g * particles.vz_m_per_s[ground], minlength=self.n_cells)
+                m_v2 = np.bincount(
+                    c_g,
+                    weights=w_g * (particles.vr_m_per_s[ground] ** 2 + particles.vt_m_per_s[ground] ** 2 + particles.vz_m_per_s[ground] ** 2),
+                    minlength=self.n_cells,
+                )
+                ur = np.where(sum_g > 0.0, m_r / safe, 0.0)
+                ut = np.where(sum_g > 0.0, m_t / safe, 0.0)
+                uz = np.where(sum_g > 0.0, m_z / safe, 0.0)
+                thermal = np.where(sum_g > 0.0, np.sqrt(np.maximum(m_v2 / safe - (ur**2 + ut**2 + uz**2), 0.0) / 3.0), 0.0)
+            state.density_per_m3 = np.minimum(n_g, spatial.ceiling)
+            state.meta_density_per_m3 = n_m
+            state.drift_r, state.drift_t, state.drift_z, state.thermal_speed = ur, ut, uz, thermal
+        return state
 
     # ------------------------------------------------------------------ state exchange
     def upload(self, state: SpatialNeutralState) -> None:
@@ -1015,6 +1548,106 @@ class WarpNeutralModel:
         dev = self.device
         cfg = self.config
         dim = padded(self.capacity)
+        sm = self.stretched_mesh
+        meta_on = 1 if cfg.metastables is not None else 0
+        meta_cfg = cfg.metastables
+        if sm is not None:
+            sm_cell = [
+                sm.r_nodes, sm.z_nodes, sm.r_max, sm.z_min, sm.z_max,
+                sm.r_kind, sm.r_strength, sm.r_anchor,
+                sm.z_kind, sm.z_strength, sm.z_anchor,
+                self.nr, self.nz,
+            ]
+            # 1) per-cell weight sums of the current population
+            self.sum_g.zero_()
+            self.sum_m.zero_()
+            wp.launch(neutral_cell_sum_stretched_kernel, dim=self.capacity,
+                      inputs=[self.r, self.z, self.w, self.state, self.alive, self.nslots, *sm_cell, self.weight_scale, self.sum_g, self.sum_m], device=dev)
+            # 2) depletion factors, debts, carries and spawn counts (consumes the sinks)
+            wp.launch(neutral_deplete_factor_kernel, dim=self.n_cells,
+                      inputs=[self.sum_g, self.sum_m, 1.0 / self.weight_scale, self.sink_iz, self.sink_cex, self.sink_exc, self.sink_miz, self.sink_msuper,
+                              self.recycle, self.sink_quantum,
+                              self.debt_g, self.debt_iz, self.debt_super, self.pending_feed, self.pending_recycle, self.pending_return, self.pending_meta,
+                              self.feed_share, cfg.feed_atoms_per_s * spatial.substep_dt_s, cfg.time_acceleration, cfg.macro_weight,
+                              self.metastable_weight, meta_on, self.factor_g, self.factor_m, self.n_feed, self.n_rec, self.n_ret, self.n_meta,
+                              self.counts, self.nstats], device=dev)
+            wp.launch(neutral_deplete_apply_stretched_kernel, dim=self.capacity,
+                      inputs=[self.r, self.z, self.w, self.state, self.alive, self.nslots, *sm_cell, self.factor_g, self.factor_m], device=dev)
+            wp.launch(_feed_ledger_kernel, dim=1, inputs=[self.nstats, cfg.feed_atoms_per_s * spatial.substep_dt_s], device=dev)
+            # 3) spawn at the macro-weight granularity
+            wp.utils.array_scan(self.counts, self.offsets, inclusive=False)
+            wp.launch(neutral_spawn_stretched_kernel, dim=self.n_cells,
+                      inputs=[self.counts, self.offsets, self.n_feed, self.n_rec, self.n_ret, self.n_meta, self.nslots, self.capacity,
+                              seed_table, self.seed_streams, self.stream_column, counter,
+                              sm.r_nodes, sm.z_nodes, sm.dz_cells, geometry.z_min_m, self.nr, self.nz,
+                              spatial.thermal_speed, spatial.wall_thermal_speed,
+                              cfg.macro_weight, self.metastable_weight, self.drift_r, self.drift_t, self.drift_z, self.thermal,
+                              *self.arrays[:7], self.alive, self.nstats], device=dev)
+            wp.launch(neutral_spawn_commit_kernel, dim=1, inputs=[self.counts, self.offsets, self.n_cells, self.nslots, self.capacity], device=dev)
+            # 4) free flight
+            wp.launch(neutral_march_stretched_kernel, dim=dim, block_dim=NEUTRAL_BLOCK,
+                      inputs=[*self.arrays[:7], self.alive, self.nslots, seed_table, self.seed_streams, self.stream_column, counter, self.n_cells,
+                              plasma_cell, sm.r_nodes, sm.z_nodes,
+                              sm.r_kind, sm.r_strength, sm.r_anchor,
+                              sm.z_kind, sm.z_strength, sm.z_anchor,
+                              geometry.z_min_m, geometry.z_max_m, geometry.domain_z_max_m, geometry.exit_radius_m,
+                              geometry.max_radius_m, self.nr, self.nz, 1 if geometry.has_plume else 0, spatial.substep_dt_s, self.march_step_m,
+                              spatial.mass_kg, cfg.accommodation_coefficient, spatial.wall_thermal_speed, meta_on,
+                              meta_cfg.wall_deexcitation_probability if meta_cfg is not None else 0.0, self.radiative_survival, self.march_limit,
+                              self.nstats], device=dev)
+            # 4b) optional 2D DSMC VHS neutral-neutral elastic collisions (Bird 1994 NTC, 100% graph-capturable)
+            if self.dsmc_on:
+                self.dsmc_cell_count.zero_()
+                wp.launch(
+                    dsmc_bin_count_stretched_kernel,
+                    dim=self.capacity,
+                    inputs=[self.r, self.z, self.alive, self.nslots, *sm_cell, self.dsmc_cell_count, self.dsmc_local_rank],
+                    device=dev,
+                )
+                wp.utils.array_scan(self.dsmc_cell_count, self.dsmc_cell_start, inclusive=False)
+                wp.launch(
+                    dsmc_bin_scatter_stretched_kernel,
+                    dim=self.capacity,
+                    inputs=[self.r, self.z, self.alive, self.nslots, *sm_cell, self.dsmc_cell_start, self.dsmc_local_rank, self.dsmc_perm],
+                    device=dev,
+                )
+                wp.launch(
+                    dsmc_vhs_ntc_cell_kernel,
+                    dim=self.n_cells,
+                    inputs=[
+                        self.dsmc_cell_count,
+                        self.dsmc_cell_start,
+                        self.dsmc_perm,
+                        self.inv_volume,
+                        self.vr,
+                        self.vt,
+                        self.vz,
+                        self.w,
+                        self.dsmc_s_max,
+                        self.dsmc_pair_carry,
+                        seed_table,
+                        self.seed_streams,
+                        self.stream_column,
+                        counter,
+                        spatial.substep_dt_s,
+                        self.dsmc_c_vhs,
+                        self.dsmc_vhs_exp,
+                        self.dsmc_collisions,
+                    ],
+                    device=dev,
+                )
+            # 5) deposit + publish (the fields the MCC kernels read until the next sub-step)
+            for array in (self.sum_g, self.sum_m, self.mom_r, self.mom_t, self.mom_z, self.mom_v2):
+                array.zero_()
+            wp.launch(neutral_deposit_stretched_kernel, dim=self.capacity,
+                      inputs=[*self.arrays[:7], self.alive, self.nslots, *sm_cell, self.weight_scale, self.moment_scale, self.moment2_scale,
+                              self.sum_g, self.sum_m, self.mom_r, self.mom_t, self.mom_z, self.mom_v2], device=dev)
+            wp.launch(neutral_publish_kernel, dim=self.n_cells,
+                      inputs=[self.sum_g, self.sum_m, self.mom_r, self.mom_t, self.mom_z, self.mom_v2, 1.0 / self.weight_scale, 1.0 / self.moment_scale,
+                              1.0 / self.moment2_scale, self.inv_volume, spatial.ceiling,
+                              self.density, self.meta_density, self.drift_r, self.drift_t, self.drift_z, self.thermal,
+                              1 if accumulate else 0, self.d_density, self.d_meta, self.nstats], device=dev)
+            return
         common = [grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz]
         # 1) per-cell weight sums of the current population
         self.sum_g.zero_()
@@ -1022,7 +1655,6 @@ class WarpNeutralModel:
         wp.launch(neutral_cell_sum_kernel, dim=self.capacity,
                   inputs=[self.r, self.z, self.w, self.state, self.alive, self.nslots, *common, self.weight_scale, self.sum_g, self.sum_m], device=dev)
         # 2) depletion factors, debts, carries and spawn counts (consumes the sinks)
-        meta_on = 1 if cfg.metastables is not None else 0
         wp.launch(neutral_deplete_factor_kernel, dim=self.n_cells,
                   inputs=[self.sum_g, self.sum_m, 1.0 / self.weight_scale, self.sink_iz, self.sink_cex, self.sink_exc, self.sink_miz, self.sink_msuper,
                           self.recycle, self.sink_quantum,
@@ -1042,7 +1674,6 @@ class WarpNeutralModel:
                           *self.arrays[:7], self.alive, self.nstats], device=dev)
         wp.launch(neutral_spawn_commit_kernel, dim=1, inputs=[self.counts, self.offsets, self.n_cells, self.nslots, self.capacity], device=dev)
         # 4) free flight
-        meta_cfg = cfg.metastables
         wp.launch(neutral_march_kernel, dim=dim, block_dim=NEUTRAL_BLOCK,
                   inputs=[*self.arrays[:7], self.alive, self.nslots, seed_table, self.seed_streams, self.stream_column, counter, self.n_cells,
                           plasma_cell, grid.dr_m, grid.dz_m, geometry.z_min_m, geometry.z_max_m, geometry.domain_z_max_m, geometry.exit_radius_m,

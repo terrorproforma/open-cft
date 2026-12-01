@@ -154,6 +154,7 @@ if wp is not None:
         kinetic_energy,
         padded_dim,
     )
+    from .stretched_mesh import wp_stretched_cell_index_1d
     from .warp_see import (
         P_BODY_RADIUS,
         P_ENFORCE_SCL,
@@ -163,10 +164,13 @@ if wp is not None:
         P_THERMAL,
         SEE_STREAM,
         see_impact_state_ex,
+        see_impact_state_stretched,
         see_orient,
         see_wall_crossing,
+        see_wall_crossing_stretched,
         see_yields,
     )
+    from .warp_stretched_kernels import wp_stretched_frac_1d
 
     SORT_SENTINEL = wp.constant(wp.int64(9223372036854775807))
     SORT_CELL_STRIDE = wp.constant(wp.int64(4294967296))
@@ -701,6 +705,409 @@ if wp is not None:
             charge_state[g] = 1
             weight_mult[g] = F64(1.0)
 
+    # -- Stretched-mesh variants (Tier 2.2 / E2) -------------------------------
+
+    @wp.kernel
+    def atomic_spawn_from_flags_stretched_kernel(
+        ionize: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32),
+        birth_counter: wp.array(dtype=wp.int32),
+        flag_bound: int,
+        e_capacity: int,
+        i_capacity: int,
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        sec_vr: wp.array(dtype=F64),
+        sec_vt: wp.array(dtype=F64),
+        sec_vz: wp.array(dtype=F64),
+        ion_vr: wp.array(dtype=F64),
+        ion_vt: wp.array(dtype=F64),
+        ion_vz: wp.array(dtype=F64),
+        e_r: wp.array(dtype=F64),
+        e_z: wp.array(dtype=F64),
+        e_vr: wp.array(dtype=F64),
+        e_vt: wp.array(dtype=F64),
+        e_vz: wp.array(dtype=F64),
+        e_alive: wp.array(dtype=wp.int32),
+        e_charge: wp.array(dtype=wp.int32),
+        i_r: wp.array(dtype=F64),
+        i_z: wp.array(dtype=F64),
+        i_vr: wp.array(dtype=F64),
+        i_vt: wp.array(dtype=F64),
+        i_vz: wp.array(dtype=F64),
+        i_alive: wp.array(dtype=wp.int32),
+        i_charge: wp.array(dtype=wp.int32),
+        e_weight: wp.array(dtype=F64),
+        i_weight: wp.array(dtype=F64),
+        weighted: int,
+        stats: wp.array(dtype=F64),
+        overflow_slot: int,
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        dr_cells: wp.array(dtype=F64),
+        dz_cells: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+        scale: F64,
+        ion_accumulator: wp.array(dtype=wp.int64),
+        accumulate: int,
+        ionization_map: wp.array(dtype=F64),
+    ):
+        """Stretched-mesh direct atomic-append ionization birth + born-ion deposit."""
+
+        p = wp.tid()
+        if p >= flag_bound:
+            return
+        if p >= slots[0]:
+            return
+        if ionize[p] == 0:
+            return
+        ionize[p] = 0
+        k = wp.atomic_add(birth_counter, 0, 1)
+        de = slots[0] + k
+        di = slots[1] + k
+        if de >= e_capacity or di >= i_capacity:
+            wp.atomic_add(stats, overflow_slot, F64(1.0))
+            return
+        rp = r[p]
+        zp = z[p]
+        w_p = e_weight[p] if weighted != 0 else F64(1.0)
+        e_r[de] = rp
+        e_z[de] = zp
+        e_vr[de] = sec_vr[p]
+        e_vt[de] = sec_vt[p]
+        e_vz[de] = sec_vz[p]
+        e_alive[de] = 1
+        e_charge[de] = 1
+        e_weight[de] = w_p
+        i_r[di] = rp
+        i_z[di] = zp
+        i_vr[di] = ion_vr[p]
+        i_vt[di] = ion_vt[p]
+        i_vz[di] = ion_vz[p]
+        i_alive[di] = 1
+        i_charge[di] = 1
+        i_weight[di] = w_p
+        i = wp_stretched_cell_index_1d(rp, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+        j = wp_stretched_cell_index_1d(zp, z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+        s = wp_stretched_frac_1d(rp, F64(0.0), i, r_kind, r_strength, r_nodes, dr_cells)
+        t = wp_stretched_frac_1d(zp, z_min, j, z_kind, z_strength, z_nodes, dz_cells)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        base = i * stride + j
+        wp_scale = w_p * scale
+        wp.atomic_add(ion_accumulator, base, wp.int64(wp.rint(w00 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride, wp.int64(wp.rint(w10 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + 1, wp.int64(wp.rint(w01 * wp_scale)))
+        wp.atomic_add(ion_accumulator, base + stride + 1, wp.int64(wp.rint(w11 * wp_scale)))
+        if accumulate != 0:
+            wp.atomic_add(ionization_map, base, w00 * w_p)
+            wp.atomic_add(ionization_map, base + stride, w10 * w_p)
+            wp.atomic_add(ionization_map, base + 1, w01 * w_p)
+            wp.atomic_add(ionization_map, base + stride + 1, w11 * w_p)
+
+    @wp.kernel
+    def see_atomic_append_stretched_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64),
+        vt: wp.array(dtype=F64),
+        vz: wp.array(dtype=F64),
+        hit: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32),
+        slot: int,
+        see_counter: wp.array(dtype=wp.int32),
+        e_capacity: int,
+        e_r: wp.array(dtype=F64),
+        e_z: wp.array(dtype=F64),
+        b_r: wp.array(dtype=F64),
+        b_z: wp.array(dtype=F64),
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        dr_cells: wp.array(dtype=F64),
+        dz_cells: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+        plasma_cell: wp.array(dtype=wp.int32),
+        plasma_node: wp.array(dtype=wp.int32),
+        charge: F64,
+        mass: F64,
+        weight: F64,
+        dt: F64,
+        is_ion: int,
+        params: wp.array(dtype=F64),
+        seed_table: wp.array(dtype=wp.int32),
+        counter: wp.array(dtype=wp.int32),
+        scale: F64,
+        wall_accumulator: wp.array(dtype=wp.int64),
+        out_r: wp.array(dtype=F64),
+        out_z: wp.array(dtype=F64),
+        out_vr: wp.array(dtype=F64),
+        out_vt: wp.array(dtype=F64),
+        out_vz: wp.array(dtype=F64),
+        out_alive: wp.array(dtype=wp.int32),
+        out_charge: wp.array(dtype=wp.int32),
+        in_weight: wp.array(dtype=F64),
+        out_weight: wp.array(dtype=F64),
+        weighted: int,
+        stats: wp.array(dtype=F64),
+        emitted_slot: int,
+        electron_mass_weight: F64,
+        accumulate: int,
+        see_columns: wp.array(dtype=F64),
+        see_column_energy: wp.array(dtype=F64),
+        flag_bound: int,
+        phi_arr: wp.array(dtype=F64),
+        fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int,
+        shape_order: int,
+        pusher_mode: int,
+    ):
+        """Stretched-mesh fused single-pass SEE sample + atomic-append spawn (zero prefix scan)."""
+
+        p = wp.tid()
+        impact = F64(0.0)
+        yield_sum = F64(0.0)
+        clamped = F64(0.0)
+        emitted = F64(0.0)
+        back = F64(0.0)
+        ke = F64(0.0)
+        pz = F64(0.0)
+        active = 0
+        if p < flag_bound:
+            if p < slots[slot]:
+                if hit[p] != 0:
+                    active = 1
+        if active != 0:
+            hit[p] = 0
+            state7 = see_impact_state_stretched(
+                p, r, z, vr, vt, vz, e_r, e_z, b_r, b_z, phi_arr, fold_map, ec_gather, shape_order, pusher_mode,
+                r_nodes, z_nodes, dr_cells, dz_cells, r_max, z_min, z_max,
+                r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor,
+                nr, nz, charge, mass, dt,
+            )
+            r_new = state7[0]
+            z_new = state7[1]
+            if r_new < params[P_BODY_RADIUS]:
+                delta = F64(0.0)
+                p_elastic = F64(0.0)
+                p_inelastic = F64(0.0)
+                speed = F64(0.0)
+                crossing = see_wall_crossing_stretched(
+                    r[p], z[p], r_new, z_new, r_nodes, z_nodes, dr_cells, dz_cells,
+                    r_max, z_min, z_max, r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor,
+                    nr, nz, plasma_cell,
+                )
+                r_e = crossing[0]
+                z_e = crossing[1]
+                code = int(crossing[2])
+                if is_ion != 0:
+                    delta = params[P_ION_YIELD]
+                else:
+                    speed2 = state7[2] * state7[2] + state7[3] * state7[3] + state7[4] * state7[4]
+                    speed = wp.sqrt(speed2)
+                    v_normal = state7[4]
+                    if code == NORMAL_MINUS_R:
+                        v_normal = state7[2]
+                    cos_inc = F64(1.0)
+                    if speed > F64(0.0):
+                        cos_inc = wp.clamp(wp.abs(v_normal) / speed, F64(0.0), F64(1.0))
+                    theta = wp.acos(cos_inc)
+                    energy_ev = kinetic_energy(
+                        state7[2], state7[3], state7[4], mass * weight
+                    ) / (weight * F64(1.602176634e-19))
+                    yields = see_yields(energy_ev, theta, params)
+                    delta = yields[0]
+                    if delta > F64(0.0):
+                        p_elastic = yields[1] / delta
+                        p_inelastic = yields[2] / delta
+                    if params[P_ENFORCE_SCL] > F64(0.5):
+                        ex_imp = state7[5]
+                        ez_imp = state7[6]
+                        retarding = 0
+                        if code == NORMAL_MINUS_R and ex_imp < F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_PLUS_Z and ez_imp > F64(0.0):
+                            retarding = 1
+                        elif code == NORMAL_MINUS_Z and ez_imp < F64(0.0):
+                            retarding = 1
+                        if retarding != 0 and delta > params[P_SCL_YIELD]:
+                            delta = params[P_SCL_YIELD]
+                    impact = F64(1.0)
+                    yield_sum = delta
+                    if delta > params[P_MAX_EMITTED]:
+                        clamped = F64(1.0)
+                seed = seed_table[SEED_STREAMS * counter[0] + SEE_STREAM]
+                rng = wp.rand_init(seed, p)
+                u0 = F64(wp.randf(rng))
+                base_f = wp.floor(delta)
+                n = int(base_f)
+                if u0 < delta - base_f:
+                    n = n + 1
+                n = wp.min(n, int(params[P_MAX_EMITTED]))
+                if n > 0:
+                    stride = nz + 1
+                    rc = wp.clamp(r_new, F64(0.0), r_max)
+                    zc = wp.clamp(z_new, z_min, z_max)
+                    ii = wp_stretched_cell_index_1d(rc, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                    jw = wp_stretched_cell_index_1d(zc, z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                    ss = wp.clamp((rc - r_nodes[ii]) / dr_cells[ii], F64(0.0), F64(1.0))
+                    tt = wp.clamp((zc - z_nodes[jw]) / dz_cells[jw], F64(0.0), F64(1.0))
+                    m00 = ii * stride + jw
+                    m10 = m00 + stride
+                    m01 = m00 + 1
+                    m11 = m10 + 1
+                    a00 = F64(0.0)
+                    a10 = F64(0.0)
+                    a01 = F64(0.0)
+                    a11 = F64(0.0)
+                    if plasma_node[m00] != 0:
+                        a00 = (F64(1.0) - ss) * (F64(1.0) - tt)
+                    if plasma_node[m10] != 0:
+                        a10 = ss * (F64(1.0) - tt)
+                    if plasma_node[m01] != 0:
+                        a01 = (F64(1.0) - ss) * tt
+                    if plasma_node[m11] != 0:
+                        a11 = ss * tt
+                    total = a00 + a10 + a01 + a11
+                    w_p = in_weight[p] if weighted != 0 else F64(1.0)
+                    wp_wall = w_p * scale
+                    if total > F64(0.0):
+                        units = wp.int64(n)
+                        wp.atomic_add(
+                            wall_accumulator, m00, wp.int64(wp.rint(a00 / total * wp_wall)) * units
+                        )
+                        wp.atomic_add(
+                            wall_accumulator, m10, wp.int64(wp.rint(a10 / total * wp_wall)) * units
+                        )
+                        wp.atomic_add(
+                            wall_accumulator, m01, wp.int64(wp.rint(a01 / total * wp_wall)) * units
+                        )
+                        wp.atomic_add(
+                            wall_accumulator, m11, wp.int64(wp.rint(a11 / total * wp_wall)) * units
+                        )
+                    col = jw
+                    if accumulate != 0:
+                        wp.atomic_add(see_columns, col, F64(n) * w_p)
+                    base = slots[0] + wp.atomic_add(see_counter, 0, n)
+                    thermal = params[P_THERMAL]
+                    for k in range(n):
+                        d = base + k
+                        u_c = F64(wp.randf(rng))
+                        u1 = F64(wp.randf(rng))
+                        u2 = F64(wp.randf(rng))
+                        u3 = wp.max(F64(wp.randf(rng)), F64(1.0e-30))
+                        u4 = wp.max(F64(wp.randf(rng)), F64(1.0e-30))
+                        u5 = F64(wp.randf(rng))
+                        v = wp.vec3d(F64(0.0), F64(0.0), F64(0.0))
+                        is_back = 0
+                        if u_c < p_elastic + p_inelastic:
+                            is_back = 1
+                            speed_k = speed
+                            if u_c >= p_elastic:
+                                speed_k = wp.sqrt(u3) * speed
+                            cos_t = wp.sqrt(u1)
+                            sin_t = wp.sqrt(wp.max(F64(1.0) - u1, F64(0.0)))
+                            phi = F64(6.283185307179586) * u2
+                            v = see_orient(
+                                speed_k * cos_t,
+                                speed_k * sin_t * wp.cos(phi),
+                                speed_k * sin_t * wp.sin(phi),
+                                code,
+                            )
+                        else:
+                            v_n = thermal * wp.sqrt(F64(-2.0) * wp.log(u3))
+                            rad = wp.sqrt(F64(-2.0) * wp.log(u4))
+                            v = see_orient(
+                                v_n,
+                                thermal * rad * wp.cos(F64(6.283185307179586) * u5),
+                                thermal * rad * wp.sin(F64(6.283185307179586) * u5),
+                                code,
+                            )
+                        if d >= e_capacity:
+                            wp.atomic_add(stats, STATS_OVERFLOW, F64(1.0))
+                        else:
+                            out_r[d] = r_e
+                            out_z[d] = z_e
+                            out_vr[d] = v[0]
+                            out_vt[d] = v[1]
+                            out_vz[d] = v[2]
+                            out_alive[d] = 1
+                            out_charge[d] = 1
+                            out_weight[d] = w_p
+                            em_w = electron_mass_weight * w_p
+                            k_e = kinetic_energy(v[0], v[1], v[2], em_w)
+                            emitted += F64(1.0)
+                            back += F64(is_back)
+                            ke += k_e
+                            pz += em_w * v[2]
+                            if accumulate != 0:
+                                wp.atomic_add(see_column_energy, col, k_e)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(impact)), offset=STATS_SEE_IMPACTS)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(yield_sum)), offset=STATS_SEE_YIELD_SUM)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(clamped)), offset=STATS_SEE_CLAMPED)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(emitted)), offset=emitted_slot)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(back)), offset=STATS_SEE_BACKSCATTERED)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(ke)), offset=STATS_SEE_KE)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(pz)), offset=STATS_SEE_PZ)
+
+    @wp.kernel
+    def cell_key_stretched_kernel(
+        r: wp.array(dtype=F64),
+        z: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32),
+        slot: int,
+        r_nodes: wp.array(dtype=F64),
+        z_nodes: wp.array(dtype=F64),
+        r_max: F64,
+        z_min: F64,
+        z_max: F64,
+        r_kind: int,
+        r_strength: F64,
+        r_anchor: F64,
+        z_kind: int,
+        z_strength: F64,
+        z_anchor: F64,
+        nr: int,
+        nz: int,
+        keys: wp.array(dtype=wp.int64),
+        values: wp.array(dtype=wp.int32),
+    ):
+        """Compute deterministic composite sort keys ``(i * nz + j) * 2^32 + p`` on a stretched mesh."""
+
+        p = wp.tid()
+        key = SORT_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(z[p], z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                key = wp.int64(c) * SORT_CELL_STRIDE + wp.int64(p)
+        keys[p] = key
+        values[p] = p
+
     # -- Device scratch manager & high-level launch helpers --------------------
 
     class WarpFastAppendState:
@@ -772,6 +1179,74 @@ if wp is not None:
             electrons.weight_mult = wp.ones(electrons.capacity, dtype=wp.float64, device=dev)
         if getattr(ions, "weight_mult", None) is None:
             ions.weight_mult = wp.ones(ions.capacity, dtype=wp.float64, device=dev)
+        if getattr(backend, "stretched_active", False):
+            sm = backend._stretched_mesh
+            wp.launch(
+                atomic_spawn_from_flags_stretched_kernel,
+                dim=e_dim,
+                inputs=[
+                    backend.ionize,
+                    backend.slots,
+                    counter,
+                    e_dim,
+                    electrons.capacity,
+                    ions.capacity,
+                    electrons.r,
+                    electrons.z,
+                    backend.sec[0],
+                    backend.sec[1],
+                    backend.sec[2],
+                    backend.ionv[0],
+                    backend.ionv[1],
+                    backend.ionv[2],
+                    electrons.r,
+                    electrons.z,
+                    electrons.vr,
+                    electrons.vt,
+                    electrons.vz,
+                    electrons.alive_flags,
+                    electrons.charge_state,
+                    ions.r,
+                    ions.z,
+                    ions.vr,
+                    ions.vt,
+                    ions.vz,
+                    ions.alive_flags,
+                    ions.charge_state,
+                    electrons.weight_mult,
+                    ions.weight_mult,
+                    1 if getattr(backend, "weighted_particles", False) else 0,
+                    backend.stats,
+                    STATS_OVERFLOW,
+                    sm.r_nodes,
+                    sm.z_nodes,
+                    sm.dr_cells,
+                    sm.dz_cells,
+                    sm.r_max,
+                    sm.z_min,
+                    sm.z_max,
+                    sm.r_kind,
+                    sm.r_strength,
+                    sm.r_anchor,
+                    sm.z_kind,
+                    sm.z_strength,
+                    sm.z_anchor,
+                    backend.nr,
+                    backend.nz,
+                    FIXED_POINT_SCALE,
+                    backend.acc_i,
+                    1 if accumulate else 0,
+                    backend.d_ion,
+                ],
+                device=dev,
+            )
+            wp.launch(
+                atomic_spawn_commit_kernel,
+                dim=1,
+                inputs=[counter, backend.slots, electrons.capacity, ions.capacity],
+                device=dev,
+            )
+            return
         wp.launch(
             atomic_spawn_from_flags_kernel,
             dim=e_dim,
@@ -862,6 +1337,87 @@ if wp is not None:
             species.weight_mult = wp.ones(species.capacity, dtype=wp.float64, device=dev)
         if getattr(electrons, "weight_mult", None) is None:
             electrons.weight_mult = wp.ones(electrons.capacity, dtype=wp.float64, device=dev)
+        ec_g = 2 if ((not is_ion) and getattr(backend, "exact_ecsim_active", False)) else (1 if getattr(backend, "ec_gather_active", False) else 0)
+        if getattr(backend, "stretched_active", False):
+            sm = backend._stretched_mesh
+            wp.launch(
+                see_atomic_append_stretched_kernel,
+                dim=padded_dim(dim, PARTICLE_BLOCK),
+                block_dim=PARTICLE_BLOCK,
+                inputs=[
+                    species.r,
+                    species.z,
+                    species.vr,
+                    species.vt,
+                    species.vz,
+                    hit,
+                    backend.slots,
+                    slot,
+                    counter,
+                    electrons.capacity,
+                    backend.e_r,
+                    backend.e_z,
+                    backend.b_r,
+                    backend.b_z,
+                    sm.r_nodes,
+                    sm.z_nodes,
+                    sm.dr_cells,
+                    sm.dz_cells,
+                    sm.r_max,
+                    sm.z_min,
+                    sm.z_max,
+                    sm.r_kind,
+                    sm.r_strength,
+                    sm.r_anchor,
+                    sm.z_kind,
+                    sm.z_strength,
+                    sm.z_anchor,
+                    backend.nr,
+                    backend.nz,
+                    backend.plasma_cell,
+                    backend.plasma_node,
+                    sp.charge_c,
+                    sp.mass_kg,
+                    sp.macro_weight,
+                    species_dt,
+                    1 if is_ion else 0,
+                    backend.see_params,
+                    backend.seed_table,
+                    backend.step_counter,
+                    FIXED_POINT_SCALE,
+                    backend.acc_wall,
+                    electrons.r,
+                    electrons.z,
+                    electrons.vr,
+                    electrons.vt,
+                    electrons.vz,
+                    electrons.alive_flags,
+                    electrons.charge_state,
+                    species.weight_mult,
+                    electrons.weight_mult,
+                    1 if getattr(backend, "weighted_particles", False) else 0,
+                    backend.stats,
+                    emitted_slot,
+                    ELECTRON_MASS_KG * config.macro_weight,
+                    1 if accumulate else 0,
+                    backend.d_see_e,
+                    backend.d_see_energy,
+                    dim,
+                    backend.phi,
+                    backend.tsc_fold_map,
+                    ec_g,
+                    int(getattr(backend, "shape_order", 1)),
+                    int(getattr(backend, "pusher_mode_int", 0)),
+                ],
+                device=dev,
+            )
+            wp.launch(
+                see_atomic_commit_kernel,
+                dim=1,
+                inputs=[counter, backend.slots, electrons.capacity],
+                device=dev,
+            )
+            return
         wp.launch(
             see_atomic_append_kernel,
             dim=padded_dim(dim, PARTICLE_BLOCK),
@@ -948,6 +1504,7 @@ if wp is not None:
         tmp_alive: Any = None,
         tmp_charge: Any = None,
         tmp_weight: Any = None,
+        stretched_mesh: Any = None,
     ) -> None:
         """Compact and spatially cell-sort one ``DeviceSpecies`` in place by ``i * nz + j``.
 
@@ -975,25 +1532,55 @@ if wp is not None:
         if tmp_weight is None:
             tmp_weight = wp.ones(dim_i, dtype=wp.float64, device=device)
 
-        wp.launch(
-            cell_key_kernel,
-            dim=dim_i,
-            inputs=[
-                species.r,
-                species.z,
-                species.alive_flags,
-                slots,
-                slot,
-                float(dr_m),
-                float(dz_m),
-                float(z_min_m),
-                int(nr),
-                int(nz),
-                sort_keys,
-                sort_values,
-            ],
-            device=device,
-        )
+        if stretched_mesh is not None:
+            sm = stretched_mesh
+            wp.launch(
+                cell_key_stretched_kernel,
+                dim=dim_i,
+                inputs=[
+                    species.r,
+                    species.z,
+                    species.alive_flags,
+                    slots,
+                    slot,
+                    sm.r_nodes,
+                    sm.z_nodes,
+                    sm.r_max,
+                    sm.z_min,
+                    sm.z_max,
+                    sm.r_kind,
+                    sm.r_strength,
+                    sm.r_anchor,
+                    sm.z_kind,
+                    sm.z_strength,
+                    sm.z_anchor,
+                    int(nr),
+                    int(nz),
+                    sort_keys,
+                    sort_values,
+                ],
+                device=device,
+            )
+        else:
+            wp.launch(
+                cell_key_kernel,
+                dim=dim_i,
+                inputs=[
+                    species.r,
+                    species.z,
+                    species.alive_flags,
+                    slots,
+                    slot,
+                    float(dr_m),
+                    float(dz_m),
+                    float(z_min_m),
+                    int(nr),
+                    int(nz),
+                    sort_keys,
+                    sort_values,
+                ],
+                device=device,
+            )
         with wp.ScopedDevice(device):
             wp.utils.radix_sort_pairs(sort_keys, sort_values, dim_i)
         wp.launch(
@@ -1081,6 +1668,7 @@ if wp is not None:
             tmp_alive=backend.tmp_alive,
             tmp_charge=backend.tmp_charge,
             tmp_weight=getattr(backend, "tmp_weight", None),
+            stretched_mesh=getattr(backend, "_stretched_mesh", None) if getattr(backend, "stretched_active", False) else None,
         )
         fast.sort_launches += 1
 

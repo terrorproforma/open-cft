@@ -1344,6 +1344,390 @@ if wp is not None:
         wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(dpz)), offset=CS_PZ)
         wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(dke)), offset=CS_KE)
 
+    # ------------------------------------------------------------------ stretched-mesh Coulomb kernels (Tier 2.2 / E2)
+    from .stretched_mesh import wp_stretched_cell_index_1d
+
+    @wp.kernel
+    def coulomb_radix_key_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(z[p], z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                key = wp.int64(c) * RADIX_CELL_STRIDE + wp.int64(p)
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_key_f32_stretched_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(F64(r[p]), F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(F64(z[p]), z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                key = wp.int64(c) * RADIX_CELL_STRIDE + wp.int64(p)
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_hash_key_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32),
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(z[p], z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                step_idx = counter[0]
+                seed = seed_table[seed_streams * step_idx + stream_column]
+                h = coulomb_hash32(seed, step_idx * 2 + slot, p)
+                key = (wp.int64(c) << RADIX_CELL_SHIFT) | wp.int64(wp.uint64(h))
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_hash_key_f32_stretched_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32),
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(F64(r[p]), F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(F64(z[p]), z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                step_idx = counter[0]
+                seed = seed_table[seed_streams * step_idx + stream_column]
+                h = coulomb_hash32(seed, step_idx * 2 + slot, p)
+                key = (wp.int64(c) << RADIX_CELL_SHIFT) | wp.int64(wp.uint64(h))
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_hash_key_moments_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32),
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+        sum_vr: wp.array(dtype=F64), sum_vt: wp.array(dtype=F64), sum_vz: wp.array(dtype=F64), sum_v2: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(z[p], z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                step_idx = counter[0]
+                seed = seed_table[seed_streams * step_idx + stream_column]
+                h = coulomb_hash32(seed, step_idx * 2 + slot, p)
+                key = (wp.int64(c) << RADIX_CELL_SHIFT) | wp.int64(wp.uint64(h))
+                a = vr[p]
+                b = vt[p]
+                d = vz[p]
+                wp.atomic_add(sum_vr, c, a)
+                wp.atomic_add(sum_vt, c, b)
+                wp.atomic_add(sum_vz, c, d)
+                wp.atomic_add(sum_v2, c, a * a + b * b + d * d)
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_radix_hash_key_moments_f32_stretched_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32),
+        vr: wp.array(dtype=F32), vt: wp.array(dtype=F32), vz: wp.array(dtype=F32),
+        alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32),
+        keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
+        sum_vr: wp.array(dtype=F64), sum_vt: wp.array(dtype=F64), sum_vz: wp.array(dtype=F64), sum_v2: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        key = RADIX_SENTINEL
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(F64(r[p]), F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(F64(z[p]), z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+                step_idx = counter[0]
+                seed = seed_table[seed_streams * step_idx + stream_column]
+                h = coulomb_hash32(seed, step_idx * 2 + slot, p)
+                key = (wp.int64(c) << RADIX_CELL_SHIFT) | wp.int64(wp.uint64(h))
+                a = F64(vr[p])
+                b = F64(vt[p])
+                d = F64(vz[p])
+                wp.atomic_add(sum_vr, c, a)
+                wp.atomic_add(sum_vt, c, b)
+                wp.atomic_add(sum_vz, c, d)
+                wp.atomic_add(sum_v2, c, a * a + b * b + d * d)
+        keys[p] = key
+        values[p] = p
+
+    @wp.kernel
+    def coulomb_cell_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        cell: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.int32), counts: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        c = -1
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(z[p], z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+        cell[p] = c
+        if c >= 0:
+            pos[p] = wp.atomic_add(counts, c, 1)
+
+    @wp.kernel
+    def coulomb_cell_f32_stretched_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_max: F64, z_min: F64, z_max: F64,
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        nr: int, nz: int,
+        cell: wp.array(dtype=wp.int32), pos: wp.array(dtype=wp.int32), counts: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        c = -1
+        if p < slots[slot]:
+            if alive[p] != 0:
+                i = wp_stretched_cell_index_1d(F64(r[p]), F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = wp_stretched_cell_index_1d(F64(z[p]), z_min, z_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                c = i * nz + j
+        cell[p] = c
+        if c >= 0:
+            pos[p] = wp.atomic_add(counts, c, 1)
+
+    @wp.kernel
+    def coulomb_prepare_stretched_kernel(
+        starts: wp.array(dtype=wp.int32), sorted_slots: wp.array(dtype=wp.int32),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64), mass: F64, weight: F64,
+        cell_volume_2d: wp.array(dtype=F64), min_temperature_ev: F64,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32), key_offset: int,
+        shuffle: int, cell_density: wp.array(dtype=F64), cell_temperature: wp.array(dtype=F64), shift_u: wp.array(dtype=F64),
+        accumulate: int, dt_c: F64, window_seconds: wp.array(dtype=F64),
+    ):
+        c = wp.tid()
+        base = starts[c]
+        n = starts[c + 1] - base
+        sr = F64(0.0)
+        st = F64(0.0)
+        sz = F64(0.0)
+        s2 = F64(0.0)
+        for k in range(base, base + n):
+            p = sorted_slots[k]
+            a = vr[p]
+            b = vt[p]
+            d = vz[p]
+            sr += a
+            st += b
+            sz += d
+            s2 += a * a + b * b + d * d
+        temperature = min_temperature_ev
+        if n > 0:
+            inv = F64(1.0) / F64(n)
+            variance = s2 * inv - (sr * sr + st * st + sz * sz) * inv * inv
+            temperature = wp.max(mass * wp.max(variance, F64(0.0)) / (F64(3.0) * F64(1.602176634e-19)), min_temperature_ev)
+        cell_temperature[c] = temperature
+        cell_density[c] = F64(n) * weight / cell_volume_2d[c]
+        seed = seed_table[seed_streams * counter[0] + stream_column]
+        rng = wp.rand_init(seed, key_offset + c)
+        if shuffle != 0:
+            if n >= 2:
+                for m in range(n - 1):
+                    k = n - 1 - m
+                    j = int(F64(wp.randf(rng)) * F64(k + 1))
+                    j = wp.min(j, k)
+                    ia = base + k
+                    ib = base + j
+                    swap = sorted_slots[ia]
+                    sorted_slots[ia] = sorted_slots[ib]
+                    sorted_slots[ib] = swap
+        shift_u[c] = F64(wp.randf(rng))
+        if accumulate != 0:
+            window_seconds[c] = window_seconds[c] + F64(n) * dt_c
+
+    @wp.kernel
+    def coulomb_prepare_f32_stretched_kernel(
+        starts: wp.array(dtype=wp.int32), sorted_slots: wp.array(dtype=wp.int32),
+        vr: wp.array(dtype=F32), vt: wp.array(dtype=F32), vz: wp.array(dtype=F32), mass: F64, weight: F64,
+        cell_volume_2d: wp.array(dtype=F64), min_temperature_ev: F64,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32), key_offset: int,
+        shuffle: int, cell_density: wp.array(dtype=F64), cell_temperature: wp.array(dtype=F64), shift_u: wp.array(dtype=F64),
+        accumulate: int, dt_c: F64, window_seconds: wp.array(dtype=F64),
+    ):
+        c = wp.tid()
+        base = starts[c]
+        n = starts[c + 1] - base
+        sr = F64(0.0)
+        st = F64(0.0)
+        sz = F64(0.0)
+        s2 = F64(0.0)
+        for k in range(base, base + n):
+            p = sorted_slots[k]
+            a = F64(vr[p])
+            b = F64(vt[p])
+            d = F64(vz[p])
+            sr += a
+            st += b
+            sz += d
+            s2 += a * a + b * b + d * d
+        temperature = min_temperature_ev
+        if n > 0:
+            inv = F64(1.0) / F64(n)
+            variance = s2 * inv - (sr * sr + st * st + sz * sz) * inv * inv
+            temperature = wp.max(mass * wp.max(variance, F64(0.0)) / (F64(3.0) * F64(1.602176634e-19)), min_temperature_ev)
+        cell_temperature[c] = temperature
+        cell_density[c] = F64(n) * weight / cell_volume_2d[c]
+        seed = seed_table[seed_streams * counter[0] + stream_column]
+        rng = wp.rand_init(seed, key_offset + c)
+        if shuffle != 0:
+            if n >= 2:
+                for m in range(n - 1):
+                    k = n - 1 - m
+                    j = int(F64(wp.randf(rng)) * F64(k + 1))
+                    j = wp.min(j, k)
+                    ia = base + k
+                    ib = base + j
+                    swap = sorted_slots[ia]
+                    sorted_slots[ia] = sorted_slots[ib]
+                    sorted_slots[ib] = swap
+        shift_u[c] = F64(wp.randf(rng))
+        if accumulate != 0:
+            window_seconds[c] = window_seconds[c] + F64(n) * dt_c
+
+    @wp.kernel
+    def coulomb_prepare_hash_e_stretched_kernel(
+        starts: wp.array(dtype=wp.int32),
+        sum_vr: wp.array(dtype=F64), sum_vt: wp.array(dtype=F64), sum_vz: wp.array(dtype=F64), sum_v2: wp.array(dtype=F64),
+        compute_temp: int, mass_e: F64, charge_e: F64, weight: F64, cell_volume_2d: wp.array(dtype=F64),
+        min_temperature_ev: F64, do_ee: int, lnl_fixed: F64, lnl_floor: F64,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_column: int, counter: wp.array(dtype=wp.int32), key_offset: int,
+        cell_density: wp.array(dtype=F64), cell_temperature: wp.array(dtype=F64),
+        cell_lnl_ee: wp.array(dtype=F64), cell_factor_ee: wp.array(dtype=F64), shift_u: wp.array(dtype=F64),
+        accumulate: int, dt_c: F64, window_seconds: wp.array(dtype=F64),
+    ):
+        c = wp.tid()
+        n = starts[c + 1] - starts[c]
+        temperature = min_temperature_ev
+        if compute_temp != 0:
+            if n > 0:
+                inv = F64(1.0) / F64(n)
+                sr = sum_vr[c]
+                st = sum_vt[c]
+                sz = sum_vz[c]
+                s2 = sum_v2[c]
+                variance = s2 * inv - (sr * sr + st * st + sz * sz) * inv * inv
+                temperature = wp.max(mass_e * wp.max(variance, F64(0.0)) / (F64(3.0) * F64(1.602176634e-19)), min_temperature_ev)
+        cell_temperature[c] = temperature
+        density = F64(n) * weight / cell_volume_2d[c]
+        cell_density[c] = density
+        if do_ee != 0:
+            lnl = coulomb_log_device(LNL_EE, density, temperature, lnl_fixed, lnl_floor)
+            cell_lnl_ee[c] = lnl
+            reduced = mass_e * F64(0.5)
+            q2 = charge_e * charge_e / (F64(8.8541878128e-12) * reduced)
+            cell_factor_ee[c] = lnl / (F64(4.0) * F64(3.141592653589793)) * q2 * q2 * density
+        step_idx = counter[0]
+        seed = seed_table[seed_streams * step_idx + stream_column]
+        h = coulomb_hash32(seed, key_offset + step_idx, c)
+        shift_u[c] = F64(wp.uint64(h)) * F64(2.3283064365386963e-10)
+        if accumulate != 0:
+            window_seconds[c] = window_seconds[c] + F64(n) * dt_c
+
+    @wp.kernel
+    def coulomb_prepare_hash_i_stretched_kernel(
+        starts_i: wp.array(dtype=wp.int32),
+        sum_vr: wp.array(dtype=F64), sum_vt: wp.array(dtype=F64), sum_vz: wp.array(dtype=F64), sum_v2: wp.array(dtype=F64),
+        compute_temp_i: int, mass_e: F64, mass_i: F64, charge_e: F64, charge_i: F64, weight: F64,
+        cell_volume_2d: wp.array(dtype=F64), min_temperature_ev: F64,
+        do_ei: int, do_ii: int, lnl_fixed: F64, lnl_floor: F64,
+        cell_density_e: wp.array(dtype=F64), cell_temperature_e: wp.array(dtype=F64),
+        cell_density_i: wp.array(dtype=F64), cell_temperature_i: wp.array(dtype=F64),
+        cell_lnl_ei: wp.array(dtype=F64), cell_factor_ei: wp.array(dtype=F64),
+        cell_lnl_ii: wp.array(dtype=F64), cell_factor_ii: wp.array(dtype=F64),
+    ):
+        c = wp.tid()
+        n = starts_i[c + 1] - starts_i[c]
+        temperature = min_temperature_ev
+        if compute_temp_i != 0:
+            if n > 0:
+                inv = F64(1.0) / F64(n)
+                sr = sum_vr[c]
+                st = sum_vt[c]
+                sz = sum_vz[c]
+                s2 = sum_v2[c]
+                variance = s2 * inv - (sr * sr + st * st + sz * sz) * inv * inv
+                temperature = wp.max(mass_i * wp.max(variance, F64(0.0)) / (F64(3.0) * F64(1.602176634e-19)), min_temperature_ev)
+        cell_temperature_i[c] = temperature
+        density_i = F64(n) * weight / cell_volume_2d[c]
+        cell_density_i[c] = density_i
+        if do_ei != 0:
+            lnl_ei = coulomb_log_device(LNL_EI, cell_density_e[c], cell_temperature_e[c], lnl_fixed, lnl_floor)
+            cell_lnl_ei[c] = lnl_ei
+            reduced_ei = mass_e * mass_i / (mass_e + mass_i)
+            q2_ei = charge_e * charge_i / (F64(8.8541878128e-12) * reduced_ei)
+            cell_factor_ei[c] = lnl_ei / (F64(4.0) * F64(3.141592653589793)) * q2_ei * q2_ei * density_i
+        if do_ii != 0:
+            lnl_ii = coulomb_log_device(LNL_II, density_i, temperature, lnl_fixed, lnl_floor)
+            cell_lnl_ii[c] = lnl_ii
+            reduced_ii = mass_i * F64(0.5)
+            q2_ii = charge_i * charge_i / (F64(8.8541878128e-12) * reduced_ii)
+            cell_factor_ii[c] = lnl_ii / (F64(4.0) * F64(3.141592653589793)) * q2_ii * q2_ii * density_i
+
 
 class WarpCoulombStage:
     """Device state and launch sequence of the Coulomb stage for one backend (or a standalone harness in tests).
@@ -1355,7 +1739,8 @@ class WarpCoulombStage:
 
     def __init__(self, config: CoulombConfig, grid: Grid2D, masks: MeshMasks, macro_weight: float, device: Any, *,
                  electron: Species2D, ion: Species2D, seed_streams: int, stream_column: int = COULOMB_STREAM,
-                 ordering_mode: Literal["radix", "rank", "radix-hash"] | None = None) -> None:
+                 ordering_mode: Literal["radix", "rank", "radix-hash"] | None = None,
+                 stretched_mesh: Any = None) -> None:
         if wp is None:
             raise PIC2DValidationError("NVIDIA Warp is unavailable")
         mode = config.ordering_mode if ordering_mode is None else ordering_mode
@@ -1375,6 +1760,21 @@ class WarpCoulombStage:
         self.n_cells = self.nr * self.nz
         dev = self.device
         self.cell_volume_r = wp.array(cell_volumes_m3(grid), dtype=wp.float64, device=dev)
+        sgrid = getattr(masks, "stretched_grid", None)
+        if sgrid is not None:
+            if stretched_mesh is not None:
+                self.stretched_mesh = stretched_mesh
+            else:
+                from .warp_stretched_kernels import StretchedDeviceMesh
+
+                self.stretched_mesh = StretchedDeviceMesh.from_stretched_grid(sgrid, dev)
+            r_nodes = sgrid.r_nodes
+            dz_cells = sgrid.dz_cells
+            cell_vol_2d = np.pi * (r_nodes[1:] ** 2 - r_nodes[:-1] ** 2)[:, None] * dz_cells[None, :]
+            self.cell_volume_2d: Any = wp.array(np.ascontiguousarray(cell_vol_2d.ravel(), dtype=np.float64), dtype=wp.float64, device=dev)
+        else:
+            self.stretched_mesh = None
+            self.cell_volume_2d = None
         self.counts_e = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev) if mode == "rank" else None
         self.starts_e = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev)
         self.counts_i = wp.zeros(self.n_cells + 1, dtype=wp.int32, device=dev) if mode == "rank" else None
@@ -1442,7 +1842,7 @@ class WarpCoulombStage:
         """Total device memory (bytes) held by all stage arrays (cell arrays + scratch arrays)."""
 
         fixed = (
-            self.cell_volume_r, self.counts_e, self.starts_e, self.counts_i, self.starts_i,
+            self.cell_volume_r, self.cell_volume_2d, self.counts_e, self.starts_e, self.counts_i, self.starts_i,
             self.density_e, self.temperature_e, self.density_i, self.temperature_i,
             self.shift_e, self.shift_i, self.stats,
             self.win_ee_s, self.win_ee_pairs, self.win_ei_s, self.win_ei_pairs, self.win_electron_seconds,
@@ -1491,9 +1891,24 @@ class WarpCoulombStage:
         dev = self.device
         r_a, z_a, _, _, _, is_f32 = self._resolve_species_arrays(species, prefer_fp32=prefer_fp32)
         counts.zero_()
-        wp.launch(coulomb_cell_f32_kernel if is_f32 else coulomb_cell_kernel, dim=dim,
-                  inputs=[r_a, z_a, species.alive_flags, slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                          cell, pos, counts], device=dev)
+        sm = self.stretched_mesh
+        if sm is not None:
+            wp.launch(
+                coulomb_cell_f32_stretched_kernel if is_f32 else coulomb_cell_stretched_kernel,
+                dim=dim,
+                inputs=[
+                    r_a, z_a, species.alive_flags, slots, slot,
+                    sm.r_nodes, sm.z_nodes, sm.r_max, sm.z_min, sm.z_max,
+                    sm.r_kind, sm.r_strength, sm.r_anchor,
+                    sm.z_kind, sm.z_strength, sm.z_anchor,
+                    self.nr, self.nz, cell, pos, counts,
+                ],
+                device=dev,
+            )
+        else:
+            wp.launch(coulomb_cell_f32_kernel if is_f32 else coulomb_cell_kernel, dim=dim,
+                      inputs=[r_a, z_a, species.alive_flags, slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                              cell, pos, counts], device=dev)
         wp.utils.array_scan(counts, starts, inclusive=False)
         wp.launch(coulomb_scatter_kernel, dim=dim, inputs=[cell, pos, starts, tmp], device=dev)
         wp.launch(coulomb_rank_kernel, dim=dim, inputs=[cell, starts, tmp, sorted_slots, cell_of_sorted], device=dev)
@@ -1503,9 +1918,24 @@ class WarpCoulombStage:
         grid = self.grid
         dev = self.device
         r_a, z_a, _, _, _, is_f32 = self._resolve_species_arrays(species, prefer_fp32=prefer_fp32)
-        wp.launch(coulomb_radix_key_f32_kernel if is_f32 else coulomb_radix_key_kernel, dim=dim,
-                  inputs=[r_a, z_a, species.alive_flags, slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                          self.sort_keys, self.sort_values], device=dev)
+        sm = self.stretched_mesh
+        if sm is not None:
+            wp.launch(
+                coulomb_radix_key_f32_stretched_kernel if is_f32 else coulomb_radix_key_stretched_kernel,
+                dim=dim,
+                inputs=[
+                    r_a, z_a, species.alive_flags, slots, slot,
+                    sm.r_nodes, sm.z_nodes, sm.r_max, sm.z_min, sm.z_max,
+                    sm.r_kind, sm.r_strength, sm.r_anchor,
+                    sm.z_kind, sm.z_strength, sm.z_anchor,
+                    self.nr, self.nz, self.sort_keys, self.sort_values,
+                ],
+                device=dev,
+            )
+        else:
+            wp.launch(coulomb_radix_key_f32_kernel if is_f32 else coulomb_radix_key_kernel, dim=dim,
+                      inputs=[r_a, z_a, species.alive_flags, slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                              self.sort_keys, self.sort_values], device=dev)
         with wp.ScopedDevice(dev):
             wp.utils.radix_sort_pairs(self.sort_keys, self.sort_values, dim)
         wp.launch(coulomb_radix_unpack_kernel, dim=dim,
@@ -1520,23 +1950,57 @@ class WarpCoulombStage:
         grid = self.grid
         dev = self.device
         r_a, z_a, vr_a, vt_a, vz_a, is_f32 = self._resolve_species_arrays(species, prefer_fp32=prefer_fp32)
+        sm = self.stretched_mesh
         if accumulate_moments:
             self.moment_vr.zero_()
             self.moment_vt.zero_()
             self.moment_vz.zero_()
             self.moment_v2.zero_()
-            wp.launch(coulomb_radix_hash_key_moments_f32_kernel if is_f32 else coulomb_radix_hash_key_moments_kernel, dim=dim,
-                      inputs=[r_a, z_a, vr_a, vt_a, vz_a, species.alive_flags, slots, slot,
-                              grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                              seed_table, self.seed_streams, self.stream_column, step_counter,
-                              self.sort_keys, self.sort_values,
-                              self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2], device=dev)
+            if sm is not None:
+                wp.launch(
+                    coulomb_radix_hash_key_moments_f32_stretched_kernel if is_f32 else coulomb_radix_hash_key_moments_stretched_kernel,
+                    dim=dim,
+                    inputs=[
+                        r_a, z_a, vr_a, vt_a, vz_a, species.alive_flags, slots, slot,
+                        sm.r_nodes, sm.z_nodes, sm.r_max, sm.z_min, sm.z_max,
+                        sm.r_kind, sm.r_strength, sm.r_anchor,
+                        sm.z_kind, sm.z_strength, sm.z_anchor,
+                        self.nr, self.nz,
+                        seed_table, self.seed_streams, self.stream_column, step_counter,
+                        self.sort_keys, self.sort_values,
+                        self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(coulomb_radix_hash_key_moments_f32_kernel if is_f32 else coulomb_radix_hash_key_moments_kernel, dim=dim,
+                          inputs=[r_a, z_a, vr_a, vt_a, vz_a, species.alive_flags, slots, slot,
+                                  grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                                  seed_table, self.seed_streams, self.stream_column, step_counter,
+                                  self.sort_keys, self.sort_values,
+                                  self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2], device=dev)
         else:
-            wp.launch(coulomb_radix_hash_key_f32_kernel if is_f32 else coulomb_radix_hash_key_kernel, dim=dim,
-                      inputs=[r_a, z_a, species.alive_flags, slots, slot,
-                              grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                              seed_table, self.seed_streams, self.stream_column, step_counter,
-                              self.sort_keys, self.sort_values], device=dev)
+            if sm is not None:
+                wp.launch(
+                    coulomb_radix_hash_key_f32_stretched_kernel if is_f32 else coulomb_radix_hash_key_stretched_kernel,
+                    dim=dim,
+                    inputs=[
+                        r_a, z_a, species.alive_flags, slots, slot,
+                        sm.r_nodes, sm.z_nodes, sm.r_max, sm.z_min, sm.z_max,
+                        sm.r_kind, sm.r_strength, sm.r_anchor,
+                        sm.z_kind, sm.z_strength, sm.z_anchor,
+                        self.nr, self.nz,
+                        seed_table, self.seed_streams, self.stream_column, step_counter,
+                        self.sort_keys, self.sort_values,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(coulomb_radix_hash_key_f32_kernel if is_f32 else coulomb_radix_hash_key_kernel, dim=dim,
+                          inputs=[r_a, z_a, species.alive_flags, slots, slot,
+                                  grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                                  seed_table, self.seed_streams, self.stream_column, step_counter,
+                                  self.sort_keys, self.sort_values], device=dev)
         with wp.ScopedDevice(dev):
             wp.utils.radix_sort_pairs(self.sort_keys, self.sort_values, dim)
         wp.launch(coulomb_radix_unpack_kernel, dim=dim,
@@ -1596,28 +2060,50 @@ class WarpCoulombStage:
             need_temp_e = fixed <= 0.0
             self._sort_radix_hash(electrons, 0, e_dim, self.starts_e, self.sorted_e, self.cell_of_sorted_e, slots,
                                   seed_table, step_counter, accumulate_moments=need_temp_e, prefer_fp32=e_is_f32)
-            wp.launch(coulomb_prepare_hash_e_kernel, dim=n_cells,
-                      inputs=[self.starts_e, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
-                              1 if need_temp_e else 0, self.electron.mass_kg, self.electron.charge_c, w,
-                              self.cell_volume_r, self.nz, config.min_temperature_ev,
-                              1 if config.electron_electron else 0, fixed, floor,
-                              seed_table, self.seed_streams, self.stream_column, step_counter, 0,
-                              self.density_e, self.temperature_e, self.cell_lnl_ee, self.cell_factor_ee,
-                              self.shift_e, acc, float(dt_c), self.win_electron_seconds],
-                      device=dev)
+            if self.cell_volume_2d is not None:
+                wp.launch(coulomb_prepare_hash_e_stretched_kernel, dim=n_cells,
+                          inputs=[self.starts_e, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
+                                  1 if need_temp_e else 0, self.electron.mass_kg, self.electron.charge_c, w,
+                                  self.cell_volume_2d, config.min_temperature_ev,
+                                  1 if config.electron_electron else 0, fixed, floor,
+                                  seed_table, self.seed_streams, self.stream_column, step_counter, 0,
+                                  self.density_e, self.temperature_e, self.cell_lnl_ee, self.cell_factor_ee,
+                                  self.shift_e, acc, float(dt_c), self.win_electron_seconds],
+                          device=dev)
+            else:
+                wp.launch(coulomb_prepare_hash_e_kernel, dim=n_cells,
+                          inputs=[self.starts_e, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
+                                  1 if need_temp_e else 0, self.electron.mass_kg, self.electron.charge_c, w,
+                                  self.cell_volume_r, self.nz, config.min_temperature_ev,
+                                  1 if config.electron_electron else 0, fixed, floor,
+                                  seed_table, self.seed_streams, self.stream_column, step_counter, 0,
+                                  self.density_e, self.temperature_e, self.cell_lnl_ee, self.cell_factor_ee,
+                                  self.shift_e, acc, float(dt_c), self.win_electron_seconds],
+                          device=dev)
             if need_ions:
                 need_temp_i = config.ion_ion and (fixed <= 0.0)
                 self._sort_radix_hash(ions, 1, i_dim, self.starts_i, self.sorted_i, self.cell_of_sorted_i, slots,
                                       seed_table, step_counter, accumulate_moments=need_temp_i)
-                wp.launch(coulomb_prepare_hash_i_kernel, dim=n_cells,
-                          inputs=[self.starts_i, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
-                                  1 if need_temp_i else 0, self.electron.mass_kg, self.ion.mass_kg,
-                                  self.electron.charge_c, self.ion.charge_c, w,
-                                  self.cell_volume_r, self.nz, config.min_temperature_ev,
-                                  1 if config.electron_ion else 0, 1 if config.ion_ion else 0, fixed, floor,
-                                  self.density_e, self.temperature_e, self.density_i, self.temperature_i,
-                                  self.cell_lnl_ei, self.cell_factor_ei, self.cell_lnl_ii, self.cell_factor_ii],
-                          device=dev)
+                if self.cell_volume_2d is not None:
+                    wp.launch(coulomb_prepare_hash_i_stretched_kernel, dim=n_cells,
+                              inputs=[self.starts_i, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
+                                      1 if need_temp_i else 0, self.electron.mass_kg, self.ion.mass_kg,
+                                      self.electron.charge_c, self.ion.charge_c, w,
+                                      self.cell_volume_2d, config.min_temperature_ev,
+                                      1 if config.electron_ion else 0, 1 if config.ion_ion else 0, fixed, floor,
+                                      self.density_e, self.temperature_e, self.density_i, self.temperature_i,
+                                      self.cell_lnl_ei, self.cell_factor_ei, self.cell_lnl_ii, self.cell_factor_ii],
+                              device=dev)
+                else:
+                    wp.launch(coulomb_prepare_hash_i_kernel, dim=n_cells,
+                              inputs=[self.starts_i, self.moment_vr, self.moment_vt, self.moment_vz, self.moment_v2,
+                                      1 if need_temp_i else 0, self.electron.mass_kg, self.ion.mass_kg,
+                                      self.electron.charge_c, self.ion.charge_c, w,
+                                      self.cell_volume_r, self.nz, config.min_temperature_ev,
+                                      1 if config.electron_ion else 0, 1 if config.ion_ion else 0, fixed, floor,
+                                      self.density_e, self.temperature_e, self.density_i, self.temperature_i,
+                                      self.cell_lnl_ei, self.cell_factor_ei, self.cell_lnl_ii, self.cell_factor_ii],
+                              device=dev)
             else:
                 self.starts_i.zero_()
             wp.launch(coulomb_cycle_kernel, dim=1, inputs=[self.starts_e, self.starts_i, n_cells, self.stats], device=dev)
@@ -1666,17 +2152,30 @@ class WarpCoulombStage:
                 self.counts_i.zero_()
                 self.starts_i.zero_()
         # per-cell moments + shuffles (electron keys [0, n_cells), ion keys [n_cells, 2 n_cells))
-        wp.launch(coulomb_prepare_f32_kernel if e_is_f32 else coulomb_prepare_kernel, dim=n_cells,
-                  inputs=[self.starts_e, self.sorted_e, e_vr, e_vt, e_vz, self.electron.mass_kg, w, self.cell_volume_r, self.nz,
-                          config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, 0,
-                          1 if config.electron_electron else 0, self.density_e, self.temperature_e, self.shift_e, acc, float(dt_c), self.win_electron_seconds],
-                  device=dev)
-        if need_ions:
-            wp.launch(coulomb_prepare_kernel, dim=n_cells,
-                      inputs=[self.starts_i, self.sorted_i, ions.vr, ions.vt, ions.vz, self.ion.mass_kg, w, self.cell_volume_r, self.nz,
-                              config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, n_cells,
-                              1 if config.ion_ion else 0, self.density_i, self.temperature_i, self.shift_i, 0, float(dt_c), self.win_electron_seconds],
+        if self.cell_volume_2d is not None:
+            wp.launch(coulomb_prepare_f32_stretched_kernel if e_is_f32 else coulomb_prepare_stretched_kernel, dim=n_cells,
+                      inputs=[self.starts_e, self.sorted_e, e_vr, e_vt, e_vz, self.electron.mass_kg, w, self.cell_volume_2d,
+                              config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, 0,
+                              1 if config.electron_electron else 0, self.density_e, self.temperature_e, self.shift_e, acc, float(dt_c), self.win_electron_seconds],
                       device=dev)
+            if need_ions:
+                wp.launch(coulomb_prepare_stretched_kernel, dim=n_cells,
+                          inputs=[self.starts_i, self.sorted_i, ions.vr, ions.vt, ions.vz, self.ion.mass_kg, w, self.cell_volume_2d,
+                                  config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, n_cells,
+                                  1 if config.ion_ion else 0, self.density_i, self.temperature_i, self.shift_i, 0, float(dt_c), self.win_electron_seconds],
+                          device=dev)
+        else:
+            wp.launch(coulomb_prepare_f32_kernel if e_is_f32 else coulomb_prepare_kernel, dim=n_cells,
+                      inputs=[self.starts_e, self.sorted_e, e_vr, e_vt, e_vz, self.electron.mass_kg, w, self.cell_volume_r, self.nz,
+                              config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, 0,
+                              1 if config.electron_electron else 0, self.density_e, self.temperature_e, self.shift_e, acc, float(dt_c), self.win_electron_seconds],
+                      device=dev)
+            if need_ions:
+                wp.launch(coulomb_prepare_kernel, dim=n_cells,
+                          inputs=[self.starts_i, self.sorted_i, ions.vr, ions.vt, ions.vz, self.ion.mass_kg, w, self.cell_volume_r, self.nz,
+                                  config.min_temperature_ev, seed_table, self.seed_streams, self.stream_column, step_counter, n_cells,
+                                  1 if config.ion_ion else 0, self.density_i, self.temperature_i, self.shift_i, 0, float(dt_c), self.win_electron_seconds],
+                          device=dev)
         wp.launch(coulomb_cycle_kernel, dim=1, inputs=[self.starts_e, self.starts_i, n_cells, self.stats], device=dev)
         # pair keys: e-e [2 n_cells, 2 n_cells + cap_e); e-i [.. + cap_e, .. + 2 cap); i-i [.. + 2 cap, .. + 3 cap)
         if config.electron_electron:

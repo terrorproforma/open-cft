@@ -2350,6 +2350,231 @@ if wp is not None:
             total = offsets[flag_bound - 1] + count[flag_bound - 1]
         slots[0] = wp.min(slots[0] + total, e_capacity)
 
+    # ------------------------------------------------------------------ stretched-mesh ion MCC (Tier 2.2 / E2)
+    from .stretched_mesh import wp_stretched_cell_index_1d as _wp_stretched_cell_idx
+
+    @wp.func
+    def fast_neutral_fate_march_stretched(
+        plasma_cell: wp.array(dtype=wp.int32), r0: F64, z0: F64, vr: F64, vt: F64, vz: F64,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        r_max: F64, z_min: F64, z_domain_max: F64, z_exit: F64, r_exit: F64,
+        march_step: F64, nr: int, nz: int, limit: int,
+    ) -> int:
+        speed = wp.sqrt(vr * vr + vt * vt + vz * vz)
+        if speed <= F64(0.0):
+            return 1
+        step_dt = march_step / speed
+        result = int(2)
+        k = int(1)
+        while k <= limit:
+            t = F64(k) * step_dt
+            x = r0 + vr * t
+            y = vt * t
+            rr = wp.sqrt(x * x + y * y)
+            zz = z0 + vz * t
+            if zz >= z_exit:
+                if rr < r_exit:
+                    result = 0
+                else:
+                    result = 1
+                k = limit + 1
+            elif zz < z_min:
+                result = 1
+                k = limit + 1
+            elif rr >= r_max:
+                result = 1
+                k = limit + 1
+            else:
+                i = _wp_stretched_cell_idx(rr, F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                j = _wp_stretched_cell_idx(zz, z_min, z_domain_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                if plasma_cell[i * nz + j] == 0:
+                    result = 1
+                    k = limit + 1
+                else:
+                    k = k + 1
+        return result
+
+    @wp.kernel
+    def ion_mcc_stretched_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        alive: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream: int, counter: wp.array(dtype=wp.int32),
+        probability: F64, nu_max: F64, neutral_density_ctrl: wp.array(dtype=F64),
+        table: wp.array(dtype=F64), points: int, step_ev: F64, max_ev: F64,
+        mass: F64, mass_weight: F64, thermal: F64, fast_threshold: F64,
+        shape_cell: wp.array(dtype=F64), plasma_cell: wp.array(dtype=wp.int32), has_plume: int,
+        r_nodes: wp.array(dtype=F64), z_nodes: wp.array(dtype=F64),
+        r_kind: int, r_strength: F64, r_anchor: F64,
+        z_kind: int, z_strength: F64, z_anchor: F64,
+        r_max: F64, z_min: F64, z_domain_max: F64, z_exit: F64, r_exit: F64,
+        march_step: F64, nr: int, nz: int, march_limit: int,
+        stats: wp.array(dtype=F64), base: int,
+        spatial: int, density_cell: wp.array(dtype=F64), drift_r: wp.array(dtype=F64), drift_t: wp.array(dtype=F64),
+        drift_z: wp.array(dtype=F64), thermal_cell: wp.array(dtype=F64),
+        fast_flag: wp.array(dtype=wp.int32), fast_vr: wp.array(dtype=F64), fast_vt: wp.array(dtype=F64), fast_vz: wp.array(dtype=F64),
+        sink_cex: wp.array(dtype=wp.int64), sink_unit: int, flag_bound: int,
+    ):
+        """Stretched-mesh Xe+ - Xe CEX/MEX null-collision MCC with exact stretched cell lookup."""
+
+        p = wp.tid()
+        if spatial != 0 and p < flag_bound:
+            fast_flag[p] = 0
+        candidate = F64(0.0)
+        cex = F64(0.0)
+        mex = F64(0.0)
+        null = F64(0.0)
+        cex_plume = F64(0.0)
+        ceiling = F64(0.0)
+        fast_exit_channel = F64(0.0)
+        fast_exit_plume = F64(0.0)
+        fast_wall = F64(0.0)
+        fast_thermal = F64(0.0)
+        fast_unresolved = F64(0.0)
+        energy_loss = F64(0.0)
+        dpz = F64(0.0)
+        pz_exit = F64(0.0)
+        pz_wall = F64(0.0)
+        ke_exit = F64(0.0)
+        active = 0
+        if p < slots[slot]:
+            if alive[p] != 0:
+                active = 1
+        if active != 0:
+            seed = seed_table[seed_streams * counter[0] + stream]
+            state = wp.rand_init(seed, p)
+            u0 = F64(wp.randf(state))
+            if u0 < probability:
+                candidate = F64(1.0)
+                u1 = F64(wp.randf(state))
+                u2 = wp.max(F64(wp.randf(state)), F64(1.0e-300))
+                u3 = F64(wp.randf(state))
+                u4 = wp.max(F64(wp.randf(state)), F64(1.0e-300))
+                u5 = F64(wp.randf(state))
+                rad1 = wp.sqrt(F64(-2.0) * wp.log(u2))
+                rad2 = wp.sqrt(F64(-2.0) * wp.log(u4))
+                cell = int(0)
+                if has_plume != 0 or spatial != 0:
+                    ci = _wp_stretched_cell_idx(r[p], F64(0.0), r_max, nr, r_kind, r_strength, r_anchor, r_nodes)
+                    cj = _wp_stretched_cell_idx(z[p], z_min, z_domain_max, nz, z_kind, z_strength, z_anchor, z_nodes)
+                    cell = ci * nz + cj
+                th = thermal
+                ur = F64(0.0)
+                ut = F64(0.0)
+                uz = F64(0.0)
+                if spatial != 0:
+                    ur = drift_r[cell]
+                    ut = drift_t[cell]
+                    uz = drift_z[cell]
+                    if thermal_cell[cell] > F64(0.0):
+                        th = thermal_cell[cell]
+                nvx = ur + th * rad1 * wp.cos(F64(6.283185307179586) * u3)
+                nvy = ut + th * rad1 * wp.sin(F64(6.283185307179586) * u3)
+                nvz = uz + th * rad2 * wp.cos(F64(6.283185307179586) * u5)
+                ivx = vr[p]
+                ivy = vt[p]
+                ivz = vz[p]
+                gx = ivx - nvx
+                gy = ivy - nvy
+                gz = ivz - nvz
+                g2 = gx * gx + gy * gy + gz * gz
+                g = wp.sqrt(g2)
+                energy = F64(0.5) * mass * g2 / F64(1.602176634e-19)
+                density = neutral_density_ctrl[0]
+                if spatial != 0:
+                    density = density_cell[cell]
+                elif has_plume != 0:
+                    density = density * shape_cell[cell]
+                nu_cex = density * warp_ion_mcc.ion_sigma_lookup(table, points, step_ev, max_ev, energy, 0) * g
+                nu_mex = density * warp_ion_mcc.ion_sigma_lookup(table, points, step_ev, max_ev, energy, 1) * g
+                total = nu_cex + nu_mex
+                if total > nu_max * (F64(1.0) + F64(1.0e-12)):
+                    ceiling = F64(1.0)
+                selector = u1 * nu_max
+                new_vx = ivx
+                new_vy = ivy
+                new_vz = ivz
+                changed = 0
+                if selector < nu_cex:
+                    cex = F64(1.0)
+                    changed = 1
+                    new_vx = nvx
+                    new_vy = nvy
+                    new_vz = nvz
+                    fspeed = wp.sqrt(ivx * ivx + ivy * ivy + ivz * ivz)
+                    in_plume = 0
+                    if z[p] >= z_exit:
+                        in_plume = 1
+                        cex_plume = F64(1.0)
+                    if spatial != 0:
+                        fast_flag[p] = 1
+                        fast_vr[p] = ivx
+                        fast_vt[p] = ivy
+                        fast_vz[p] = ivz
+                        wp.atomic_add(sink_cex, cell, wp.int64(sink_unit))
+                    elif fspeed < fast_threshold:
+                        fast_thermal = F64(1.0)
+                    elif in_plume != 0:
+                        fast_exit_plume = F64(1.0)
+                        pz_exit = mass_weight * ivz
+                        ke_exit = F64(0.5) * mass_weight * fspeed * fspeed
+                    else:
+                        fate = fast_neutral_fate_march_stretched(
+                            plasma_cell, r[p], z[p], ivx, ivy, ivz,
+                            r_nodes, z_nodes, r_kind, r_strength, r_anchor, z_kind, z_strength, z_anchor,
+                            r_max, z_min, z_domain_max, z_exit, r_exit, march_step, nr, nz, march_limit,
+                        )
+                        if fate == 0:
+                            fast_exit_channel = F64(1.0)
+                            pz_exit = mass_weight * ivz
+                            ke_exit = F64(0.5) * mass_weight * fspeed * fspeed
+                        else:
+                            fast_wall = F64(1.0)
+                            pz_wall = mass_weight * ivz
+                            if fate == 2:
+                                fast_unresolved = F64(1.0)
+                elif selector < total:
+                    mex = F64(1.0)
+                    changed = 1
+                    u6 = F64(wp.randf(state))
+                    u7 = F64(wp.randf(state))
+                    cos_chi = F64(1.0) - F64(2.0) * u6
+                    sin_chi = wp.sqrt(wp.max(F64(0.0), F64(1.0) - cos_chi * cos_chi))
+                    phi = F64(6.283185307179586) * u7
+                    gpx = g * sin_chi * wp.cos(phi)
+                    gpy = g * sin_chi * wp.sin(phi)
+                    gpz = g * cos_chi
+                    new_vx = F64(0.5) * (ivx + nvx) + F64(0.5) * gpx
+                    new_vy = F64(0.5) * (ivy + nvy) + F64(0.5) * gpy
+                    new_vz = F64(0.5) * (ivz + nvz) + F64(0.5) * gpz
+                else:
+                    null = F64(1.0)
+                if changed != 0:
+                    ke_before = F64(0.5) * mass * (ivx * ivx + ivy * ivy + ivz * ivz)
+                    ke_after = F64(0.5) * mass * (new_vx * new_vx + new_vy * new_vy + new_vz * new_vz)
+                    energy_loss = (mass_weight / mass) * (ke_before - ke_after)
+                    dpz = mass_weight * (new_vz - ivz)
+                    vr[p] = new_vx
+                    vt[p] = new_vy
+                    vz[p] = new_vz
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(candidate)), offset=base + warp_ion_mcc.ION_STATS_CANDIDATES)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(cex)), offset=base + warp_ion_mcc.ION_STATS_CEX)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(mex)), offset=base + warp_ion_mcc.ION_STATS_MEX)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(null)), offset=base + warp_ion_mcc.ION_STATS_NULL)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(cex_plume)), offset=base + warp_ion_mcc.ION_STATS_CEX_PLUME)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(ceiling)), offset=base + warp_ion_mcc.ION_STATS_CEILING)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(fast_exit_channel)), offset=base + warp_ion_mcc.ION_STATS_FAST_EXIT_CHANNEL)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(fast_exit_plume)), offset=base + warp_ion_mcc.ION_STATS_FAST_EXIT_PLUME)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(fast_wall)), offset=base + warp_ion_mcc.ION_STATS_FAST_WALL)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(fast_thermal)), offset=base + warp_ion_mcc.ION_STATS_FAST_THERMAL)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(fast_unresolved)), offset=base + warp_ion_mcc.ION_STATS_FAST_UNRESOLVED)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(energy_loss)), offset=base + warp_ion_mcc.ION_STATS_ENERGY_LOSS)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(dpz)), offset=base + warp_ion_mcc.ION_STATS_PZ_IONS)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(pz_exit)), offset=base + warp_ion_mcc.ION_STATS_PZ_FAST_EXIT)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(pz_wall)), offset=base + warp_ion_mcc.ION_STATS_PZ_FAST_WALL)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(ke_exit)), offset=base + warp_ion_mcc.ION_STATS_KE_FAST_EXIT)
+
 
 def efield_stencil_codes(masks: MeshMasks) -> tuple[np.ndarray, np.ndarray]:
     """Per-node finite-difference stencil selectors matching ``poisson.electric_field_nodes``."""
@@ -3077,7 +3302,7 @@ class WarpBackend:
             from .warp_coulomb import WarpCoulombStage
 
             self.coulomb = WarpCoulombStage(config.coulomb, grid, masks, config.macro_weight, dev, electron=self.electron, ion=self.ion,  # type: ignore[arg-type]
-                                            seed_streams=SEED_STREAMS)
+                                            seed_streams=SEED_STREAMS, stretched_mesh=self._stretched_mesh)
         # R6: self-consistent GPU multi-species Xe+ / Xe2+ / Xe3+ ionization & stepwise promotion stage
         self.multispecies = None
         if config.xe2_active:
@@ -3155,7 +3380,8 @@ class WarpBackend:
 
             self.spatial = build_spatial_neutrals(config, masks)
             self.neutral_model = WarpNeutralModel(self.spatial, dev, ion_capacity=1024, seed_streams=SEED_STREAMS,
-                                                  stream_column=NEUTRAL_STREAM_COLUMN, stream_id=NEUTRAL_RNG_STREAM)
+                                                  stream_column=NEUTRAL_STREAM_COLUMN, stream_id=NEUTRAL_RNG_STREAM,
+                                                  stretched_mesh=self._stretched_mesh)
         if self.mcc is not None:
             self.table = f64(self.mcc.table.table_m2)
             self.table_points = self.mcc.table.point_count
@@ -3170,7 +3396,12 @@ class WarpBackend:
                 self.ion_table = f64(self.ion_mcc.table.table_m2)
                 self.ion_table_points = self.ion_mcc.table.point_count
                 self.ion_probability = self.ion_mcc.collision_probability(config.dt_s * config.ion_subcycle)
-                self.ion_march_limit = 4 * (self.nr + self.nz) + 8
+                ion_refine = (
+                    max(float(masks.stretched_grid.radial_refinement_ratio), float(masks.stretched_grid.axial_refinement_ratio), 1.0)
+                    if self.stretched_active
+                    else 1.0
+                )
+                self.ion_march_limit = int(np.ceil((4 * (self.nr + self.nz) + 8) * ion_refine))
             if self.meta_on:
                 meta = self.mcc.metastables
                 self.meta_table = f64(meta.table.table_m2)
@@ -3785,7 +4016,7 @@ class WarpBackend:
             # as the CPU reference); the neutral ledger keys exist from the first record
             neutral = state.neutral_particles
             if neutral is None:
-                neutral = self.spatial.initial_state(np.random.default_rng([self.config.seed, 0, NEUTRAL_RNG_STREAM]))
+                neutral = self.neutral_model.initial_state(np.random.default_rng([self.config.seed, 0, NEUTRAL_RNG_STREAM]))
             self.neutral_model.upload(neutral)
             for key in NEUTRAL_SPATIAL_LEDGER_KEYS:
                 self.state_meta["cumulative"].setdefault(key, 0.0)
@@ -3867,9 +4098,14 @@ class WarpBackend:
         spatial = self.spatial
         masks = self.masks
         channel = (masks.plasma_cell & ~masks.plume_cell).ravel() if masks.has_plume else masks.plasma_cell.ravel()
-        volume = float(spatial.cell_volume[channel].sum())
+        cell_vol = model.cell_volume
+        volume = float(cell_vol[channel].sum())
         density = cells["density_per_m3"]
         axis = density.reshape(spatial.nr, spatial.nz)[0]
+        if self.stretched_active:
+            exit_col = min(max(int(np.searchsorted(masks.stretched_grid.z_nodes, spatial.geometry.z_max_m)) - 1, 0), spatial.nz - 1)
+        else:
+            exit_col = min(int(round(spatial.geometry.channel_length_m / spatial.grid.dz_m)) - 1, spatial.nz - 1)
         pending = cells["pending_feed"].sum() + cells["pending_recycle"].sum() + cells["pending_return"].sum() + cells["pending_meta"].sum()
         return {
             "atoms_ground": n_g,
@@ -3879,12 +4115,12 @@ class WarpBackend:
             "true_atoms_metastable": n_m + float(cells["pending_meta"].sum()) - float(cells["debt_meta"].sum() + cells["debt_meta_super"].sum()),
             "macro_neutrals": count_g,
             "macro_metastables": count_m,
-            "channel_mean_density_per_m3": float(np.sum(density[channel] * spatial.cell_volume[channel])) / volume if volume > 0.0 else 0.0,
-            "channel_mean_metastable_density_per_m3": float(np.sum(cells["meta_density_per_m3"][channel] * spatial.cell_volume[channel])) / volume
+            "channel_mean_density_per_m3": float(np.sum(density[channel] * cell_vol[channel])) / volume if volume > 0.0 else 0.0,
+            "channel_mean_metastable_density_per_m3": float(np.sum(cells["meta_density_per_m3"][channel] * cell_vol[channel])) / volume
             if volume > 0.0 else 0.0,
             "density_max_per_m3": float(density.max()) if density.size else 0.0,
             "axis_density_anode_per_m3": float(axis[0]),
-            "axis_density_exit_per_m3": float(axis[min(int(round(spatial.geometry.channel_length_m / spatial.grid.dz_m)) - 1, spatial.nz - 1)]),
+            "axis_density_exit_per_m3": float(axis[exit_col]),
             "debt_ground_atoms": float(cells["debt_ground"].sum()),
             "debt_meta_atoms": float(cells["debt_meta"].sum() + cells["debt_meta_super"].sum()),
             "pending_atoms": float(pending),
@@ -4071,7 +4307,7 @@ class WarpBackend:
 
         # host bookkeeping: no device reads; the bounds are upper limits on the slots in use
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
-        self._e_predeposited = self.mixed_precision_active or (
+        self._e_predeposited = (self.mixed_precision_active and not self.stretched_active) or (
             self._super_bridge is not None and (use_step_graph or n_bound > 0)
         )
         if self.mcc is not None and n_bound:
@@ -4691,22 +4927,46 @@ class WarpBackend:
             # v2.3.0: Xe+ - Xe CEX / MEX on the pushed ions (velocities only: the frozen ion charge stays valid), before
             # this step's births join (as the CPU reference); RNG stream 3 of the seed table; n_g device-resident
             ion_mcc = self.ion_mcc
-            wp.launch(
-                warp_ion_mcc.ion_mcc_kernel, dim=padded_dim(i_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
-                inputs=[ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, self.slots, 1,
-                        self.seed_table, SEED_STREAMS, 3, self.step_counter,
-                        self.ion_probability, ion_mcc.nu_max, self.neutral_density_ctrl,
-                        self.ion_table, self.ion_table_points, ion_mcc.table.energy_step_ev, ion_mcc.table.energy_max_ev,
-                        self.ion.mass_kg, self.ion.mass_kg * config.macro_weight, ion_mcc.thermal_speed, ion_mcc.fast_speed_threshold,
-                        self.neutral_shape, self.plasma_cell, 1 if self.has_plume else 0,
-                        grid.dr_m, grid.dz_m, geometry.z_min_m, geometry.z_max_m, geometry.exit_radius_m, self.nr, self.nz, self.ion_march_limit,
-                        self.stats, STATS_ION_MCC,
-                        # v2.5.0 spatial neutrals: per-cell fields, fast-neutral staging, CEX sink
-                        spatial_flag, density_cell, *gas_moments,
-                        model.fast_flag if self.spatial_on else self.dummy_i32, *(model.fast_v if self.spatial_on else (self.dummy_f64,) * 3),
-                        model.sink_cex if self.spatial_on else self.dummy_i64, int(SINK_FIXED_POINT), i_dim if self.spatial_on else 0],
-                device=dev,
-            )
+            if self.stretched_active:
+                sm = self._stretched_mesh
+                sgrid = self.masks.stretched_grid
+                ion_march_step = 0.5 * min(float(sgrid.min_dr_m), float(sgrid.min_dz_m))
+                wp.launch(
+                    ion_mcc_stretched_kernel, dim=padded_dim(i_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
+                    inputs=[ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, self.slots, 1,
+                            self.seed_table, SEED_STREAMS, 3, self.step_counter,
+                            self.ion_probability, ion_mcc.nu_max, self.neutral_density_ctrl,
+                            self.ion_table, self.ion_table_points, ion_mcc.table.energy_step_ev, ion_mcc.table.energy_max_ev,
+                            self.ion.mass_kg, self.ion.mass_kg * config.macro_weight, ion_mcc.thermal_speed, ion_mcc.fast_speed_threshold,
+                            self.neutral_shape, self.plasma_cell, 1 if self.has_plume else 0,
+                            sm.r_nodes, sm.z_nodes,
+                            sm.r_kind, sm.r_strength, sm.r_anchor,
+                            sm.z_kind, sm.z_strength, sm.z_anchor,
+                            sm.r_max, sm.z_min, sm.z_max, geometry.z_max_m, geometry.exit_radius_m,
+                            ion_march_step, self.nr, self.nz, self.ion_march_limit,
+                            self.stats, STATS_ION_MCC,
+                            spatial_flag, density_cell, *gas_moments,
+                            model.fast_flag if self.spatial_on else self.dummy_i32, *(model.fast_v if self.spatial_on else (self.dummy_f64,) * 3),
+                            model.sink_cex if self.spatial_on else self.dummy_i64, int(SINK_FIXED_POINT), i_dim if self.spatial_on else 0],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    warp_ion_mcc.ion_mcc_kernel, dim=padded_dim(i_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
+                    inputs=[ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, self.slots, 1,
+                            self.seed_table, SEED_STREAMS, 3, self.step_counter,
+                            self.ion_probability, ion_mcc.nu_max, self.neutral_density_ctrl,
+                            self.ion_table, self.ion_table_points, ion_mcc.table.energy_step_ev, ion_mcc.table.energy_max_ev,
+                            self.ion.mass_kg, self.ion.mass_kg * config.macro_weight, ion_mcc.thermal_speed, ion_mcc.fast_speed_threshold,
+                            self.neutral_shape, self.plasma_cell, 1 if self.has_plume else 0,
+                            grid.dr_m, grid.dz_m, geometry.z_min_m, geometry.z_max_m, geometry.exit_radius_m, self.nr, self.nz, self.ion_march_limit,
+                            self.stats, STATS_ION_MCC,
+                            # v2.5.0 spatial neutrals: per-cell fields, fast-neutral staging, CEX sink
+                            spatial_flag, density_cell, *gas_moments,
+                            model.fast_flag if self.spatial_on else self.dummy_i32, *(model.fast_v if self.spatial_on else (self.dummy_f64,) * 3),
+                            model.sink_cex if self.spatial_on else self.dummy_i64, int(SINK_FIXED_POINT), i_dim if self.spatial_on else 0],
+                    device=dev,
+                )
             if self.spatial_on:
                 # the CEX fast neutrals join the neutral population at F x W each
                 model.launch_fast_hand_off(ions, self.slots, i_dim, config.neutrals_spatial.time_acceleration * config.macro_weight)   # type: ignore[union-attr]
@@ -4792,27 +5052,32 @@ class WarpBackend:
                     device=dev,
                 )
                 self._mark("mcc")
-                wp.utils.array_scan(self.ionize[:e_dim], self.offsets[:e_dim], inclusive=False)
-                wp.launch(
-                    spawn_stretched_kernel,
-                    dim=e_dim,
-                    inputs=[
-                        self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity, electrons.r, electrons.z,
-                        self.sec[0], self.sec[1], self.sec[2], self.ionv[0], self.ionv[1], self.ionv[2],
-                        electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, electrons.charge_state,
-                        ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, ions.charge_state,
-                        self.stats, STATS_OVERFLOW,
-                        sm.r_nodes, sm.z_nodes, sm.dr_cells, sm.dz_cells,
-                        sm.r_max, sm.z_min, sm.z_max,
-                        sm.r_kind, sm.r_strength, sm.r_anchor,
-                        sm.z_kind, sm.z_strength, sm.z_anchor,
-                        self.nr, self.nz, FIXED_POINT_SCALE,
-                        self.acc_i, 1 if accumulate else 0, self.d_ion,
-                        electrons.weight_mult, ions.weight_mult, 1 if self.weighted_particles else 0,
-                    ],
-                    device=dev,
-                )
-                wp.launch(spawn_commit_kernel, dim=1, inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity], device=dev)
+                if self.fast_atomic_append:
+                    from .warp_fast_append import launch_atomic_spawn
+
+                    launch_atomic_spawn(self, e_dim, accumulate=accumulate)
+                else:
+                    wp.utils.array_scan(self.ionize[:e_dim], self.offsets[:e_dim], inclusive=False)
+                    wp.launch(
+                        spawn_stretched_kernel,
+                        dim=e_dim,
+                        inputs=[
+                            self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity, electrons.r, electrons.z,
+                            self.sec[0], self.sec[1], self.sec[2], self.ionv[0], self.ionv[1], self.ionv[2],
+                            electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, electrons.charge_state,
+                            ions.r, ions.z, ions.vr, ions.vt, ions.vz, ions.alive_flags, ions.charge_state,
+                            self.stats, STATS_OVERFLOW,
+                            sm.r_nodes, sm.z_nodes, sm.dr_cells, sm.dz_cells,
+                            sm.r_max, sm.z_min, sm.z_max,
+                            sm.r_kind, sm.r_strength, sm.r_anchor,
+                            sm.z_kind, sm.z_strength, sm.z_anchor,
+                            self.nr, self.nz, FIXED_POINT_SCALE,
+                            self.acc_i, 1 if accumulate else 0, self.d_ion,
+                            electrons.weight_mult, ions.weight_mult, 1 if self.weighted_particles else 0,
+                        ],
+                        device=dev,
+                    )
+                    wp.launch(spawn_commit_kernel, dim=1, inputs=[self.ionize, self.offsets, self.slots, electrons.capacity, ions.capacity], device=dev)
             else:
                 wp.launch(
                     mcc_kernel, dim=padded_dim(e_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
@@ -4934,6 +5199,37 @@ class WarpBackend:
                         self.cut_cell_wall.d_bin_impacts,
                         self.sputter.d_eroded_vol_col,
                         self.sputter.d_sputter_impacts_col,
+                    ],
+                    device=dev,
+                )
+            elif self.stretched_active:
+                from .warp_see import sputter_wall_impacts_stretched_kernel
+
+                sm = self._stretched_mesh
+                has_q_sp = 1 if ions.charge_state is not None else 0
+                q_arr_sp = ions.charge_state if ions.charge_state is not None else self.sputter._dummy_i32
+                w_arr_sp = ions.weight_mult if ions.weight_mult is not None else self.sputter._dummy_f64
+                wp.launch(
+                    sputter_wall_impacts_stretched_kernel,
+                    dim=padded_dim(i_dim, PARTICLE_BLOCK),
+                    block_dim=PARTICLE_BLOCK,
+                    inputs=[
+                        ions.r, ions.z, ions.vr, ions.vt, ions.vz,
+                        self.see_hit_i, self.slots, 1,
+                        self.e_r, self.e_z, self.b_r, self.b_z,
+                        sm.r_nodes, sm.z_nodes, sm.dr_cells, sm.dz_cells,
+                        sm.r_max, sm.z_min, sm.z_max,
+                        sm.r_kind, sm.r_strength, sm.r_anchor,
+                        sm.z_kind, sm.z_strength, sm.z_anchor,
+                        self.nr, self.nz, self.plasma_cell,
+                        self.ion.charge_c, self.ion.mass_kg, config.macro_weight, dt * config.ion_subcycle,
+                        self.sputter.d_params, self.sputter.body_dielectric_radius_m,
+                        self.sputter.d_eroded_vol_col, self.sputter.d_sputter_impacts_col,
+                        i_dim, q_arr_sp, has_q_sp,
+                        w_arr_sp, 1 if (self.weighted_particles and ions.weight_mult is not None) else 0,
+                        self.phi, self.tsc_fold_map, (1 if self.ec_gather_active else 0),
+                        self.shape_order, self.pusher_mode_int,
+                        (0 if self.see_ion_induced else 1),
                     ],
                     device=dev,
                 )
@@ -5316,6 +5612,7 @@ class WarpBackend:
                         config.resampling,
                         device=self.device,
                         max_charge_state=max_q,
+                        stretched_mesh=self._stretched_mesh if self.stretched_active else None,
                     )
                     if n_out > sp.capacity:
                         sp = self._grow(sp, n_out)
