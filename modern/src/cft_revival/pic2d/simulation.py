@@ -273,6 +273,8 @@ class PIC2DConfig:
     sputtering: Any = None
     # Section B3: Opt-in anode RLC PPU filter + hollow-cathode keeper external circuit coupling.
     external_circuit: Any = None
+    # Tier 1.3: Opt-in async device-resident sync & decoupled neutral substeps (None or enabled=False leaves legacy untouched).
+    async_sync: Any = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -398,7 +400,8 @@ class PIC2DConfig:
           | ({} if not self.mixed_precision_active else {"mixed_precision": self.mixed_precision.to_dict()}) \
           | ({} if not self.local_ecdi_active else {"local_ecdi": self.local_ecdi.to_dict()}) \
           | ({} if not self.sputtering_active else {"sputtering": self.sputtering.to_dict()}) \
-          | ({} if not self.external_circuit_active else {"external_circuit": self.external_circuit.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.external_circuit_active else {"external_circuit": self.external_circuit.to_dict()}) \
+          | ({} if not self.async_sync_active else {"async_sync": self.async_sync.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -511,6 +514,12 @@ class PIC2DConfig:
 
         return self.external_circuit is not None and bool(self.external_circuit.enabled)
 
+    @property
+    def async_sync_active(self) -> bool:
+        """Tier 1.3: async device-resident sync & decoupled neutral substeps is enabled."""
+
+        return self.async_sync is not None and bool(self.async_sync.enabled)
+
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
 
@@ -537,6 +546,8 @@ class PIC2DConfig:
 
     @property
     def sync_steps(self) -> int:
+        if self.async_sync_active:
+            return int(self.async_sync.host_sync_steps)
         if self.device_sync_steps is not None:
             return self.device_sync_steps
         return gcd(self.series_interval_steps, self.runtime_stability_check_steps)

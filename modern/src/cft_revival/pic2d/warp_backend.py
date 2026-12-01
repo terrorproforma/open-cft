@@ -2273,6 +2273,18 @@ class WarpBackend:
         self._anode_mask_dev = i32(masks.anode_node)
         self._active_potentials = config.potentials
         self._current_anode_v = float(config.potentials.anode_v)
+        self._v_anode_dev = wp.array(np.array([self._current_anode_v], dtype=np.float64), dtype=wp.float64, device=dev)
+        self.async_sync = config.async_sync if getattr(config, "async_sync_active", False) else None
+        self.telemetry_ring: Any = None
+        self.last_telemetry_records: list[Any] = []
+        if self.async_sync is not None:
+            from .async_sync import DeviceTelemetryRingBuffer
+
+            self.telemetry_ring = DeviceTelemetryRingBuffer(
+                int(self.async_sync.ring_buffer_slots),
+                device=dev,
+                fail_closed_overflow=bool(self.async_sync.fail_closed_overflow),
+            )
         self._wall_radius_per_col = np.asarray(
             grid.r_m[np.minimum(masks.top_plasma_cell + 1, self.nr)], dtype=np.float64
         )
@@ -2746,6 +2758,7 @@ class WarpBackend:
         self._current_anode_v = v_val
         self._active_potentials = BoundaryPotentials(anode_v=v_val, exit_v=self.config.potentials.exit_v)
         dev = self.device
+        wp.copy(self._v_anode_dev, wp.array(np.array([v_val], dtype=np.float64), dtype=wp.float64, device=dev))
         if self.prod_ecsim is not None:
             update_boundary_potential_device(self.prod_ecsim.d_boundary, self._anode_mask_dev, v_val, dev)
         elif self.gpu_poisson is not None:
@@ -2949,6 +2962,8 @@ class WarpBackend:
             self.multispecies.upload_seeds(mi_seeds)
         self.step_counter.zero_()
         self._push_inject_ctrl()
+        if self.telemetry_ring is not None:
+            self.telemetry_ring.reset_interval(base_step=base)
 
     def export_state(self) -> SimulationState:
         self.flush()
@@ -3106,11 +3121,16 @@ class WarpBackend:
             self.local_ecdi is not None
             and (step_index % self.local_ecdi.config.update_interval_steps == 0)
         )
+        record_telemetry = (
+            self.telemetry_ring is not None
+            and (neutral_step or (self.steps_since_sync + 1 >= self.sync_interval))
+        )
         if use_step_graph:
-            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e, update_precond, ecdi_step)
+            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e, update_precond, ecdi_step, record_telemetry)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
-                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=True, ecdi_step=ecdi_step)
+                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=True, ecdi_step=ecdi_step,
+                              record_telemetry=record_telemetry)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
         if self.prod_ecsim is not None and use_step_graph and self.steps_since_sync + 1 >= self.sync_interval:
@@ -3148,18 +3168,22 @@ class WarpBackend:
 
     def _step_graph_launch(self, ion_step: bool, redo_ions: bool, accumulate: bool, moments: bool, coulomb_step: bool = False,
                            neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True, update_precond: bool = True,
-                           ecdi_step: bool = False) -> None:
+                           ecdi_step: bool = False, record_telemetry: bool = False) -> None:
         """Replay (capturing on first use) the CUDA graph of this step variant for the current particle arrays."""
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, ecdi_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, ecdi_step, record_telemetry, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
                 import sys
 
                 wp.load_module(module=sys.modules[__name__], device=self.device)   # no module loads inside a capture
+                if self.telemetry_ring is not None:
+                    from . import async_sync
+
+                    wp.load_module(module=async_sync, device=self.device)
                 if self.ion_mcc is not None:
                     wp.load_module(module=warp_ion_mcc, device=self.device)
                 if self.see_active or self.sputter is not None:
@@ -3213,7 +3237,7 @@ class WarpBackend:
                 with wp.ScopedCapture(device=self.device) as capture:
                     self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=True, coulomb_step=coulomb_step,
                                       neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=update_precond,
-                                      ecdi_step=ecdi_step)
+                                      ecdi_step=ecdi_step, record_telemetry=record_telemetry)
             finally:
                 self.profile = profile
             graph = capture.graph
@@ -3225,7 +3249,7 @@ class WarpBackend:
 
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
                      coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True,
-                     update_precond: bool = True, ecdi_step: bool = False) -> None:
+                     update_precond: bool = True, ecdi_step: bool = False, record_telemetry: bool = False) -> None:
         """Issue every device operation of one step.
 
         With ``fixed_shape`` the launch dimensions are the array capacities and nothing
@@ -3686,6 +3710,28 @@ class WarpBackend:
             # (as the CPU reference), seed column 5 of the seed table
             model.launch_substep(self.seed_table, self.step_counter, accumulate, self.plasma_cell)
             self._mark("neutrals")
+        if record_telemetry and self.telemetry_ring is not None:
+            from .warp_neutrals import NSTATS_OVERFLOW, SLOT_SUBSTEPS
+
+            self.telemetry_ring.launch_record(
+                step_counter=self.step_counter,
+                slots=self.slots,
+                stats=self.stats,
+                v_anode_dev=self._v_anode_dev,
+                idx_e_anode=STATS_E_WCOUNTS,
+                idx_i_anode=STATS_I_WCOUNTS,
+                idx_e_wall=STATS_E_WCOUNTS + 2,
+                idx_i_wall=STATS_I_WCOUNTS + 2,
+                idx_overflow=STATS_OVERFLOW,
+                idx_invalid=STATS_INVALID,
+                idx_peak_density=STATS_PEAK_DENSITY_RESOLVED,
+                idx_max_speed2=STATS_MAX_SPEED2,
+                charge_per_macro=ELEMENTARY_CHARGE_C * config.macro_weight,
+                dt_s=config.dt_s,
+                neutral_stats=self.neutral_model.nstats if self.spatial_on else None,
+                idx_neutral_substeps=SLOT_SUBSTEPS,
+                idx_neutral_overflow=NSTATS_OVERFLOW,
+            )
         if sort_step and self._fast_append is not None:
             from .warp_fast_append import launch_sort_species_by_cell
 
@@ -3709,6 +3755,11 @@ class WarpBackend:
             slots = self.slots.numpy()
             self._record_d2h_bytes(STATS_SIZE * 8 + 2 * 4)
             self.sync_count += 2
+            if self.telemetry_ring is not None:
+                prev_bytes = self.telemetry_ring.d2h_bytes
+                self.last_telemetry_records = self.telemetry_ring.drain_to_records()
+                self._record_d2h_bytes(self.telemetry_ring.d2h_bytes - prev_bytes)
+                self.sync_count += 1
             if self.device_direct is not None and self.steps_since_sync >= self.sync_interval:
                 self.device_direct.verify()
                 self._record_d2h_bytes(8 * 8)

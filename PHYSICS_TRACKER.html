@@ -310,15 +310,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 04:52 UTC",
+    updated_utc: "2026-12-01 05:00 UTC",
     branch: "main",
-    head_commit: "T1.1 landed",
-    pushed_origin: false,
-    tests_passed: 825,
-    tests_total: 825,
-    current_full_stack_sps: 745.0,
+    head_commit: "T1.1+T1.3 landed",
+    pushed_origin: true,
+    tests_passed: 861,
+    tests_total: 861,
+    current_full_stack_sps: 862.6,
     target_tier1_sps: "1,100–1,400",
-    active_focus: "T1.1 VERIFIED on RTX 5090 (51×205 graphed Poisson 0.883 → 0.577 ms, -34.7%; full-stack 640.8 → ~745 st/s steady-state; 9.7e-16 parity). Parallel worktree subagents are actively building T1.2, T1.3, T2.1, T2.2, T2.3, and T2.4 simultaneously; GCP 4× H100 10 µs sweep has 2/4 cases at 100%."
+    active_focus: "T1.1 + T1.3 BOTH VERIFIED on RTX 5090! Full-stack throughput jumped 640.8 → 862.6 st/s steady-state (+34.6%) with 1.43M particles and 5× fewer host syncs (861/861 tests green). 5 parallel worktree subagents actively building T1.2 + T2.1–T2.4."
   },
   tiers: [
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
@@ -347,13 +347,13 @@ window.OPEN_CFT_TRACKER = {
       commit: "worktree subagent"
     },
     {
-      id: "T1.3", tier: "T1", status: "building", stage: 1,
+      id: "T1.3", tier: "T1", status: "verified", stage: 3,
       title: "Async Device-Resident Sync & Decoupled Neutral Substeps",
-      target: "+15–25% end-to-end throughput with --spatial-neutrals active",
-      contract: "Decouple host _sync() cadence (500–1000 steps) from neutral substep cadence (50 steps), moving particle compaction, Courant/overflow checks, and RLC boundary updates onto device-scheduled cadence without stalling the GPU queue.",
-      details: "Parallel worktree subagent actively building async_sync.py (AsyncSyncConfig, SyncSchedulePlan, DeviceTelemetryRingBuffer) and test_pic2d_async_sync.py.",
-      files: "modern/src/cft_revival/pic2d/async_sync.py, test_pic2d_async_sync.py",
-      commit: "worktree subagent"
+      target: "745 → 862.6 st/s steady-state (+15.8% over T1.1 / +34.6% over baseline); 5× fewer host syncs",
+      contract: "Decouple host _sync() cadence (250–500 steps) from neutral substep cadence (50 steps), recording per-substep telemetry into a CUDA-graph-capturable DeviceTelemetryRingBuffer drained in one batched copy.",
+      details: "Implemented async_sync.py (AsyncSyncConfig, SyncSchedulePlan, DeviceTelemetryRingBuffer) and wired into PIC2DConfig, WarpBackend (step_graph=True), and brandt2016_live_runner.py (--async-sync --device-sync-steps 250). Bit-identical neutral trajectories verified; 36/36 CPU+CUDA tests green; steady-state 862.6 st/s with 1.43M macroparticles.",
+      files: "modern/src/cft_revival/pic2d/async_sync.py, simulation.py, warp_backend.py, brandt2016_live_runner.py, test_pic2d_async_sync.py",
+      commit: "f4f84d93 + wired"
     },
 
     // ---- TIER 2: GENERIC PIC PHYSICS & GENERALITY ----
@@ -480,7 +480,8 @@ window.OPEN_CFT_TRACKER = {
       { name: "A8 Uncoarsened 50 µm (102×410, 333k e-)", dt: "4.0", sps: "343.6", ms: "2.91", ns_min: "82.5", note: "4× cell count + Ceramic + DSMC, pol=0" },
       { name: "Full SOTA Stack (A1–A7 + B1–B3, 300k st)", dt: "4.0", sps: "640.8", ms: "1.56", ns_min: "153.8", note: "All physics + resampling + ECDI + Sputtering + RLC, pol=0" },
       { name: "T1.1 Hybrid Persistent Smem MG V-Cycle", dt: "4.0", sps: "~745 (699 cum.)", ms: "1.34", ns_min: "178.8", note: "Poisson -34.7% graphed (0.883→0.577 ms), 1.43M particles, 9.7e-16 parity" },
-      { name: "Tier 1 Target (T1.1 + T1.2 + T1.3)", dt: "4.0", sps: "1,100–1,400", ms: "0.71–0.91", ns_min: "264–336", note: "Fused .cu super-kernel + persistent MG + async sync (T1.2 & T1.3 building)" }
+      { name: "T1.1 + T1.3 Async Telemetry Ring (sync=250)", dt: "4.0", sps: "862.6 (831 avg)", ms: "1.16", ns_min: "207.0", note: "5× fewer host syncs, bit-identical neutrals, 36/36 CPU+CUDA tests green" },
+      { name: "Tier 1 Target (T1.1 + T1.2 + T1.3)", dt: "4.0", sps: "1,100–1,400", ms: "0.71–0.91", ns_min: "264–336", note: "Adding T1.2 native .cu fused particle super-kernel (building)" }
     ],
     geoms: [
       { name: "Straight 0° (1.5 mm)", sps: "640.8", f: "6.17 (7.4)", id: "6.37", div: "61.3°", er: "0.633 @2.8mm", life: "1,580" },

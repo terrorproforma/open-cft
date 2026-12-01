@@ -575,6 +575,8 @@ def main() -> None:
     parser.add_argument("--rlc-c-uf", type=float, default=0.1, help="External circuit shunt capacitance C in uF")
     parser.add_argument("--keeper-v", type=float, default=0.0, help="Hollow cathode keeper voltage offset V_k0 in V")
     parser.add_argument("--keeper-r", type=float, default=0.0, help="Hollow cathode keeper impedance R_k in ohms")
+    parser.add_argument("--async-sync", action="store_true", help="Enable Tier 1.3 async device-resident telemetry ring & decoupled neutral substeps")
+    parser.add_argument("--device-sync-steps", type=int, default=0, help="Override host device_sync_steps cadence (0 = auto; with --async-sync defaults to 250)")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -800,6 +802,26 @@ def main() -> None:
 
     masks = build_mesh_masks(grid, dielectric=diel_cfg)
 
+    async_sync_cfg = None
+    sync_steps_val = (
+        int(args.device_sync_steps)
+        if int(args.device_sync_steps) > 0
+        else (
+            250
+            if args.async_sync
+            else (50 if (args.spatial_neutrals and args.dt_ps > 2.0) else (100 if args.spatial_neutrals else 500))
+        )
+    )
+    if args.async_sync:
+        from cft_revival.pic2d.async_sync import AsyncSyncConfig
+
+        async_sync_cfg = AsyncSyncConfig(
+            enabled=True,
+            host_sync_steps=sync_steps_val,
+            neutral_substep_steps=(50 if args.spatial_neutrals else sync_steps_val),
+            ring_buffer_slots=max(32, 2 * (sync_steps_val // 50 + 2)),
+        )
+
     cfg = PIC2DConfig(
         grid=grid,
         potentials=BoundaryPotentials(anode_v=anode_v, exit_v=0.0),
@@ -836,6 +858,7 @@ def main() -> None:
         local_ecdi=local_ecdi_cfg,
         sputtering=sputter_cfg,
         external_circuit=ext_ckt_cfg,
+        async_sync=async_sync_cfg,
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=0.55,
@@ -846,7 +869,7 @@ def main() -> None:
         ),
         series_interval_steps=2000,
         runtime_stability_check_steps=2000,
-        device_sync_steps=(50 if (args.spatial_neutrals and args.dt_ps > 2.0) else (100 if args.spatial_neutrals else 500)),
+        device_sync_steps=sync_steps_val,
         ion_subcycle=10,
         moment_sample_interval=5,
     )

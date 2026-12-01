@@ -692,3 +692,59 @@ class TestDecoupledNeutralSubstepEquivalence:
             report.decoupled_final_density,
             init_state.density_per_m3.reshape(spatial.nr, spatial.nz),
         )
+
+
+def test_cuda_warp_backend_async_sync_step_graph_telemetry_ring() -> None:
+    """Tier 1.3 end-to-end CUDA test: WarpBackend with AsyncSyncConfig captures in step_graph and drains ring."""
+
+    from cft_revival.pic2d.fields import uniform_field_map
+    from cft_revival.pic2d.models import (
+        BoundaryPotentials,
+        ChannelGeometry,
+        Grid2D,
+        PoissonConfig2D,
+        StabilityLimits,
+    )
+    from cft_revival.pic2d.simulation import PIC2DConfig, SeedPlasmaConfig, Simulation
+    from cft_revival.pic2d.warp_backend import device_available, warp_available
+
+    if not (warp_available() and device_available("cuda:0")):
+        pytest.skip("CUDA device unavailable")
+
+    geom = ChannelGeometry(bore_radius_m=2.0e-3, z_min_m=0.0, z_max_m=8.0e-3, cone_start_z_m=8.0e-3, exit_radius_m=2.0e-3)
+    grid = Grid2D(geom, radial_cells=8, axial_cells=16)
+    cfg = PIC2DConfig(
+        grid=grid,
+        potentials=BoundaryPotentials(100.0, 0.0),
+        dt_s=1.0e-12,
+        macro_weight=5.0e6,
+        poisson=PoissonConfig2D(method="device-direct", relative_tolerance=1.0e-8, max_iterations=1000),
+        limits=StabilityLimits(
+            max_omega_pe_dt=0.5,
+            max_omega_ce_dt=2.0,
+            max_cell_debye_ratio=20.0,
+            max_particle_courant=1.0,
+            max_collision_probability=0.5,
+        ),
+        seed_plasma=SeedPlasmaConfig(density_per_m3=1.0e16, electron_temperature_ev=2.0, ion_temperature_ev=0.1),
+        async_sync=AsyncSyncConfig(enabled=True, host_sync_steps=20, neutral_substep_steps=5, ring_buffer_slots=16),
+        series_interval_steps=20,
+        runtime_stability_check_steps=20,
+        device_sync_steps=20,
+        ion_subcycle=5,
+        seed=123,
+    )
+    field = uniform_field_map(grid, b_z_t=0.05)
+    sim = Simulation(cfg, field, backend="warp", device="cuda:0", step_graph=True)
+    st = sim.run(40)
+    assert st.step == 40
+    backend = sim.backend
+    assert backend.telemetry_ring is not None
+    assert len(backend.last_telemetry_records) >= 1
+    rec = backend.last_telemetry_records[-1]
+    assert rec.step == 40
+    assert rec.v_anode_v == pytest.approx(100.0)
+    assert rec.overflow_flag == 0.0
+    assert rec.invalid_flag == 0.0
+    assert backend.step_graph_active is True
+
