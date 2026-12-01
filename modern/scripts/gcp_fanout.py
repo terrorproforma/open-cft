@@ -555,7 +555,7 @@ def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
         "modern/data",
     ]
     if include_tests:
-        include_paths.append("modern/tests")
+        include_paths.extend(["modern/tests", "modern/visualization", "modern/experiments"])
     exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints", "results"}
 
     with tempfile.TemporaryDirectory() as tmpdir:
