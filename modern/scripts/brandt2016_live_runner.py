@@ -16,11 +16,15 @@ import os
 import shutil
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import warp as wp
+try:
+    import warp as wp
+except (ImportError, RuntimeError):  # pragma: no cover - optional in CPU-only environments
+    wp = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODERN = REPO_ROOT / "modern"
@@ -84,9 +88,27 @@ BRANDT_FEED_A = 1.1e17 * ELEMENTARY_CHARGE_C
 ANODE_V = 400.0
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None for strict JSON output."""
+    if isinstance(obj, float):
+        return obj if np.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if np.isfinite(val) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return _json_safe(obj.tolist())
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    tmp.write_text(json.dumps(_json_safe(payload), separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -139,6 +161,10 @@ def _save_checkpoint(ckpt_dir: Path, state: SimulationState, b1_b3: dict[str, An
             payload["sputter_start_time_s"] = np.float64(b1_b3["sputter_start_time_s"])
         if "external_circuit_state" in b1_b3:
             payload["external_circuit_json"] = np.array(json.dumps(b1_b3["external_circuit_state"]))
+        if "cathode_plume_state" in b1_b3:
+            payload["cathode_plume_json"] = np.array(json.dumps(_json_safe(b1_b3["cathode_plume_state"])))
+        if "wall_surface_state" in b1_b3:
+            payload["wall_surface_json"] = np.array(json.dumps(_json_safe(b1_b3["wall_surface_state"])))
     if state.neutral_particles is not None:
         ns = state.neutral_particles
         np_p = ns.particles
@@ -213,6 +239,10 @@ def _load_latest_checkpoint(ckpt_dir: Path) -> tuple[SimulationState, Path, dict
         b1_b3["sputter_start_time_s"] = float(d["sputter_start_time_s"].item())
     if "external_circuit_json" in d:
         b1_b3["external_circuit_state"] = json.loads(str(d["external_circuit_json"].item()))
+    if "cathode_plume_json" in d:
+        b1_b3["cathode_plume_state"] = json.loads(str(d["cathode_plume_json"].item()))
+    if "wall_surface_json" in d:
+        b1_b3["wall_surface_state"] = json.loads(str(d["wall_surface_json"].item()))
     return st, latest, b1_b3
 
 
@@ -527,7 +557,68 @@ def _compute_snapshot_and_metrics(
     return snapshot, telemetry_row
 
 
-def main() -> None:
+def _attach_t3_diagnostics(
+    sim: Simulation,
+    row: dict[str, Any],
+    snap: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach Tier 3.1/3.2/3.5/3.6/3.7 live diagnostics to telemetry row, snapshot, and status extras."""
+    status_extra: dict[str, Any] = {}
+    cp_tel = sim.cathode_plume_telemetry()
+    if cp_tel is not None:
+        cp_safe = _json_safe(cp_tel)
+        row["V_coupling_V"] = round(float(cp_tel["V_coupling_V"]), 3)
+        row["V_plume_exit_V"] = round(float(cp_tel["V_plume_exit_V"]), 3)
+        row["R_plume_ohm"] = round(float(cp_tel["R_plume_ohm"]), 3)
+        row["I_cathode_ma"] = round(float(cp_tel["I_cathode_A"]) * 1e3, 3)
+        row["breathing_phase_lag_deg"] = round(float(cp_tel["breathing_phase_lag_deg"]), 2)
+        snap["cathode_plume"] = _json_safe(sim.cathode_plume_summary())
+        status_extra["cathode_plume"] = cp_safe
+
+    ws_tel = sim.wall_surface_telemetry()
+    if ws_tel is not None:
+        ws_safe = _json_safe(ws_tel)
+        row["wall_material"] = str(ws_tel["material"])
+        row["gross_erosion_mm_khr"] = round(float(ws_tel["gross_erosion_mm_khr"]), 4)
+        row["net_erosion_mm_khr"] = round(float(ws_tel["net_erosion_mm_khr"]), 4)
+        row["redeposition_fraction"] = round(float(ws_tel["redeposition_fraction"]), 4)
+        row["T_wall_max_K"] = round(float(ws_tel["T_wall_max_K"]), 2)
+        row["T_wall_mean_K"] = round(float(ws_tel["T_wall_mean_K"]), 2)
+        row["f_see_mean"] = round(float(ws_tel["f_see_mean"]), 4)
+        row["alpha_E_mean"] = round(float(ws_tel["alpha_E_mean"]), 4)
+        row["net_lifetime_hr"] = (
+            round(float(ws_tel["net_lifetime_hr"]), 1)
+            if np.isfinite(ws_tel["net_lifetime_hr"])
+            else None
+        )
+        snap["wall_surface"] = _json_safe(sim.wall_surface_summary())
+        status_extra["wall_surface"] = ws_safe
+
+    dsmc_sum = sim.cuda_dsmc_summary()
+    if dsmc_sum is not None:
+        row["cuda_dsmc_active"] = bool(dsmc_sum["active"])
+        row["cuda_dsmc_collisions"] = int(dsmc_sum["collisions"])
+        snap["cuda_dsmc"] = dsmc_sum
+        status_extra["cuda_dsmc"] = dsmc_sum
+
+    particle_fp32 = bool(getattr(sim.config, "particle_fp32", False))
+    cut_cell_wall_gpu = bool(getattr(sim.config, "cut_cell_wall_gpu", False))
+    if particle_fp32 or cut_cell_wall_gpu:
+        t3_flags = {
+            "particle_fp32": particle_fp32,
+            "cut_cell_wall_gpu": cut_cell_wall_gpu,
+        }
+        if particle_fp32:
+            row["particle_fp32"] = True
+        if cut_cell_wall_gpu:
+            row["cut_cell_wall_gpu"] = True
+        snap["t3_runtime_flags"] = t3_flags
+        status_extra["t3_runtime_flags"] = t3_flags
+
+    return status_extra
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Resumable Brandt 2016 1 us GPU multi-species PIC runner")
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--target-us", type=float, default=1.0)
@@ -560,6 +651,7 @@ def main() -> None:
     parser.add_argument("--particle-sort-interval", type=int, default=0, help="GPU cell-sort interval (Impact #1; 0=off)")
     parser.add_argument("--cuda-smem-deposit", action="store_true", help="Enable native .cu warp-aggregated / shared-memory int64 depositor")
     parser.add_argument("--dsmc-nn", action="store_true", help="Enable 2D GPU DSMC VHS neutral-neutral elastic collisions")
+    parser.add_argument("--cuda-dsmc", action="store_true", help="Enable Tier 3.2 native .cu 2D DSMC VHS neutral-neutral collision driver")
     parser.add_argument("--enforce-scl-see", action="store_true", help="Enable coarse-grid retarding-sheath Hobbs-Wesson SCL SEE clamping")
     parser.add_argument("--see-material", choices=("auto", "BN", "Al2O3"), default="auto", help="Dielectric wall SEE material (auto = preset default)")
     parser.add_argument("--local-ecdi", action="store_true", help="Enable Section B1 self-consistent local ECDI alpha(r, z, t) closure")
@@ -582,6 +674,10 @@ def main() -> None:
     parser.add_argument("--stretched-mesh", action="store_true", help="Enable Tier 2.2 non-uniform sheath-refined stretched mesh")
     parser.add_argument("--stretch-r-beta", type=float, default=2.5, help="Radial wall-clustering stretch strength beta for --stretched-mesh")
     parser.add_argument("--darwin-em", action="store_true", help="Enable Tier 2.3 self-consistent 2D3V Darwin magneto-inductive EM solver")
+    parser.add_argument("--cathode-plume", action="store_true", help="Enable Tier 3.6 self-consistent external hollow-cathode plume bridge coupler")
+    parser.add_argument("--wall-surface", action="store_true", help="Enable Tier 3.7 coupled ceramic wall thermal, roughness, SEE, and redeposition evolution")
+    parser.add_argument("--particle-fp32", action="store_true", help="Enable Tier 3.1/3.5 FP32 particle storage for bandwidth-optimized GPU stepping")
+    parser.add_argument("--cut-cell-wall-gpu", action="store_true", help="Enable Tier 3.1/3.5 GPU cut-cell embedded-boundary wall kernels")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -589,7 +685,14 @@ def main() -> None:
     parser.add_argument("--case-label", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--exit-on-complete", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if wp is None:
+        raise RuntimeError("NVIDIA Warp is required to execute brandt2016_live_runner.py")
 
     run_dir: Path = args.run_dir
     ckpt_dir = run_dir / "checkpoints"
@@ -849,6 +952,24 @@ def main() -> None:
         from cft_revival.pic2d.darwin_em import DarwinEMConfig
 
         darwin_em_cfg = DarwinEMConfig(enabled=True)
+    cathode_plume_cfg = None
+    if args.cathode_plume:
+        from cft_revival.pic2d.cathode_plume import CathodePlumeConfig
+
+        cathode_plume_cfg = CathodePlumeConfig.from_cathode_and_geometry(
+            cathode_cfg,
+            geom,
+            v_keeper_v=(float(args.keeper_v) if float(args.keeper_v) > 0.0 else 10.0),
+        )
+    wall_surface_cfg = None
+    if args.wall_surface:
+        from cft_revival.pic2d.wall_surface_evolution import WallSurfaceConfig
+
+        ws_mat = see_mat if args.sputter_material == "auto" else args.sputter_material
+        wall_surface_cfg = WallSurfaceConfig(
+            material=ws_mat,
+            wall_thickness_m=float(args.wall_thickness_mm) * 1.0e-3,
+        )
 
     cfg = PIC2DConfig(
         grid=grid,
@@ -891,6 +1012,11 @@ def main() -> None:
         cut_cell=cut_cell_cfg,
         stretched_mesh=stretched_cfg,
         darwin_em=darwin_em_cfg,
+        cathode_plume=cathode_plume_cfg,
+        wall_surface=wall_surface_cfg,
+        use_cuda_dsmc=bool(args.cuda_dsmc),
+        particle_fp32=bool(args.particle_fp32),
+        cut_cell_wall_gpu=bool(args.cut_cell_wall_gpu),
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=0.55,
@@ -1174,11 +1300,12 @@ def main() -> None:
                 d_tel = sim.darwin_coupler.telemetry_dict(sim.last_darwin_result)
                 row.update(d_tel)
                 snap["darwin_em"] = d_tel
+            t3_status_extra = _attach_t3_diagnostics(sim, row, snap)
             prev_cum = dict(st.cumulative)
             prev_time_s = float(st.time_s)
 
             with telem_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+                f.write(json.dumps(_json_safe(row), separators=(",", ":")) + "\n")
             _atomic_write_json(latest_snap_path, snap)
 
             if st.step - last_frame_step >= args.frame_every or st.step <= args.batch_steps:
@@ -1193,7 +1320,7 @@ def main() -> None:
 
             rem_steps = max(0, target_steps - st.step)
             eta_s = rem_steps / max(ema_sps, 1e-6)
-            _atomic_write_json(status_path, {
+            status_payload: dict[str, Any] = {
                 "state": "running",
                 "gpu": gpu_name,
                 "step": st.step,
@@ -1210,7 +1337,9 @@ def main() -> None:
                 "frames": _list_frames(),
                 "message": f"Running live on {gpu_name} · {ema_sps:.0f} steps/s ({ms_step:.2f} ms/step)",
                 "updated_at": time.time(),
-            })
+            }
+            status_payload.update(t3_status_extra)
+            _atomic_write_json(status_path, status_payload)
             _sync_to_gcs(include_ckpt=batch_cp)
             print(
                 f"step={st.step:7d}/{target_steps} ({row['time_ns']:6.1f} ns) | "

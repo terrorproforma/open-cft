@@ -21,9 +21,14 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import inspect
 from math import gcd, isfinite, pi, sqrt
 import time
-from typing import Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
+
+if TYPE_CHECKING:
+    from .cathode_plume import CathodePlumeConfig
+    from .wall_surface_evolution import WallSurfaceConfig
 
 import numpy as np
 
@@ -283,6 +288,16 @@ class PIC2DConfig:
     stretched_mesh: Any = None
     # Tier 2.3: Opt-in self-consistent 2D3V Darwin magneto-inductive electromagnetic solver.
     darwin_em: Any = None
+    # Tier 3.6: Opt-in self-consistent external hollow-cathode plume & near-exit potential coupler.
+    cathode_plume: CathodePlumeConfig | None = None
+    # Tier 3.7: Opt-in coupled ceramic-channel wall thermal, roughness, SEE, and sputter-redeposition evolution.
+    wall_surface: WallSurfaceConfig | None = None
+    # Tier 3.2: Opt-in native .cu 2D DSMC VHS neutral-neutral collision accelerator on CUDA.
+    use_cuda_dsmc: bool = False
+    # Tier 3.1/3.5: Opt-in FP32 particle storage for bandwidth-optimized GPU stepping.
+    particle_fp32: bool = False
+    # Tier 3.1/3.5: Opt-in GPU cut-cell embedded-boundary wall reflection/absorption kernels.
+    cut_cell_wall_gpu: bool = False
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -349,6 +364,19 @@ class PIC2DConfig:
 
             if not isinstance(self.external_circuit, ExternalCircuitConfig):
                 raise PIC2DValidationError("external_circuit must be an ExternalCircuitConfig")
+        if self.cathode_plume is not None:
+            from .cathode_plume import CathodePlumeConfig
+
+            if not isinstance(self.cathode_plume, CathodePlumeConfig):
+                raise PIC2DValidationError("cathode_plume must be a CathodePlumeConfig")
+        if self.wall_surface is not None:
+            from .wall_surface_evolution import WallSurfaceConfig
+
+            if not isinstance(self.wall_surface, WallSurfaceConfig):
+                raise PIC2DValidationError("wall_surface must be a WallSurfaceConfig")
+        for flag_name in ("use_cuda_dsmc", "particle_fp32", "cut_cell_wall_gpu"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise PIC2DValidationError(f"{flag_name} must be a bool")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -413,7 +441,12 @@ class PIC2DConfig:
           | ({} if not self.super_particle_active else {"super_particle": self.super_particle.to_dict()}) \
           | ({} if not self.cut_cell_active else {"cut_cell": self.cut_cell.to_dict()}) \
           | ({} if not self.stretched_mesh_active else {"stretched_mesh": self.stretched_mesh.to_dict()}) \
-          | ({} if not self.darwin_em_active else {"darwin_em": self.darwin_em.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.darwin_em_active else {"darwin_em": self.darwin_em.to_dict()}) \
+          | ({} if not self.cathode_plume_active else {"cathode_plume": self.cathode_plume.to_dict()}) \
+          | ({} if not self.wall_surface_active else {"wall_surface": self.wall_surface.to_dict()}) \
+          | ({} if not self.use_cuda_dsmc else {"use_cuda_dsmc": True}) \
+          | ({} if not self.particle_fp32 else {"particle_fp32": True}) \
+          | ({} if not self.cut_cell_wall_gpu else {"cut_cell_wall_gpu": True})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -555,6 +588,18 @@ class PIC2DConfig:
         """Tier 2.3: self-consistent 2D3V Darwin magneto-inductive solver is enabled."""
 
         return self.darwin_em is not None and bool(self.darwin_em.enabled)
+
+    @property
+    def cathode_plume_active(self) -> bool:
+        """Tier 3.6: self-consistent external hollow-cathode plume bridge coupler is enabled."""
+
+        return self.cathode_plume is not None and bool(self.cathode_plume.enabled)
+
+    @property
+    def wall_surface_active(self) -> bool:
+        """Tier 3.7: coupled ceramic wall thermal, roughness, SEE, and redeposition evolution is enabled."""
+
+        return self.wall_surface is not None
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -2250,6 +2295,10 @@ class SeriesRecord:
     see: dict[str, Any] | None = None
     # v2.4.0: Coulomb interval sample (operator on only): mean nu_ee / nu_ei / nu_ii, mean s, ln Lambda, nu_ee / nu_en
     coulomb: dict[str, Any] | None = None
+    # Tier 3.6: external hollow-cathode plume bridge coupler telemetry (active only when config.cathode_plume is enabled)
+    cathode_plume_telemetry: dict[str, Any] | None = None
+    # Tier 3.7: coupled ceramic wall thermal/roughness/SEE/redeposition telemetry (active only when config.wall_surface is set)
+    wall_surface_telemetry: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2265,7 +2314,9 @@ class SeriesRecord:
           | ({} if self.plume is None else {"plume": dict(self.plume)}) \
           | ({} if self.peak_omega_pe_dt_raw is None else {"peak_omega_pe_dt_raw": self.peak_omega_pe_dt_raw}) \
           | ({} if self.see is None else {"see": dict(self.see)}) \
-          | ({} if self.coulomb is None else {"coulomb": dict(self.coulomb)})
+          | ({} if self.coulomb is None else {"coulomb": dict(self.coulomb)}) \
+          | ({} if self.cathode_plume_telemetry is None else {"cathode_plume_telemetry": dict(self.cathode_plume_telemetry)}) \
+          | ({} if self.wall_surface_telemetry is None else {"wall_surface_telemetry": dict(self.wall_surface_telemetry)})
 
 
 # v2.0.2 plume-boundary gate: trailing window of ACCUMULATED steps over which the far-field charge statistic is
@@ -2789,18 +2840,28 @@ class Simulation:
             )
         )
         self.backend_name = backend
+        self.particle_fp32 = bool(getattr(config, "particle_fp32", False))
+        self.cut_cell_wall_gpu = bool(getattr(config, "cut_cell_wall_gpu", False))
         if backend == "cpu":
             self.backend: Any = CPUBackend(config, self.masks, field, cross_sections)
         else:
             from .warp_backend import WarpBackend
 
+            wb_kwargs: dict[str, Any] = {
+                "device": ("cpu" if backend == "warp-cpu" else device),
+                "step_graph": step_graph,
+                "fast_atomic_append": fast_atomic_append,
+                "particle_sort_interval": particle_sort_interval,
+                "use_cuda_smem_deposit": use_cuda_smem_deposit,
+            }
+            wb_params = inspect.signature(WarpBackend.__init__).parameters
+            if "particle_fp32" in wb_params:
+                wb_kwargs["particle_fp32"] = self.particle_fp32
+            if "cut_cell_wall_gpu" in wb_params:
+                wb_kwargs["cut_cell_wall_gpu"] = self.cut_cell_wall_gpu
             self.backend = WarpBackend(
                 config, self.masks, field, cross_sections,
-                device=("cpu" if backend == "warp-cpu" else device),
-                step_graph=step_graph,
-                fast_atomic_append=fast_atomic_append,
-                particle_sort_interval=particle_sort_interval,
-                use_cuda_smem_deposit=use_cuda_smem_deposit,
+                **wb_kwargs,
             )
         self.backend.load_state(seed_plasma_state(config, self.masks))
         self.darwin_coupler: Any = None
@@ -2809,6 +2870,95 @@ class Simulation:
             from .em_3d_bridge import DarwinEMCoupler
 
             self.darwin_coupler = DarwinEMCoupler.from_simulation(self, config=config.darwin_em)
+        # Tier 3.6: self-consistent external hollow-cathode plume bridge coupler
+        self.cathode_plume_coupler: Any = None
+        self.last_cathode_plume_result: Any = None
+        if config.cathode_plume_active:
+            from .cathode_plume import CathodePlumeCoupler
+
+            cp_cfg = config.cathode_plume
+            assert cp_cfg is not None
+            b_r_arr = np.asarray(field.b_r_t, dtype=np.float64)
+            b_z_arr = np.asarray(field.b_z_t, dtype=np.float64)
+            r_nodes = config.grid.r_m[:, None]
+            z_nodes = config.grid.z_m[None, :]
+            z_hi = max(cp_cfg.cathode_z_m + cp_cfg.orifice_radius_m, cp_cfg.exit_z_m + 2.0 * config.grid.dz_m)
+            r_hi = max(cp_cfg.cathode_r_m + cp_cfg.orifice_radius_m, cp_cfg.exit_r_m)
+            bridge_mask = (z_nodes >= cp_cfg.exit_z_m) & (z_nodes <= z_hi) & (r_nodes <= r_hi)
+            if np.any(bridge_mask):
+                b_init = float(np.hypot(np.mean(b_r_arr[bridge_mask]), np.mean(b_z_arr[bridge_mask])))
+            else:
+                b_init = max(float(np.mean(np.hypot(b_r_arr, b_z_arr))), 1.0e-4)
+            init_i_beam = max(float(config.emission_peak_current_a), 1.0e-3)
+            init_ne = max(float(config.reference_density_per_m3) * 0.1, 1.0e14)
+            init_te = max(float(cp_cfg.cathode_electron_temp_ev), 0.5)
+            self.cathode_plume_coupler = CathodePlumeCoupler(
+                cp_cfg,
+                initial_beam_current_a=init_i_beam,
+                initial_n_e_m3=init_ne,
+                initial_t_e_ev=init_te,
+                initial_b_plume_t=b_init,
+            )
+            self.last_cathode_plume_result = self.cathode_plume_coupler.last_result
+        # Tier 3.7: coupled ceramic-channel wall thermal, roughness, SEE, and sputter-redeposition engine
+        self.wall_surface_evolution: Any = None
+        self.last_wall_surface_step: dict[str, Any] | None = None
+        if config.wall_surface_active:
+            from .wall_surface_evolution import WallSurfaceEvolution
+
+            geom = config.grid.geometry
+            n_chan = (
+                int(round(geom.channel_length_m / config.grid.dz_m))
+                if geom.has_plume
+                else int(config.grid.axial_cells)
+            )
+            n_chan = max(2, min(n_chan, int(config.grid.axial_cells)))
+            cut_geom = getattr(self.mesh_bundle, "cut_cell", None) if self.mesh_bundle is not None else None
+            if cut_geom is not None and n_chan <= 48:
+                self.wall_surface_evolution = WallSurfaceEvolution.from_cut_cell(
+                    cut_geom, config=config.wall_surface
+                )
+            else:
+                n_seg = min(n_chan, 48)
+                self.wall_surface_evolution = WallSurfaceEvolution.from_channel_geometry(
+                    geom, n_seg, config=config.wall_surface
+                )
+        # Tier 3.2: optional native .cu 2D DSMC VHS neutral-neutral collision accelerator on CUDA
+        self.cuda_dsmc: Any = None
+        if (
+            getattr(config, "use_cuda_dsmc", False)
+            and backend == "warp-cuda"
+            and config.spatial_neutrals_active
+            and getattr(self.backend, "neutral_model", None) is not None
+        ):
+            from .cuda_dsmc import CudaDSMC2D, VHSGasParams, cuda_dsmc_available
+
+            if cuda_dsmc_available() and getattr(getattr(self.backend, "device", None), "is_cuda", False):
+                assert config.neutrals_spatial is not None
+                nm = self.backend.neutral_model
+                grid = config.grid
+                spatial_op = self.backend.spatial
+                gas = VHSGasParams(
+                    mass_kg=float(spatial_op.mass_kg),
+                    d_ref_m=float(config.neutrals_spatial.vhs_d_ref_m),
+                    t_ref_k=float(config.neutrals_spatial.vhs_t_ref_k),
+                    omega=float(config.neutrals_spatial.vhs_omega),
+                )
+                self.cuda_dsmc = CudaDSMC2D(
+                    nr=grid.radial_cells,
+                    nz=grid.axial_cells,
+                    dr=grid.dr_m,
+                    dz=grid.dz_m,
+                    z_min=grid.geometry.z_min_m,
+                    cell_volume=spatial_op.cell_volume,
+                    capacity=max(int(getattr(nm, "capacity", 1024)), 1024),
+                    device=self.backend.device,
+                    gas=gas,
+                    macro_weight_ref=float(config.neutrals_spatial.macro_weight),
+                    rng_seed=int(config.seed),
+                )
+                setattr(self.backend, "cuda_dsmc", self.cuda_dsmc)
+                setattr(nm, "cuda_dsmc", self.cuda_dsmc)
         self.series: list[SeriesRecord] = []
         self._last_cumulative = empty_cumulative()
         self._last_energy: float | None = None
@@ -3197,13 +3347,19 @@ class Simulation:
             plume = self._plume_record(sample, phi, float(sample["time_s"]))
             if config.cathode is not None and config.cathode.current_rule == "continuity":
                 self._continuity_update(delta, interval_steps, momentum)
+        cathode_plume_tel: dict[str, Any] | None = None
+        if self.cathode_plume_coupler is not None:
+            cathode_plume_tel = self._update_cathode_plume(interval, currents, phi, peak_node)
+        wall_surface_tel: dict[str, Any] | None = None
+        if self.wall_surface_evolution is not None:
+            wall_surface_tel = self._update_wall_surface(interval, delta, peak_node)
         self.series.append(
             SeriesRecord(
                 step, float(sample["time_s"]), int(sample["electrons"]), int(sample["ions"]),
                 float(plasma_phi.mean()), float(plasma_phi.min()), float(plasma_phi.max()),
                 k_e, k_i, u_e, float(sample["surface_charge_c"]), tally.max_omega_pe_dt,
                 tally.poisson_iterations, currents, ledger, neutral, peak_node, momentum, plume, tally.max_omega_pe_dt_raw,
-                see_sample, coulomb_sample,
+                see_sample, coulomb_sample, cathode_plume_tel, wall_surface_tel,
             )
         )
         self._last_cumulative = dict(cumulative)
@@ -3599,6 +3755,330 @@ class Simulation:
         momentum["cathode_emission_next_a"] = new_rate / unit
         momentum["cathode_clamped"] = bool(new_rate != relaxed)
 
+    @staticmethod
+    def _resample_channel_profile(values: np.ndarray, n_seg: int) -> np.ndarray:
+        """Map a 1-D axial channel profile of arbitrary length onto ``n_seg`` uniform bins."""
+
+        arr = np.asarray(values, dtype=np.float64).ravel()
+        if arr.size == 0:
+            return np.zeros(n_seg, dtype=np.float64)
+        if arr.size == n_seg:
+            return arr.copy()
+        if arr.size > n_seg:
+            # Bin-average onto n_seg uniform intervals spanning [0, arr.size]
+            edges = np.linspace(0.0, float(arr.size), n_seg + 1)
+            out = np.zeros(n_seg, dtype=np.float64)
+            for k in range(n_seg):
+                lo = int(edges[k])
+                hi = max(int(edges[k + 1]), lo + 1)
+                out[k] = float(np.mean(arr[lo:min(hi, arr.size)]))
+            return out
+        x_src = (np.arange(arr.size, dtype=np.float64) + 0.5) / float(arr.size)
+        x_dst = (np.arange(n_seg, dtype=np.float64) + 0.5) / float(n_seg)
+        return np.interp(x_dst, x_src, arr)
+
+    def _update_cathode_plume(
+        self,
+        interval_s: float,
+        currents: Mapping[str, float],
+        phi: np.ndarray,
+        peak_node: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Advance Tier 3.6 hollow-cathode plume bridge coupler and return flat telemetry."""
+
+        coupler = self.cathode_plume_coupler
+        assert coupler is not None
+        grid = self.config.grid
+        diag = self.backend.diagnostic_arrays()
+        win_steps = int(np.asarray(diag["window_steps"]).reshape(-1)[0])
+        if win_steps > 0 and float(np.max(diag["n_e_per_m3"])) > 0.0:
+            plume_in = coupler.extract_pic2d_plume_inputs(
+                grid, diag, b_r_t=self.field.b_r_t, b_z_t=self.field.b_z_t
+            )
+        else:
+            q_e, _ = self.backend.charge_maps()
+            with np.errstate(invalid="ignore", divide="ignore"):
+                vol = np.where(self.masks.plasma_node, self.masks.shape_volume_m3, np.inf)
+                n_e_inst = np.abs(q_e) / (ELEMENTARY_CHARGE_C * vol)
+            t_e_est = max(
+                float(peak_node.get("t_e_peak_ev") or 0.0),
+                float(coupler.config.cathode_electron_temp_ev),
+                0.5,
+            )
+            diag_fb = {
+                "n_e_per_m3": n_e_inst,
+                "t_e_ev": np.full(grid.node_shape, t_e_est, dtype=np.float64),
+                "phi_v": np.asarray(phi, dtype=np.float64),
+            }
+            plume_in = coupler.extract_pic2d_plume_inputs(
+                grid, diag_fb, b_r_t=self.field.b_r_t, b_z_t=self.field.b_z_t
+            )
+        i_beam_a = max(float(currents.get("exit_ion_beam_a", 0.0)), 0.0)
+        i_discharge_raw = float(currents.get("discharge_a", 0.0))
+        i_discharge_a = i_discharge_raw if i_discharge_raw > 0.0 else None
+        phi_arg = plume_in["phi_plume_v"] if coupler.config.mode == "fixed_emitter" else None
+        res = coupler.step_coupling(
+            max(float(interval_s), 1.0e-15),
+            i_beam_a=i_beam_a,
+            n_e_m3=plume_in["n_e_m3"],
+            t_e_ev=plume_in["t_e_ev"],
+            b_plume_t=plume_in["b_plume_t"],
+            phi_plume_v=phi_arg,
+            i_leak_a=0.0,
+            i_discharge_a=i_discharge_a,
+            b_vec_rz_t=plume_in["b_vec_rz_t"],
+        )
+        self.last_cathode_plume_result = res
+        return res.to_dict()
+
+    def _update_wall_surface(
+        self,
+        interval_s: float,
+        delta: Mapping[str, float],
+        peak_node: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Advance Tier 3.7 coupled wall thermal/roughness/SEE/redeposition model and return telemetry."""
+
+        wse = self.wall_surface_evolution
+        assert wse is not None
+        grid = self.config.grid
+        geom = grid.geometry
+        n_chan = (
+            int(round(geom.channel_length_m / grid.dz_m))
+            if geom.has_plume
+            else int(grid.axial_cells)
+        )
+        n_chan = max(1, min(n_chan, int(grid.axial_cells)))
+        n_seg = int(wse.n_segments)
+
+        diag = self.backend.diagnostic_arrays()
+        win_steps = int(np.asarray(diag["window_steps"]).reshape(-1)[0])
+        gamma_i_chan = np.zeros(n_chan, dtype=np.float64)
+        e_ion_chan = np.zeros(n_chan, dtype=np.float64)
+        te_chan = np.zeros(n_chan, dtype=np.float64)
+        if win_steps > 0:
+            gamma_i_chan = np.maximum(
+                np.asarray(diag["wall_ion_flux_per_m2_s"][:n_chan], dtype=np.float64), 0.0
+            )
+            e_ion_chan = np.maximum(
+                np.asarray(diag["wall_ion_mean_energy_ev"][:n_chan], dtype=np.float64), 0.0
+            )
+            t_e_map = np.maximum(np.asarray(diag["t_e_ev"], dtype=np.float64), 0.0)
+            top_cells = self.masks.top_plasma_cell
+            for j in range(n_chan):
+                i_top = int(top_cells[j])
+                if i_top >= 0:
+                    i_wall = min(i_top + 1, grid.radial_cells)
+                    te_val = max(float(t_e_map[i_wall, j]), float(t_e_map[i_top, j]))
+                    if te_val <= 0.0:
+                        col_vals = t_e_map[: i_wall + 1, j]
+                        te_val = float(np.mean(col_vals)) if col_vals.size else 0.0
+                    te_chan[j] = te_val
+        if float(np.max(gamma_i_chan)) <= 0.0 and float(delta.get("wall_ions", 0.0)) > 0.0:
+            total_area = max(float(np.sum(wse.view_factors.wall_area_m2)), 1.0e-12)
+            gamma_mean = (
+                float(delta["wall_ions"]) * float(self.config.macro_weight)
+                / (total_area * max(float(interval_s), 1.0e-15))
+            )
+            gamma_i_chan = np.full(n_chan, max(gamma_mean, 0.0), dtype=np.float64)
+            wall_hits = float(delta.get("wall_ions", 0.0)) + float(delta.get("wall_electrons", 0.0))
+            if wall_hits > 0.0 and float(delta.get("ke_absorbed_wall_j", 0.0)) > 0.0:
+                e_mean = float(delta["ke_absorbed_wall_j"]) / (
+                    wall_hits * float(self.config.macro_weight) * EV_J
+                )
+            else:
+                e_mean = 0.0
+            e_ion_chan = np.full(n_chan, max(e_mean, 0.0), dtype=np.float64)
+        if float(np.max(te_chan)) <= 0.0:
+            te_fb = max(float(peak_node.get("t_e_peak_ev") or 0.0), 0.0)
+            te_chan = np.full(n_chan, te_fb, dtype=np.float64)
+
+        gamma_seg = np.maximum(self._resample_channel_profile(gamma_i_chan, n_seg), 0.0)
+        e_ion_seg = np.maximum(self._resample_channel_profile(e_ion_chan, n_seg), 0.0)
+        te_seg = np.maximum(self._resample_channel_profile(te_chan, n_seg), 0.0)
+
+        gross_seg: np.ndarray | None = None
+        sput_sum = self.erosion_summary()
+        if sput_sum is not None and "erosion_m_s_per_col" in sput_sum:
+            gross_chan = np.maximum(
+                np.asarray(sput_sum["erosion_m_s_per_col"][:n_chan], dtype=np.float64), 0.0
+            )
+            if float(np.max(gross_chan)) > 0.0:
+                gross_seg = np.maximum(self._resample_channel_profile(gross_chan, n_seg), 0.0)
+
+        # Solve quasi-steady wall temperature on plasma-timescale PIC steps (dt < 1 ms)
+        # to avoid transient float64 C/dt truncation while preserving exact roughness & fluence dt.
+        res = wse.step(
+            max(float(interval_s), 1.0e-15),
+            ion_flux_m2_s=gamma_seg,
+            ion_impact_energy_ev=e_ion_seg,
+            electron_temperature_ev=te_seg,
+            gross_erosion_m_s=gross_seg,
+            steady_thermal=(float(interval_s) < 1.0e-3),
+        )
+        self.last_wall_surface_step = res
+        return self._format_wall_surface_telemetry(res)
+
+    @staticmethod
+    def _format_wall_surface_telemetry(res: Mapping[str, Any]) -> dict[str, Any]:
+        """Format a ``WallSurfaceEvolution.step`` output into flat scalar telemetry."""
+
+        gross_arr = np.asarray(res["gross_erosion_mm_khr"], dtype=np.float64)
+        net_arr = np.asarray(res["net_erosion_mm_khr"], dtype=np.float64)
+        temp_arr = np.asarray(res["wall_temp_k"], dtype=np.float64)
+        f_see_arr = np.asarray(res["see_suppression"], dtype=np.float64)
+        f_sput_arr = np.asarray(res["sputter_moderation"], dtype=np.float64)
+        alpha_arr = np.asarray(res["accommodation_coeff"], dtype=np.float64)
+        rough_arr = np.asarray(res["roughness_m"], dtype=np.float64)
+        return {
+            "material": str(res["material"]),
+            "elapsed_time_s": float(res["elapsed_time_s"]),
+            "gross_erosion_mm_khr": float(res["peak_gross_erosion_mm_khr"]),
+            "net_erosion_mm_khr": float(res["peak_net_erosion_mm_khr"]),
+            "peak_gross_erosion_mm_khr": float(res["peak_gross_erosion_mm_khr"]),
+            "peak_net_erosion_mm_khr": float(res["peak_net_erosion_mm_khr"]),
+            "mean_gross_erosion_mm_khr": float(np.mean(gross_arr)) if gross_arr.size else 0.0,
+            "mean_net_erosion_mm_khr": float(np.mean(net_arr)) if net_arr.size else 0.0,
+            "redeposition_fraction": float(res["redeposition_fraction"]),
+            "T_wall_max_K": float(np.max(temp_arr)) if temp_arr.size else 0.0,
+            "T_wall_min_K": float(np.min(temp_arr)) if temp_arr.size else 0.0,
+            "T_wall_mean_K": float(np.mean(temp_arr)) if temp_arr.size else 0.0,
+            "f_see_mean": float(np.mean(f_see_arr)) if f_see_arr.size else 1.0,
+            "f_see_min": float(np.min(f_see_arr)) if f_see_arr.size else 1.0,
+            "f_sput_mean": float(np.mean(f_sput_arr)) if f_sput_arr.size else 1.0,
+            "alpha_E_mean": float(np.mean(alpha_arr)) if alpha_arr.size else 0.0,
+            "roughness_max_um": float(np.max(rough_arr) * 1.0e6) if rough_arr.size else 0.0,
+            "roughness_mean_um": float(np.mean(rough_arr) * 1.0e6) if rough_arr.size else 0.0,
+            "gross_lifetime_hr": float(res["gross_lifetime_hr"]),
+            "net_lifetime_hr": float(res["net_lifetime_hr"]),
+            "lifetime_extension_fraction": float(res["lifetime_extension_fraction"]),
+            "mass_balance_error": float(res["mass_balance_error"]),
+            "thermal_energy_balance_residual_w": float(res["thermal_energy_balance_residual_w"]),
+        }
+
+    def cathode_plume_telemetry(self) -> dict[str, Any] | None:
+        """Latest flat telemetry dictionary from the Tier 3.6 hollow-cathode plume coupler, if active."""
+
+        if self.cathode_plume_coupler is None:
+            return None
+        return self.cathode_plume_coupler.telemetry_dict()
+
+    def cathode_plume_summary(self) -> dict[str, Any] | None:
+        """Structured summary from the Tier 3.6 hollow-cathode plume coupler, if active."""
+
+        if self.cathode_plume_coupler is None:
+            return None
+        return self.cathode_plume_coupler.summary()
+
+    def wall_surface_telemetry(self) -> dict[str, Any] | None:
+        """Latest flat telemetry dictionary from the Tier 3.7 wall surface evolution engine, if active."""
+
+        if self.wall_surface_evolution is None:
+            return None
+        if self.last_wall_surface_step is not None:
+            return self._format_wall_surface_telemetry(self.last_wall_surface_step)
+        wse = self.wall_surface_evolution
+        f_see = wse.see_suppression_profile()
+        alpha_e = wse.accommodation_profile()
+        return {
+            "material": str(wse.material.name),
+            "elapsed_time_s": float(wse.elapsed_time_s),
+            "gross_erosion_mm_khr": 0.0,
+            "net_erosion_mm_khr": 0.0,
+            "peak_gross_erosion_mm_khr": 0.0,
+            "peak_net_erosion_mm_khr": 0.0,
+            "mean_gross_erosion_mm_khr": 0.0,
+            "mean_net_erosion_mm_khr": 0.0,
+            "redeposition_fraction": 0.0,
+            "T_wall_max_K": float(np.max(wse.wall_temp_k)),
+            "T_wall_min_K": float(np.min(wse.wall_temp_k)),
+            "T_wall_mean_K": float(np.mean(wse.wall_temp_k)),
+            "f_see_mean": float(np.mean(f_see)),
+            "f_see_min": float(np.min(f_see)),
+            "f_sput_mean": 1.0,
+            "alpha_E_mean": float(np.mean(alpha_e)),
+            "roughness_max_um": float(np.max(wse.roughness_m) * 1.0e6),
+            "roughness_mean_um": float(np.mean(wse.roughness_m) * 1.0e6),
+            "gross_lifetime_hr": float("inf"),
+            "net_lifetime_hr": float("inf"),
+            "lifetime_extension_fraction": 0.0,
+            "mass_balance_error": 0.0,
+            "thermal_energy_balance_residual_w": 0.0,
+        }
+
+    def wall_surface_summary(self) -> dict[str, Any] | None:
+        """Full telemetry and axial profiles from Tier 3.7 wall surface evolution, if active."""
+
+        if self.wall_surface_evolution is None:
+            return None
+        wse = self.wall_surface_evolution
+        tel = self.wall_surface_telemetry()
+        assert tel is not None
+        res = self.last_wall_surface_step
+        out = dict(tel)
+        out["z_mid_m"] = [float(v) for v in wse.view_factors.segment_z_mid_m]
+        out["wall_temp_k"] = [float(v) for v in wse.wall_temp_k]
+        out["see_suppression"] = [float(v) for v in wse.see_suppression_profile()]
+        out["accommodation_coeff"] = [float(v) for v in wse.accommodation_profile()]
+        out["roughness_m"] = [float(v) for v in wse.roughness_m]
+        if res is not None:
+            out["gross_erosion_mm_khr_profile"] = [float(v) for v in res["gross_erosion_mm_khr"]]
+            out["net_erosion_mm_khr_profile"] = [float(v) for v in res["net_erosion_mm_khr"]]
+            out["reflected_neutral_temp_k"] = [float(v) for v in res["reflected_neutral_temp_k"]]
+        return out
+
+    def cuda_dsmc_summary(self) -> dict[str, Any] | None:
+        """Status and collision counter summary for Tier 3.2 native ``.cu`` DSMC, if requested."""
+
+        if not getattr(self.config, "use_cuda_dsmc", False):
+            return None
+        if self.cuda_dsmc is None:
+            return {
+                "requested": True,
+                "active": False,
+                "collisions": 0,
+                "wall_hits": 0,
+            }
+        return {
+            "requested": True,
+            "active": True,
+            "collisions": int(self.cuda_dsmc.collision_counter.numpy()[0]),
+            "wall_hits": int(self.cuda_dsmc.wall_hit_counter.numpy()[0]),
+        }
+
+    def step_cuda_dsmc(self, dt_sub_s: float) -> bool:
+        """Execute one native ``.cu`` 2D DSMC VHS collision step on the Warp neutral population, if active."""
+
+        if self.cuda_dsmc is None:
+            return False
+        nm = getattr(self.backend, "neutral_model", None)
+        if nm is None:
+            return False
+        if int(getattr(nm, "capacity", 0)) > int(self.cuda_dsmc.capacity):
+            from .cuda_dsmc import CudaDSMC2D
+
+            old = self.cuda_dsmc
+            self.cuda_dsmc = CudaDSMC2D(
+                nr=old.nr,
+                nz=old.nz,
+                dr=old.dr,
+                dz=old.dz,
+                z_min=old.z_min,
+                cell_volume=self.backend.spatial.cell_volume,
+                capacity=int(nm.capacity),
+                device=old.device,
+                gas=old.gas,
+                macro_weight_ref=float(self.config.neutrals_spatial.macro_weight),  # type: ignore[union-attr]
+                rng_seed=old.rng_seed,
+            )
+            setattr(self.backend, "cuda_dsmc", self.cuda_dsmc)
+            setattr(nm, "cuda_dsmc", self.cuda_dsmc)
+        self.cuda_dsmc.step_collisions(
+            nm.r, nm.z, nm.vr, nm.vt, nm.vz, nm.w, nm.alive, nm.nslots,
+            dt_sub=float(dt_sub_s),
+        )
+        return True
+
     def diagnostic_arrays(self) -> dict[str, np.ndarray]:
         return self.backend.diagnostic_arrays()
 
@@ -3631,17 +4111,45 @@ class Simulation:
         return None if fn is None else fn()
 
     def export_b1_b3_state(self) -> dict[str, Any]:
-        """Export Section B1–B3 auxiliary states (ECDI alpha, sputtering tallies, RLC circuit)."""
+        """Export Section B1–B3 & Tier 3.6/3.7 auxiliary states (ECDI, sputtering, RLC, cathode plume, wall surface)."""
 
         fn = getattr(self.backend, "export_b1_b3_state", None)
-        return {} if fn is None else fn()
+        out: dict[str, Any] = {} if fn is None else dict(fn())
+        if self.cathode_plume_coupler is not None:
+            out["cathode_plume_state"] = self.cathode_plume_coupler.to_dict()
+        if self.wall_surface_evolution is not None:
+            wse = self.wall_surface_evolution
+            out["wall_surface_state"] = {
+                "roughness_m": [float(v) for v in wse.roughness_m],
+                "cumulative_ion_fluence_m2": [float(v) for v in wse.cumulative_ion_fluence_m2],
+                "wall_temp_k": [float(v) for v in wse.wall_temp_k],
+                "cumulative_gross_erosion_m": [float(v) for v in wse.cumulative_gross_erosion_m],
+                "cumulative_net_erosion_m": [float(v) for v in wse.cumulative_net_erosion_m],
+                "elapsed_time_s": float(wse.elapsed_time_s),
+            }
+        return out
 
     def load_b1_b3_state(self, payload: Mapping[str, Any]) -> None:
-        """Restore Section B1–B3 auxiliary states after ``load_state``."""
+        """Restore Section B1–B3 & Tier 3.6/3.7 auxiliary states after ``load_state``."""
 
         fn = getattr(self.backend, "load_b1_b3_state", None)
         if fn is not None and payload:
             fn(payload)
+        if self.cathode_plume_coupler is not None and "cathode_plume_state" in payload:
+            from .cathode_plume import CathodePlumeCoupler
+
+            self.cathode_plume_coupler = CathodePlumeCoupler.from_dict(payload["cathode_plume_state"])
+            self.last_cathode_plume_result = self.cathode_plume_coupler.last_result
+        if self.wall_surface_evolution is not None and "wall_surface_state" in payload:
+            ws = payload["wall_surface_state"]
+            wse = self.wall_surface_evolution
+            if len(ws.get("wall_temp_k", ())) == wse.n_segments:
+                wse.roughness_m = np.asarray(ws["roughness_m"], dtype=np.float64).copy()
+                wse.cumulative_ion_fluence_m2 = np.asarray(ws["cumulative_ion_fluence_m2"], dtype=np.float64).copy()
+                wse.wall_temp_k = np.asarray(ws["wall_temp_k"], dtype=np.float64).copy()
+                wse.cumulative_gross_erosion_m = np.asarray(ws["cumulative_gross_erosion_m"], dtype=np.float64).copy()
+                wse.cumulative_net_erosion_m = np.asarray(ws["cumulative_net_erosion_m"], dtype=np.float64).copy()
+                wse.elapsed_time_s = float(ws["elapsed_time_s"])
 
     def step_graph_state(self) -> bool | str:
         """CUDA-graph state of the step: ``True`` (captured), ``"lazy"`` (enabled, captured on the first step), ``False``."""
@@ -3715,6 +4223,10 @@ class Simulation:
         return record
 
 
+SimulationConfig = PIC2DConfig
+PIC2DSimulation = Simulation
+
+
 __all__ = [
     "CATHODE_RATE_KEY",
     "COULOMB_KEYS",
@@ -3730,6 +4242,7 @@ __all__ = [
     "PEAK_DEBYE_GATE_DEFAULT_ACCUMULATED_FLOOR",
     "PEAK_WINDOW_SUM_KEYS",
     "PIC2DConfig",
+    "PIC2DSimulation",
     "PLUME_GATE_MIN_ACCUMULATED_MACRO_PARTICLES_PER_NODE",
     "PLUME_GATE_WINDOW_STEPS",
     "PeakDebyeGateConfig",
@@ -3739,6 +4252,7 @@ __all__ = [
     "SeedPlasmaConfig",
     "SeriesRecord",
     "Simulation",
+    "SimulationConfig",
     "SimulationState",
     "StepTally",
     "THETA_BINS",

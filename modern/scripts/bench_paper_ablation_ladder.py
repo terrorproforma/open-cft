@@ -142,6 +142,7 @@ class RungSpec:
     use_t21_cutcell: bool
     use_t23_darwin: bool
     use_t12_super_kernel: bool = False
+    use_baremetal_fp32: bool = False
     comparable_to_full_physics: bool = True
 
 
@@ -286,10 +287,32 @@ RUNG_SPECS: tuple[RungSpec, ...] = (
         use_t12_super_kernel=True,
         comparable_to_full_physics=False,
     ),
+    RungSpec(
+        rung_id="L9_baremetal_full_t12_fp32",
+        short_id="L9",
+        label="+ T3 bare-metal full physics (T1.2 TSC + FP32)",
+        description=(
+            "Optional Tier 3 bare-metal full-physics rung: Exact ECsim-MG + TSC shape_order=2 + "
+            "4-level xe_collision_set_v2 + LocalECDI + Coulomb radix-hash + Cut-Cell + Darwin + "
+            "T1.2 super-kernel + particle_fp32 + fp32_compute"
+        ),
+        exact_ecsim=True,
+        shape_order=2,
+        step_graph=True,
+        use_t11_cuda_mg=True,
+        use_t13_async_sync=True,
+        device_sync_steps=250,
+        use_w7_radix_hash=True,
+        use_t21_cutcell=True,
+        use_t23_darwin=True,
+        use_t12_super_kernel=True,
+        use_baremetal_fp32=True,
+        comparable_to_full_physics=True,
+    ),
 )
 
 DEFAULT_LADDER_IDS: tuple[str, ...] = tuple(
-    spec.rung_id for spec in RUNG_SPECS if not spec.use_t12_super_kernel
+    spec.rung_id for spec in RUNG_SPECS if not spec.use_t12_super_kernel and not spec.use_baremetal_fp32
 )
 RUNG_BY_ID: dict[str, RungSpec] = {spec.rung_id: spec for spec in RUNG_SPECS}
 RUNG_ALIAS_MAP: dict[str, str] = {}
@@ -298,18 +321,23 @@ for _spec in RUNG_SPECS:
     RUNG_ALIAS_MAP[_spec.short_id.lower()] = _spec.rung_id
 RUNG_ALIAS_MAP["t12"] = "L8_t12_super_kernel"
 RUNG_ALIAS_MAP["t1.2"] = "L8_t12_super_kernel"
+RUNG_ALIAS_MAP["baremetal"] = "L9_baremetal_full_t12_fp32"
+RUNG_ALIAS_MAP["fp32"] = "L9_baremetal_full_t12_fp32"
 
 
 def resolve_rungs(
     rungs_arg: str | Sequence[str] | None,
     *,
     include_t12_super_kernel: bool = False,
+    include_baremetal: bool = False,
 ) -> list[RungSpec]:
     """Parse --rungs argument into an ordered list of unique RungSpec objects."""
     if rungs_arg is None or (isinstance(rungs_arg, str) and rungs_arg.strip().lower() in ("", "default")):
         selected_ids = list(DEFAULT_LADDER_IDS)
-        if include_t12_super_kernel and "L8_t12_super_kernel" not in selected_ids:
+        if (include_t12_super_kernel or include_baremetal) and "L8_t12_super_kernel" not in selected_ids:
             selected_ids.append("L8_t12_super_kernel")
+        if include_baremetal and "L9_baremetal_full_t12_fp32" not in selected_ids:
+            selected_ids.append("L9_baremetal_full_t12_fp32")
         return [RUNG_BY_ID[rid] for rid in selected_ids]
 
     if isinstance(rungs_arg, str):
@@ -335,7 +363,11 @@ def resolve_rungs(
             resolved.append(rid)
 
     if include_t12_super_kernel and "L8_t12_super_kernel" not in seen:
+        seen.add("L8_t12_super_kernel")
         resolved.append("L8_t12_super_kernel")
+    if include_baremetal and "L9_baremetal_full_t12_fp32" not in seen:
+        seen.add("L9_baremetal_full_t12_fp32")
+        resolved.append("L9_baremetal_full_t12_fp32")
 
     # Preserve canonical ladder ordering so speedup_vs_L0 and deltas stay monotonic in ladder index
     order = {spec.rung_id: idx for idx, spec in enumerate(RUNG_SPECS)}
@@ -701,7 +733,7 @@ def build_rung_config(
     cut_cell_cfg = CutCellConfig(enabled=True) if spec.use_t21_cutcell else None
     darwin_em_cfg = DarwinEMConfig(enabled=True) if spec.use_t23_darwin else None
 
-    if spec.use_t12_super_kernel:
+    if spec.use_t12_super_kernel and not spec.use_baremetal_fp32:
         # Compatible CIC / single-level Xe MCC / collisionless-Coulomb configuration
         # so WarpSuperParticleBridge.can_accelerate(backend) returns (True, "ok").
         xs = XenonCrossSections.from_file()
@@ -760,7 +792,14 @@ def build_rung_config(
             include_stepwise_xe_plus=True,
             include_xe3=True,
         )
-        super_cfg = None
+        if spec.use_baremetal_fp32:
+            super_cfg = SuperParticleBridgeConfig(
+                enabled=True,
+                prefer_smem_tile=True,
+                fp32_compute=True,
+            )
+        else:
+            super_cfg = None
 
     cfg = PIC2DConfig(
         grid=grid,
@@ -798,6 +837,8 @@ def build_rung_config(
         super_particle=super_cfg,
         cut_cell=cut_cell_cfg,
         darwin_em=darwin_em_cfg,
+        particle_fp32=bool(spec.use_baremetal_fp32),
+        cut_cell_wall_gpu=bool(spec.use_baremetal_fp32 and spec.use_t21_cutcell),
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=2.0,
@@ -859,6 +900,12 @@ def _apply_rung_backend_toggles(sim: Simulation, spec: RungSpec) -> dict[str, An
         "t23_darwin_em_active": bool(sim.config.darwin_em_active),
         "t12_super_kernel_active": bool(super_bridge is not None),
         "t12_super_kernel_fallback_reason": getattr(backend, "_super_bridge_fallback_reason", None),
+        "t12_fp32_compute": bool(
+            sim.config.super_particle is not None
+            and getattr(sim.config.super_particle, "fp32_compute", False)
+        ),
+        "particle_fp32": bool(getattr(sim.config, "particle_fp32", False)),
+        "cut_cell_wall_gpu": bool(getattr(sim.config, "cut_cell_wall_gpu", False)),
     }
 
 
@@ -961,6 +1008,12 @@ def run_ablation_ladder(
                         "t21_cutcell_active": bool(cfg.cut_cell_active),
                         "t23_darwin_em_active": bool(cfg.darwin_em_active),
                         "t12_super_kernel_requested": bool(cfg.super_particle_active),
+                        "t12_fp32_compute": bool(
+                            cfg.super_particle is not None
+                            and getattr(cfg.super_particle, "fp32_compute", False)
+                        ),
+                        "particle_fp32": bool(getattr(cfg, "particle_fp32", False)),
+                        "cut_cell_wall_gpu": bool(getattr(cfg, "cut_cell_wall_gpu", False)),
                     },
                     "metrics": {
                         "warmup_steps": int(warmup_steps),
@@ -1409,6 +1462,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Append optional L8_t12_super_kernel rung for Tier 1.2 native .cu super-particle kernel",
     )
     parser.add_argument(
+        "--include-baremetal",
+        action="store_true",
+        help="Append optional L9_baremetal_full_t12_fp32 full-physics bare-metal rung (validates L0..L9 on default ladder)",
+    )
+    parser.add_argument(
         "--legacy-coulomb-mode",
         choices=("radix", "rank"),
         default="radix",
@@ -1483,6 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rungs = resolve_rungs(
         args.rungs,
         include_t12_super_kernel=bool(args.include_t12_super_kernel),
+        include_baremetal=bool(args.include_baremetal),
     )
 
     payload = run_ablation_ladder(
