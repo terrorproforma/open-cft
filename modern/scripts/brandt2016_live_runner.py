@@ -577,6 +577,11 @@ def main() -> None:
     parser.add_argument("--keeper-r", type=float, default=0.0, help="Hollow cathode keeper impedance R_k in ohms")
     parser.add_argument("--async-sync", action="store_true", help="Enable Tier 1.3 async device-resident telemetry ring & decoupled neutral substeps")
     parser.add_argument("--device-sync-steps", type=int, default=0, help="Override host device_sync_steps cadence (0 = auto; with --async-sync defaults to 250)")
+    parser.add_argument("--cuda-super-particle", action="store_true", help="Enable Tier 1.2 native .cu fused electron super-kernel bridge (when compatible)")
+    parser.add_argument("--cut-cell", action="store_true", help="Enable Tier 2.1 Johansen-Colella cut-cell embedded-boundary geometry")
+    parser.add_argument("--stretched-mesh", action="store_true", help="Enable Tier 2.2 non-uniform sheath-refined stretched mesh")
+    parser.add_argument("--stretch-r-beta", type=float, default=2.5, help="Radial wall-clustering stretch strength beta for --stretched-mesh")
+    parser.add_argument("--darwin-em", action="store_true", help="Enable Tier 2.3 self-consistent 2D3V Darwin magneto-inductive EM solver")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -821,6 +826,29 @@ def main() -> None:
             neutral_substep_steps=(50 if args.spatial_neutrals else sync_steps_val),
             ring_buffer_slots=max(32, 2 * (sync_steps_val // 50 + 2)),
         )
+    super_particle_cfg = None
+    if args.cuda_super_particle:
+        from cft_revival.pic2d.warp_super_particle_bridge import SuperParticleBridgeConfig
+
+        super_particle_cfg = SuperParticleBridgeConfig(enabled=True, prefer_smem_tile=True)
+    cut_cell_cfg = None
+    if args.cut_cell:
+        from cft_revival.pic2d.cut_cell import CutCellConfig
+
+        cut_cell_cfg = CutCellConfig(enabled=True)
+    stretched_cfg = None
+    if args.stretched_mesh:
+        from cft_revival.pic2d.stretched_mesh import AxisStretchSpec, StretchedMeshConfig
+
+        stretched_cfg = StretchedMeshConfig(
+            enabled=True,
+            radial=AxisStretchSpec(kind="wall_clustered", strength=float(args.stretch_r_beta)),
+        )
+    darwin_em_cfg = None
+    if args.darwin_em:
+        from cft_revival.pic2d.darwin_em import DarwinEMConfig
+
+        darwin_em_cfg = DarwinEMConfig(enabled=True)
 
     cfg = PIC2DConfig(
         grid=grid,
@@ -859,6 +887,10 @@ def main() -> None:
         sputtering=sputter_cfg,
         external_circuit=ext_ckt_cfg,
         async_sync=async_sync_cfg,
+        super_particle=super_particle_cfg,
+        cut_cell=cut_cell_cfg,
+        stretched_mesh=stretched_cfg,
+        darwin_em=darwin_em_cfg,
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=0.55,
@@ -1138,6 +1170,10 @@ def main() -> None:
                 row["i_supply_ma"] = round(float(ckt_sum["i_supply_a"]) * 1e3, 3)
                 row["v_cathode_drop_v"] = round(float(ckt_sum["v_cathode_drop_v"]), 3)
                 snap["external_circuit"] = ckt_sum
+            if sim.darwin_coupler is not None and sim.last_darwin_result is not None:
+                d_tel = sim.darwin_coupler.telemetry_dict(sim.last_darwin_result)
+                row.update(d_tel)
+                snap["darwin_em"] = d_tel
             prev_cum = dict(st.cumulative)
             prev_time_s = float(st.time_s)
 

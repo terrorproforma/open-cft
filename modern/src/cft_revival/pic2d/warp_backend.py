@@ -2475,6 +2475,16 @@ class WarpBackend:
             self.probability = 0.0
             self.ionization_probability = 0.0
             self.neutral_density_ctrl = wp.zeros(1, dtype=wp.float64, device=dev)
+        self._super_bridge: Any = None
+        self._super_bridge_fallback_reason: str = ""
+        if getattr(config, "super_particle_active", False):
+            from .warp_super_particle_bridge import WarpSuperParticleBridge
+
+            ok, reason = WarpSuperParticleBridge.can_accelerate(self)
+            if ok:
+                self._super_bridge = WarpSuperParticleBridge(self, config.super_particle)
+            else:
+                self._super_bridge_fallback_reason = reason
         self._obs_e_growth = 0
         self._obs_i_growth = 0
         self._has_obs_growth = False
@@ -2964,6 +2974,8 @@ class WarpBackend:
         self._push_inject_ctrl()
         if self.telemetry_ring is not None:
             self.telemetry_ring.reset_interval(base_step=base)
+        if self._super_bridge is not None:
+            self._super_bridge.reset_interval()
 
     def export_state(self) -> SimulationState:
         self.flush()
@@ -3139,7 +3151,9 @@ class WarpBackend:
 
         # host bookkeeping: no device reads; the bounds are upper limits on the slots in use
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
-        self._e_predeposited = self.mixed_precision_active
+        self._e_predeposited = self.mixed_precision_active or (
+            self._super_bridge is not None and not self.emission_enabled and not self.see_active
+        )
         if self.mcc is not None and n_bound:
             births = birth_bound(n_bound, self.ionization_probability)
             electrons.bound = min(electrons.bound + births, electrons.capacity)
@@ -3184,6 +3198,10 @@ class WarpBackend:
                     from . import async_sync
 
                     wp.load_module(module=async_sync, device=self.device)
+                if self._super_bridge is not None:
+                    from . import warp_super_particle_bridge
+
+                    wp.load_module(module=warp_super_particle_bridge, device=self.device)
                 if self.ion_mcc is not None:
                     wp.load_module(module=warp_ion_mcc, device=self.device)
                 if self.see_active or self.sputter is not None:
@@ -3427,9 +3445,17 @@ class WarpBackend:
             # Zero electron charge accumulator so surviving electrons fuse next-step deposit right inside push!
             self.acc_e.zero_()
             wp.launch(copy_slot_kernel, dim=1, inputs=[self.slots, 0, self._e_push_slots], device=dev)
+        use_super_e = self._super_bridge is not None and e_dim > 0
+        if use_super_e:
+            self._super_bridge.launch_fused_electron_step(
+                self,
+                fixed_shape=fixed_shape,
+                fuse_deposit=(not self.emission_enabled and not self.see_active),
+                flush_wall_charge=False,
+            )
         for slot, (species, particles, dim) in enumerate(((self.electron, electrons, e_dim), (self.ion, ions, i_dim))):
             is_electron = slot == 0
-            if dim == 0 or (not is_electron and not ion_step):
+            if dim == 0 or (not is_electron and not ion_step) or (is_electron and use_super_e):
                 continue
             species_dt = dt if is_electron else dt * config.ion_subcycle
             if self.mixed_precision_active:
@@ -3531,7 +3557,7 @@ class WarpBackend:
                 model.launch_fast_hand_off(ions, self.slots, i_dim, config.neutrals_spatial.time_acceleration * config.macro_weight)   # type: ignore[union-attr]
             self._mark("ion-mcc")
 
-        if (config.anomalous is not None or self.local_ecdi is not None) and e_dim:
+        if (config.anomalous is not None or self.local_ecdi is not None) and e_dim and not use_super_e:
             # v1.4 hook: Bohm-type / Section B1 local ECDI scattering after the push, before the MCC
             dt_e_over_m = dt * ELEMENTARY_CHARGE_C / ELECTRON_MASS_KG
             alpha_scalar = config.anomalous.alpha if config.anomalous is not None else 0.0
@@ -3550,7 +3576,7 @@ class WarpBackend:
                 device=dev,
             )
 
-        if mcc is not None and e_dim:
+        if mcc is not None and e_dim and not use_super_e:
             ion_thermal = sqrt(1.380649e-23 * config.mcc.neutral_temperature_k / self.ion.mass_kg)  # type: ignore[union-attr]
             wp.launch(
                 mcc_kernel, dim=padded_dim(e_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
@@ -3751,6 +3777,8 @@ class WarpBackend:
             config = self.config
             electrons = self.species["e"]
             ions = self.species["i"]
+            if self._super_bridge is not None:
+                self._super_bridge.accumulate_stats_to_backend(self)
             stats = self.stats.numpy()
             slots = self.slots.numpy()
             self._record_d2h_bytes(STATS_SIZE * 8 + 2 * 4)

@@ -275,6 +275,14 @@ class PIC2DConfig:
     external_circuit: Any = None
     # Tier 1.3: Opt-in async device-resident sync & decoupled neutral substeps (None or enabled=False leaves legacy untouched).
     async_sync: Any = None
+    # Tier 1.2: Opt-in native .cu fused electron super-kernel bridge (None or enabled=False leaves legacy untouched).
+    super_particle: Any = None
+    # Tier 2.1: Opt-in Johansen-Colella cut-cell / embedded-boundary sub-cell geometry.
+    cut_cell: Any = None
+    # Tier 2.2: Opt-in non-uniform stretched sheath-refined mesh coordinate mapping.
+    stretched_mesh: Any = None
+    # Tier 2.3: Opt-in self-consistent 2D3V Darwin magneto-inductive electromagnetic solver.
+    darwin_em: Any = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -401,7 +409,11 @@ class PIC2DConfig:
           | ({} if not self.local_ecdi_active else {"local_ecdi": self.local_ecdi.to_dict()}) \
           | ({} if not self.sputtering_active else {"sputtering": self.sputtering.to_dict()}) \
           | ({} if not self.external_circuit_active else {"external_circuit": self.external_circuit.to_dict()}) \
-          | ({} if not self.async_sync_active else {"async_sync": self.async_sync.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.async_sync_active else {"async_sync": self.async_sync.to_dict()}) \
+          | ({} if not self.super_particle_active else {"super_particle": self.super_particle.to_dict()}) \
+          | ({} if not self.cut_cell_active else {"cut_cell": self.cut_cell.to_dict()}) \
+          | ({} if not self.stretched_mesh_active else {"stretched_mesh": self.stretched_mesh.to_dict()}) \
+          | ({} if not self.darwin_em_active else {"darwin_em": self.darwin_em.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -519,6 +531,30 @@ class PIC2DConfig:
         """Tier 1.3: async device-resident sync & decoupled neutral substeps is enabled."""
 
         return self.async_sync is not None and bool(self.async_sync.enabled)
+
+    @property
+    def super_particle_active(self) -> bool:
+        """Tier 1.2: native .cu fused electron super-kernel bridge is enabled."""
+
+        return self.super_particle is not None and bool(self.super_particle.enabled)
+
+    @property
+    def cut_cell_active(self) -> bool:
+        """Tier 2.1: cut-cell embedded-boundary sub-cell geometry is enabled."""
+
+        return self.cut_cell is not None and bool(self.cut_cell.enabled)
+
+    @property
+    def stretched_mesh_active(self) -> bool:
+        """Tier 2.2: non-uniform stretched sheath-refined mesh is enabled."""
+
+        return self.stretched_mesh is not None and bool(self.stretched_mesh.enabled)
+
+    @property
+    def darwin_em_active(self) -> bool:
+        """Tier 2.3: self-consistent 2D3V Darwin magneto-inductive solver is enabled."""
+
+        return self.darwin_em is not None and bool(self.darwin_em.enabled)
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -2592,7 +2628,19 @@ class Simulation:
             raise PIC2DValidationError("field map grid must equal the configuration grid")
         self.config = config
         self.field = field
-        self.masks = build_mesh_masks(config.grid, dielectric=config.dielectric)
+        if config.cut_cell_active or config.stretched_mesh_active:
+            from .geometry_mesh_bridge import build_effective_mesh_masks
+
+            self.mesh_bundle: Any = build_effective_mesh_masks(
+                config.grid,
+                dielectric=config.dielectric,
+                cut_cell=config.cut_cell,
+                stretched_mesh=config.stretched_mesh,
+            )
+            self.masks = self.mesh_bundle.masks
+        else:
+            self.mesh_bundle = None
+            self.masks = build_mesh_masks(config.grid, dielectric=config.dielectric)
         self.cross_sections = cross_sections
         probability = 0.0
         self.ion_mcc_on = False
@@ -2640,6 +2688,12 @@ class Simulation:
                 use_cuda_smem_deposit=use_cuda_smem_deposit,
             )
         self.backend.load_state(seed_plasma_state(config, self.masks))
+        self.darwin_coupler: Any = None
+        self.last_darwin_result: Any = None
+        if config.darwin_em_active:
+            from .em_3d_bridge import DarwinEMCoupler
+
+            self.darwin_coupler = DarwinEMCoupler.from_simulation(self, config=config.darwin_em)
         self.series: list[SeriesRecord] = []
         self._last_cumulative = empty_cumulative()
         self._last_energy: float | None = None
@@ -2771,6 +2825,16 @@ class Simulation:
             if record:
                 t1 = time.perf_counter()
                 tally = self.backend.flush() or tally
+                if self.darwin_coupler is not None:
+                    darwin_dt = config.dt_s * max(1, config.series_interval_steps)
+                    if self.backend_name == "cpu":
+                        self.last_darwin_result = self.darwin_coupler.step_from_state(
+                            self.backend.export_state(), darwin_dt, macro_weight=config.macro_weight, update_backend=self.backend
+                        )
+                    else:
+                        self.last_darwin_result = self.darwin_coupler.step_from_warp_backend(
+                            self.backend, darwin_dt
+                        )
                 step_and_sync_wall_s += time.perf_counter() - t1
             relax_omega_pe_runtime = bool(
                 config.ecsim_active and config.field_scheme is not None and config.field_scheme.relax_explicit_stability_gates
