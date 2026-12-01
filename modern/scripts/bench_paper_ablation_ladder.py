@@ -777,7 +777,7 @@ def build_rung_config(
             wall_recycling=True,
             initial_profile="knudsen",
             max_ceiling_violation_fraction=5.0e-2,
-            metastables=MetastableConfig(branching=(0.45, 0.35, 0.50, 0.35)),
+            metastables=None if spec.use_baremetal_fp32 else MetastableConfig(branching=(0.45, 0.35, 0.50, 0.35)),
             neutral_neutral_collisions=True,
         )
         coulomb_mode = "radix-hash" if spec.use_w7_radix_hash else legacy_coulomb_mode
@@ -786,17 +786,22 @@ def build_rung_config(
             cycle_steps=5,
             ordering_mode=coulomb_mode,  # type: ignore[arg-type]
         )
-        xe2_cfg = Xe2PlusConfig(
-            enabled=True,
-            include_direct_double=True,
-            include_stepwise_xe_plus=True,
-            include_xe3=True,
+        xe2_cfg = (
+            None
+            if spec.use_baremetal_fp32
+            else Xe2PlusConfig(
+                enabled=True,
+                include_direct_double=True,
+                include_stepwise_xe_plus=True,
+                include_xe3=True,
+            )
         )
         if spec.use_baremetal_fp32:
             super_cfg = SuperParticleBridgeConfig(
                 enabled=True,
                 prefer_smem_tile=True,
                 fp32_compute=True,
+                allow_operator_split_coulomb=True,
             )
         else:
             super_cfg = None
