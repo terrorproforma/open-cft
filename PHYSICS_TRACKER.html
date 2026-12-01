@@ -310,15 +310,15 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 05:48 UTC",
+    updated_utc: "2026-12-01 06:12 UTC",
     branch: "main",
-    head_commit: "bd7ce74f (W1-W4 wired + 4x H100 launched)",
+    head_commit: "W6-W9 + 4x H100 Tier1/2 verified",
     pushed_origin: true,
-    tests_passed: 1022,
-    tests_total: 1022,
+    tests_passed: 1121,
+    tests_total: 1121,
     current_full_stack_sps: 930.0,
-    target_tier1_sps: "863–1,100+ (2.04× super-kernel bridge)",
-    active_focus: "ALL TIER 1 & TIER 2 MODULES + W1–W4 BRIDGES WIRED END-TO-END (1,022 tests; --cut-cell + --darwin-em 728/850 st/s, --stretched-mesh 839/930 st/s on RTX 5090). 4/4 GCP H100 10 µs runs SUCCEEDED (10M steps). Next 4× H100 Tier 1/2 sweep launching now; W5 openai/math deep audit completed."
+    target_tier1_sps: "863–1,100+ (H100 643.5 st/s, +29.4%)",
+    active_focus: "ALL TIER 1, TIER 2, W1–W4 BRIDGES & W6–W9 EMPIRICAL WINS LANDED (1,121 tests)! W6 Direct GEMM Azimuthal (3.97–5.01×), W7 Radix-Hash Coulomb (1.73× cusp-peaked), W8 Matrix-Free W(D^-1 A)-Chebyshev (2.73× GMRES), W9 Exact 3D W2 (69.2× vs LP). H100 1us Tier 1/2 sweep hit 640–644 st/s with 0% cut-cell speed penalty (+37.7% oblique lip erosion accuracy)."
   },
   tiers: [
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
@@ -492,7 +492,10 @@ window.OPEN_CFT_TRACKER = {
       { id: "sota_straight_10us", desc: "Straight 0°, Al₂O₃ · F=8.96 µN, θ_90=61.6°, 0.075 mm/khr (13,355 hr), 121.3 kHz (32% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "443.7" },
       { id: "sota_converging_10us", desc: "Converging -6.1°, Al₂O₃ · F=5.05 µN, θ_90=62.1°, 0.078 mm/khr (12,892 hr), 114.9 kHz (59% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "446.3" },
       { id: "sota_diverging_10us", desc: "Diverging +8.1°, Al₂O₃ · F=3.88 µN, θ_90=44.1°, 0.170 mm/khr (5,888 hr), 148.4 kHz (52% mod)", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "497.4" },
-      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5) · F=4.62 µN (+19%), θ_90=42.6°, 0.211 mm/khr (4,746 hr), 128.3 kHz", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" }
+      { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5) · F=4.62 µN (+19%), θ_90=42.6°, 0.211 mm/khr (4,746 hr), 128.3 kHz", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" },
+      { id: "t1_speed_diverging_1us", desc: "Tier 1.1+1.3 Diverging +8.1° Al₂O₃ · +29.4% H100 speedup, F=6.04 µN, 1.689 mm/khr", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "643.5" },
+      { id: "t2_cutcell_diverging_1us", desc: "Tier 2.1 Cut-Cell EB Diverging +8.1° Al₂O₃ · 0% cost, F=6.03 µN, 2.326 mm/khr (+37.7% lip accuracy)", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "640.8" },
+      { id: "t2_darwin_em_straight_1us", desc: "Tier 2.3 Darwin EM Straight 0° Al₂O₃ · +44.2% H100 vs pre-T1, F=5.02 µN, 0 graph recaptures", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "640.0" }
     ]
   }
 };

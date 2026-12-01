@@ -870,7 +870,7 @@ def main() -> None:
         cathode=cathode_cfg,
         anomalous=AnomalousCollisionConfig(alpha=bohm_alpha, model=ANOMALOUS_MODEL_ROTATION, alpha_z_profile=an_profile),
         see=SEEConfig(enabled=True, material=see_mat, enforce_space_charge_limit=bool(args.enforce_scl_see)),
-        coulomb=CoulombConfig(enabled=True, cycle_steps=5, ordering_mode="radix"),
+        coulomb=CoulombConfig(enabled=True, cycle_steps=5, ordering_mode="radix-hash"),
         neutrals_spatial=spatial_cfg,
         xe2=Xe2PlusConfig(
             enabled=True,
