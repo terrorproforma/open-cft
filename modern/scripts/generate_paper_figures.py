@@ -284,12 +284,97 @@ def make_fig4_sheath_and_brandt() -> None:
     _save(fig, "fig4_sheath_and_brandt10us")
 
 
+def make_fig5_3d3v_spokes() -> None:
+    cusp_j = REPO_ROOT / "scratch/gcp_e3_3d3v_spokes_results/e3_3d3v_spokes_cusp_h100/e3_cusp.json"
+    unif_j = REPO_ROOT / "scratch/gcp_e3_3d3v_spokes_results/e3_3d3v_spokes_uniform_h100/e3_uniform.json"
+    cusp_n = REPO_ROOT / "scratch/gcp_e3_3d3v_spokes_results/e3_3d3v_spokes_cusp_h100/e3_cusp_snapshot.npz"
+    if not (cusp_j.exists() and unif_j.exists() and cusp_n.exists()):
+        print("[fig] skipping fig5_3d3v_spokes_alpha_eff (missing E3 H100 outputs)")
+        return
+
+    dc = json.loads(cusp_j.read_text(encoding="utf-8"))
+    du = json.loads(unif_j.read_text(encoding="utf-8"))
+    zc = np.load(cusp_n)
+
+    hc = dc["history"]
+    hu = du["history"]
+    tc = np.array([h["time_ns"] for h in hc], dtype=float)
+    tu = np.array([h["time_ns"] for h in hu], dtype=float)
+
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        1, 3, figsize=(12.2, 3.85), gridspec_kw={"width_ratios": [1.05, 1.15, 1.05]}
+    )
+
+    # Panel (a): Modal electrostatic energy W_m(t) growth (Cusp m=0..4 + Uniform W_{m>=1})
+    mode_colors = ["#222222", "#d55e00", "#0072b2", "#009e73", "#cc79a7"]
+    for m in range(5):
+        wm = np.array([max(float(h["mode_energies_j"][m]), 1e-42) for h in hc], dtype=float)
+        lw = 2.0 if m in (0, 1) else 1.25
+        ax1.semilogy(tc, wm, color=mode_colors[m], lw=lw, label=f"Cusp $m={m}$")
+    w_unif_az = np.array(
+        [max(sum(float(x) for x in h["mode_energies_j"][1:]), 1e-42) for h in hu], dtype=float
+    )
+    ax1.semilogy(tu, w_unif_az, color="#e69f00", lw=1.6, ls="--", label=r"Unif. $W_{m\geq 1}$")
+    ax1.set_xlabel("Time $t$ (ns) [40,000 H100 steps]")
+    ax1.set_ylabel(r"Modal electrostatic energy $W_m$ (J)")
+    ax1.set_title("(a) Spontaneous Spoke Growth ($m=0\\dots 4$)")
+    ax1.set_xlim(0.0, 200.0)
+    ax1.set_ylim(5e-11, 6e-8)
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.92, ncol=2, fontsize=7.0)
+
+    # Panel (b): 2D (z, r) map of saturated E_theta_rms in Cusp B with B-field lines
+    r_mm = np.asarray(zc["r_m"], dtype=float) * 1e3
+    z_mm = np.asarray(zc["z_m"], dtype=float) * 1e3
+    e_th_kv = np.asarray(zc["e_theta_rms_rz"], dtype=float) * 1e-3  # shape (nr, nz)
+    br = np.asarray(zc["b_r_t"], dtype=float)
+    bz = np.asarray(zc["b_z_t"], dtype=float)
+    Z, R = np.meshgrid(z_mm, r_mm)
+    im = ax2.pcolormesh(Z, R, e_th_kv, shading="auto", cmap="inferno", vmin=0.0, vmax=np.percentile(e_th_kv, 98.5))
+    cbar = fig.colorbar(im, ax=ax2, pad=0.02, fraction=0.048)
+    cbar.set_label(r"$E_{\theta,\mathrm{rms}}$ (kV/m)", fontsize=8.2)
+    cbar.ax.tick_params(labelsize=7.5)
+    # Overlay cusp magnetic field streamlines
+    ax2.streamplot(
+        z_mm, r_mm, bz, br, color="#e6f2ff", linewidth=0.75, density=0.9, arrowsize=0.65
+    )
+    ax2.set_xlabel("Axial position $z$ (mm)")
+    ax2.set_ylabel("Radial position $r$ (mm)")
+    ax2.set_title(r"(b) Cusp $E_{\theta,\mathrm{rms}}(r,z)$ & $\mathbf{B}$-Lines")
+    ax2.set_xlim(z_mm[0], z_mm[-1])
+    ax2.set_ylim(r_mm[0], r_mm[-1])
+    ax2.grid(False)
+
+    # Panel (c): Emergent 3D3V alpha_eff(t) vs 2D local ECDI alpha_ecdi(t)
+    ae_c = np.array([max(float(h["alpha_eff_mean"]), 1e-6) for h in hc], dtype=float)
+    ac_c = np.array([max(float(h["alpha_ecdi_mean"]), 1e-6) for h in hc], dtype=float)
+    ae_u = np.array([max(float(h["alpha_eff_mean"]), 1e-6) for h in hu], dtype=float)
+    ac_u = np.array([max(float(h["alpha_ecdi_mean"]), 1e-6) for h in hu], dtype=float)
+    # Skip step 1 transient (t=0.005 ns) where alpha_eff starts at 1e-16
+    mc = tc >= 1.0
+    mu = tu >= 1.0
+    ax3.axhspan(0.01, 0.0625, color="#009e73", alpha=0.12, label=r"Hall/CFT band ($\alpha=0.01$–$1/16$)")
+    ax3.semilogy(tc[mc], ae_c[mc], color="#d55e00", lw=2.0, label=r"Cusp 3D3V $\alpha_{\mathrm{eff}}$ ($1.53\times 10^{-2}$)")
+    ax3.semilogy(tu[mu], ae_u[mu], color="#0072b2", lw=1.8, label=r"Unif. 3D3V $\alpha_{\mathrm{eff}}$ ($1.28\times 10^{-2}$)")
+    ax3.semilogy(tc[mc], ac_c[mc], color="#d55e00", lw=1.4, ls="--", label=r"Cusp 2D ECDI ($3.07\times 10^{-3}$)")
+    ax3.semilogy(tu[mu], ac_u[mu], color="#0072b2", lw=1.4, ls=":", label=r"Unif. 2D ECDI ($2.06\times 10^{-3}$)")
+    ax3.set_xlabel("Time $t$ (ns)")
+    ax3.set_ylabel(r"Effective mobility coeff. $\alpha = \nu_{\mathrm{an}}/\omega_{ce}$")
+    ax3.set_title(r"(c) Emergent $\alpha_{\mathrm{eff}}$ vs. 2D Local ECDI")
+    ax3.set_xlim(0.0, 200.0)
+    ax3.set_ylim(5e-4, 2.5e-1)
+    ax3.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.9)
+
+    fig.tight_layout()
+    _save(fig, "fig5_3d3v_spokes_alpha_eff")
+
+
 def main() -> None:
     make_fig1_energy_conservation()
     make_fig2_turner2013()
     make_fig3_ablation_3gpu()
     make_fig4_sheath_and_brandt()
-    print("[done] all 4 publication figures generated.")
+    make_fig5_3d3v_spokes()
+    print("[done] all 5 publication figures generated.")
 
 
 if __name__ == "__main__":
