@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from math import pi
+import time
 
 import numpy as np
 import pytest
@@ -757,4 +758,293 @@ def test_single_rank_domain_decomp_passthrough():
     reb = decomp.rebalance_and_migrate([particles])
     assert reb.new_splits == (0, 16)
     assert reb.imbalance_after == 0.0
+
+
+# ---------------------------------------------------------------------------
+# W6: Direct Real GEMM Azimuthal Fourier Transform parity & benchmark
+# ---------------------------------------------------------------------------
+
+
+def test_azimuthal_gemm_backend_selection_and_validation():
+    grid = Grid2D(STRAIGHT_GEOMETRY, 6, 12)
+    masks = build_mesh_masks(grid)
+
+    # Auto selects GEMM when 2 * active_max_mode + 1 < n_theta
+    s_auto_gemm = AzimuthalPoisson3D(
+        masks, AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=4), transform_backend="auto"
+    )
+    assert s_auto_gemm.resolved_transform_backend == "gemm"
+    assert s_auto_gemm._fwd_mat.shape == (16, 9)
+    assert s_auto_gemm._inv_mat.shape == (9, 16)
+    assert s_auto_gemm._dtheta_inv_mat.shape == (9, 16)
+
+    # Auto falls back to rfft at even Nyquist (2 * 8 + 1 >= 16) and odd Nyquist (2 * 7 + 1 >= 15)
+    s_auto_nyq_even = AzimuthalPoisson3D(
+        masks, AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=8), transform_backend="auto"
+    )
+    assert s_auto_nyq_even.resolved_transform_backend == "rfft"
+    assert s_auto_nyq_even._fwd_mat.shape == (16, 16)
+
+    s_auto_nyq_odd = AzimuthalPoisson3D(
+        masks, AzimuthalModeConfig(enabled=True, n_theta=15, max_mode=7), transform_backend="auto"
+    )
+    assert s_auto_nyq_odd.resolved_transform_backend == "rfft"
+    assert s_auto_nyq_odd._fwd_mat.shape == (15, 15)
+
+    # Explicit overrides honored regardless of Nyquist
+    s_force_gemm = AzimuthalPoisson3D(
+        masks, AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=8), transform_backend="gemm"
+    )
+    assert s_force_gemm.resolved_transform_backend == "gemm"
+
+    s_force_rfft = AzimuthalPoisson3D(
+        masks, AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=4), transform_backend="rfft"
+    )
+    assert s_force_rfft.resolved_transform_backend == "rfft"
+
+    # Invalid backend raises PIC2DValidationError
+    with pytest.raises(PIC2DValidationError):
+        AzimuthalPoisson3D(
+            masks,
+            AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=4),
+            transform_backend="dct",  # type: ignore[arg-type]
+        )
+    with pytest.raises(PIC2DValidationError):
+        azimuthal_mode_energies(
+            np.zeros((*grid.node_shape, 16)),
+            max_mode=4,
+            transform_backend="dct",  # type: ignore[arg-type]
+        )
+
+
+def _rel_or_abs_err(a: np.ndarray, b: np.ndarray) -> float:
+    scale = float(np.max(np.abs(b)))
+    diff = float(np.max(np.abs(a - b)))
+    return diff if scale == 0.0 else diff / scale
+
+
+@pytest.mark.parametrize("n_theta", [1, 2, 15, 16, 31, 32, 64])
+@pytest.mark.parametrize("sector_fraction", [1.0, 0.25])
+def test_azimuthal_gemm_vs_rfft_exact_parity(n_theta: int, sector_fraction: float):
+    """Verify < 1e-13 parity between GEMM and rfft across even/odd n_theta, modes, and sectors."""
+
+    grid = Grid2D(STRAIGHT_GEOMETRY, 8, 16)
+    masks = build_mesh_masks(grid)
+    dirichlet = masks.dirichlet_node.copy()
+    dirichlet[-1, :] = True
+
+    nyquist = n_theta // 2
+    candidate_modes = sorted({m for m in (0, 1, 4, nyquist) if m <= nyquist})
+
+    rng = np.random.default_rng(10_000 + 37 * n_theta + (0 if sector_fraction == 1.0 else 7))
+    rho_3d = 1.0e-3 * rng.standard_normal((*grid.node_shape, n_theta))
+    bc_3d = 50.0 * rng.standard_normal((*grid.node_shape, n_theta))
+    extra_3d = 1.0e-12 * rng.standard_normal((*grid.node_shape, n_theta))
+    raw_phi = rng.standard_normal((*grid.node_shape, n_theta))
+
+    for max_mode in candidate_modes:
+        cfg = AzimuthalModeConfig(
+            enabled=True,
+            n_theta=n_theta,
+            max_mode=max_mode,
+            sector_fraction=sector_fraction,
+        )
+        solver_gemm = AzimuthalPoisson3D(
+            masks,
+            cfg,
+            dirichlet_mask=dirichlet,
+            relative_tolerance=1e-12,
+            transform_backend="gemm",
+        )
+        solver_rfft = AzimuthalPoisson3D(
+            masks,
+            cfg,
+            dirichlet_mask=dirichlet,
+            relative_tolerance=1e-12,
+            transform_backend="rfft",
+        )
+
+        # Direct forward/inverse transform matrix parity against np.fft.rfft / irfft (< 1e-14)
+        flat_raw = raw_phi.reshape(-1, n_theta)
+        packed_raw = (flat_raw @ solver_gemm._fwd_mat).reshape(*grid.node_shape, solver_gemm._n_basis)
+        unpacked_raw = solver_gemm._unpack_modes(packed_raw)
+        rfft_raw = (
+            raw_phi.astype(np.complex128) if n_theta == 1 else np.fft.rfft(raw_phi, axis=-1)
+        )
+        assert _rel_or_abs_err(unpacked_raw, rfft_raw[:, :, : max_mode + 1]) < 1e-14
+
+        rfft_trunc = rfft_raw.copy()
+        if max_mode + 1 < rfft_trunc.shape[2]:
+            rfft_trunc[:, :, max_mode + 1 :] = 0.0
+        irfft_raw = (
+            rfft_trunc[:, :, :1].real if n_theta == 1 else np.fft.irfft(rfft_trunc, n=n_theta, axis=-1)
+        )
+        gemm_inv_raw = solver_gemm._inverse_theta_packed(packed_raw, solver_gemm._inv_mat)
+        assert _rel_or_abs_err(gemm_inv_raw, irfft_raw) < 1e-14
+
+        # Full 3D solve with 3D Dirichlet BCs + extra nodal source
+        res_g = solver_gemm.solve(rho_3d, boundary_phi_3d=bc_3d, extra_source_3d=extra_3d)
+        res_r = solver_rfft.solve(rho_3d, boundary_phi_3d=bc_3d, extra_source_3d=extra_3d)
+
+        assert _rel_or_abs_err(res_g.phi_v, res_r.phi_v) < 1e-13
+        assert _rel_or_abs_err(res_g.e_r_v_per_m, res_r.e_r_v_per_m) < 1e-13
+        assert _rel_or_abs_err(res_g.e_theta_v_per_m, res_r.e_theta_v_per_m) < 1e-13
+        assert _rel_or_abs_err(res_g.e_z_v_per_m, res_r.e_z_v_per_m) < 1e-13
+        assert _rel_or_abs_err(res_g.phi_modes, res_r.phi_modes) < 1e-13
+        assert _rel_or_abs_err(res_g.mode_energies_j, res_r.mode_energies_j) < 1e-13
+
+        # Direct electric_field_3d parity on unfiltered 3D potential
+        er_g, et_g, ez_g = solver_gemm.electric_field_3d(raw_phi)
+        er_r, et_r, ez_r = solver_rfft.electric_field_3d(raw_phi)
+        assert _rel_or_abs_err(er_g, er_r) < 1e-13
+        assert _rel_or_abs_err(et_g, et_r) < 1e-13
+        assert _rel_or_abs_err(ez_g, ez_r) < 1e-13
+
+        # azimuthal_mode_energies parity (both L2 spectral power and physical electrostatic energy)
+        l2_g = azimuthal_mode_energies(
+            raw_phi, sector_fraction=sector_fraction, max_mode=max_mode, transform_backend="gemm"
+        )
+        l2_r = azimuthal_mode_energies(
+            raw_phi, sector_fraction=sector_fraction, max_mode=max_mode, transform_backend="rfft"
+        )
+        assert _rel_or_abs_err(l2_g, l2_r) < 1e-13
+
+        phys_g = azimuthal_mode_energies(
+            res_g.phi_v,
+            masks=masks,
+            sector_fraction=sector_fraction,
+            max_mode=max_mode,
+            transform_backend="gemm",
+        )
+        phys_r = azimuthal_mode_energies(
+            res_r.phi_v,
+            masks=masks,
+            sector_fraction=sector_fraction,
+            max_mode=max_mode,
+            transform_backend="rfft",
+        )
+        assert _rel_or_abs_err(phys_g, phys_r) < 1e-13
+        assert _rel_or_abs_err(phys_g, res_g.mode_energies_j) < 1e-13
+
+
+def test_azimuthal_gemm_vs_rfft_cft_dielectric_parity():
+    """Verify < 1e-13 GEMM vs rfft parity on stepped CFT geometry with dielectric wall."""
+
+    grid = Grid2D(CFT_GEOMETRY, 12, 36)
+    diel = DielectricWallConfig(enabled=True, relative_permittivity=9.8, backing_potential_v=0.0)
+    masks = build_mesh_masks(grid, dielectric=diel)
+    cfg = AzimuthalModeConfig(enabled=True, n_theta=16, max_mode=4, sector_fraction=1.0)
+    rng = np.random.default_rng(2026)
+    rho_3d = 1.0e-3 * rng.standard_normal((*grid.node_shape, cfg.n_theta))
+    pots = BoundaryPotentials(anode_v=250.0, exit_v=10.0)
+
+    res_g = AzimuthalPoisson3D(masks, cfg, relative_tolerance=1e-12, transform_backend="gemm").solve(
+        rho_3d, pots
+    )
+    res_r = AzimuthalPoisson3D(masks, cfg, relative_tolerance=1e-12, transform_backend="rfft").solve(
+        rho_3d, pots
+    )
+
+    assert _rel_or_abs_err(res_g.phi_v, res_r.phi_v) < 1e-13
+    assert _rel_or_abs_err(res_g.e_r_v_per_m, res_r.e_r_v_per_m) < 1e-13
+    assert _rel_or_abs_err(res_g.e_theta_v_per_m, res_r.e_theta_v_per_m) < 1e-13
+    assert _rel_or_abs_err(res_g.e_z_v_per_m, res_r.e_z_v_per_m) < 1e-13
+    assert _rel_or_abs_err(res_g.mode_energies_j, res_r.mode_energies_j) < 1e-13
+
+
+def test_azimuthal_gemm_speedup_benchmark_32x64x64():
+    """Benchmark Direct Real GEMM vs rfft on 32x64x64 (max_mode=4) and confirm speedup."""
+
+    grid = Grid2D(STRAIGHT_GEOMETRY, 32, 64)
+    masks = build_mesh_masks(grid)
+    cfg = AzimuthalModeConfig(enabled=True, n_theta=64, max_mode=4, sector_fraction=1.0)
+    solver_gemm = AzimuthalPoisson3D(masks, cfg, relative_tolerance=1e-12, transform_backend="gemm")
+    solver_rfft = AzimuthalPoisson3D(masks, cfg, relative_tolerance=1e-12, transform_backend="rfft")
+
+    rng = np.random.default_rng(64)
+    rho_3d = 1.0e-3 * rng.standard_normal((*grid.node_shape, cfg.n_theta))
+    pots = BoundaryPotentials(anode_v=200.0, exit_v=0.0)
+
+    # Warmup & parity check
+    res_g = solver_gemm.solve(rho_3d, pots)
+    res_r = solver_rfft.solve(rho_3d, pots)
+    err_phi = _rel_or_abs_err(res_g.phi_v, res_r.phi_v)
+    err_er = _rel_or_abs_err(res_g.e_r_v_per_m, res_r.e_r_v_per_m)
+    err_et = _rel_or_abs_err(res_g.e_theta_v_per_m, res_r.e_theta_v_per_m)
+    err_ez = _rel_or_abs_err(res_g.e_z_v_per_m, res_r.e_z_v_per_m)
+    err_en = _rel_or_abs_err(res_g.mode_energies_j, res_r.mode_energies_j)
+    assert max(err_phi, err_er, err_et, err_ez, err_en) < 1e-13
+
+    n_solve = 25
+    t0 = time.perf_counter()
+    for _ in range(n_solve):
+        solver_gemm.solve(rho_3d, pots)
+    t_solve_gemm = (time.perf_counter() - t0) / n_solve
+
+    t0 = time.perf_counter()
+    for _ in range(n_solve):
+        solver_rfft.solve(rho_3d, pots)
+    t_solve_rfft = (time.perf_counter() - t0) / n_solve
+
+    n_efield = 30
+    t0 = time.perf_counter()
+    for _ in range(n_efield):
+        solver_gemm.electric_field_3d(res_g.phi_v)
+    t_efield_gemm = (time.perf_counter() - t0) / n_efield
+
+    t0 = time.perf_counter()
+    for _ in range(n_efield):
+        solver_rfft.electric_field_3d(res_r.phi_v)
+    t_efield_rfft = (time.perf_counter() - t0) / n_efield
+
+    n_energy = 40
+    t0 = time.perf_counter()
+    for _ in range(n_energy):
+        azimuthal_mode_energies(res_g.phi_v, max_mode=4, transform_backend="gemm")
+    t_energy_gemm = (time.perf_counter() - t0) / n_energy
+
+    t0 = time.perf_counter()
+    for _ in range(n_energy):
+        azimuthal_mode_energies(res_r.phi_v, max_mode=4, transform_backend="rfft")
+    t_energy_rfft = (time.perf_counter() - t0) / n_energy
+
+    n_xform = 80
+    flat_rho = rho_3d.reshape(-1, cfg.n_theta)
+    t0 = time.perf_counter()
+    for _ in range(n_xform):
+        p = flat_rho @ solver_gemm._fwd_mat
+        _ = (p @ solver_gemm._inv_mat).reshape(rho_3d.shape)
+    t_xform_gemm = (time.perf_counter() - t0) / n_xform
+
+    t0 = time.perf_counter()
+    for _ in range(n_xform):
+        fm = np.fft.rfft(rho_3d, axis=-1)
+        fm[:, :, 5:] = 0.0
+        _ = np.fft.irfft(fm, n=cfg.n_theta, axis=-1)
+    t_xform_rfft = (time.perf_counter() - t0) / n_xform
+
+    solve_speedup = t_solve_rfft / t_solve_gemm
+    efield_speedup = t_efield_rfft / t_efield_gemm
+    energy_speedup = t_energy_rfft / t_energy_gemm
+    xform_speedup = t_xform_rfft / t_xform_gemm
+
+    print(
+        "\n[W6 GEMM vs rfft benchmark 32x64x64, max_mode=4]\n"
+        f"  parity:    phi={err_phi:.2e} E_r={err_er:.2e} E_theta={err_et:.2e} "
+        f"E_z={err_ez:.2e} energies={err_en:.2e}\n"
+        f"  fwd+inv:   GEMM={t_xform_gemm * 1e3:.3f} ms vs rfft={t_xform_rfft * 1e3:.3f} ms "
+        f"({xform_speedup:.2f}x)\n"
+        f"  efield_3d: GEMM={t_efield_gemm * 1e3:.3f} ms vs rfft={t_efield_rfft * 1e3:.3f} ms "
+        f"({efield_speedup:.2f}x)\n"
+        f"  energies:  GEMM={t_energy_gemm * 1e3:.3f} ms vs rfft={t_energy_rfft * 1e3:.3f} ms "
+        f"({energy_speedup:.2f}x)\n"
+        f"  solve:     GEMM={t_solve_gemm * 1e3:.3f} ms vs rfft={t_solve_rfft * 1e3:.3f} ms "
+        f"({solve_speedup:.2f}x)"
+    )
+
+    assert solve_speedup > 1.2
+    assert efield_speedup > 1.5
+    assert energy_speedup > 1.2
+    assert xform_speedup > 2.0
+
 
