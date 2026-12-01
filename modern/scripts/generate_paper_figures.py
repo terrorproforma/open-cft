@@ -165,7 +165,7 @@ def make_fig3_ablation_3gpu() -> None:
 
     ax1.axhline(1.0, color="#b42318", ls=":", lw=1.4, label="1.0 ns/p-step barrier")
     ax1.axvline(7.5, color="#666666", ls="--", lw=1.0, alpha=0.6)
-    ax1.text(7.65, 5.2, "T1.2 / T3\nbare-metal", fontsize=7.8, color="#444444")
+    ax1.text(7.65, 5.2, "Fused CUDA /\nFP32 SoA", fontsize=7.8, color="#444444")
     ax1.set_xticks(x)
     ax1.set_xticklabels(short_ids)
     ax1.set_xlabel("Optimization & Physics Ablation Rung")
@@ -215,7 +215,7 @@ def make_fig4_sheath_and_brandt() -> None:
     ax1.set_ylabel("Sheath Potential L2 Error (mV)", color="#0072b2")
     ax1.set_xticks(xpos)
     ax1.set_xticklabels(labels, fontsize=8.0)
-    ax1.set_title("(a) T2.2 Stretched-Mesh Sheath Convergence (H100)")
+    ax1.set_title("(a) Stretched-Mesh Sheath Convergence (H100)")
     for b, val in zip(bars, l2_mv):
         ax1.text(b.get_x() + b.get_width() / 2, val * 1.15, f"{val:.1f}", ha="center", va="bottom", fontsize=7.5, color="#005082")
 
