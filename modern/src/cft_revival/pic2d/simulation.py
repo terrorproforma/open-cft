@@ -267,6 +267,12 @@ class PIC2DConfig:
     resampling_interval_steps: int = 0
     # Impact #3: Opt-in mixed-precision FP32 compute + fused push-deposit (None or enabled=False leaves legacy untouched).
     mixed_precision: Any = None
+    # Section B1: Opt-in self-consistent local ECDI anomalous transport closure alpha(r, z, t).
+    local_ecdi: Any = None
+    # Section B2: Opt-in ceramic channel wall sputtering & breakthrough lifetime accumulator.
+    sputtering: Any = None
+    # Section B3: Opt-in anode RLC PPU filter + hollow-cathode keeper external circuit coupling.
+    external_circuit: Any = None
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt_s) or self.dt_s <= 0.0:
@@ -318,6 +324,21 @@ class PIC2DConfig:
 
             if not isinstance(self.mixed_precision, MixedPrecisionConfig):
                 raise PIC2DValidationError("mixed_precision must be a MixedPrecisionConfig")
+        if self.local_ecdi is not None:
+            from .ecdi_closure import LocalECDIConfig
+
+            if not isinstance(self.local_ecdi, LocalECDIConfig):
+                raise PIC2DValidationError("local_ecdi must be a LocalECDIConfig")
+        if self.sputtering is not None:
+            from .sputtering import SputterConfig
+
+            if not isinstance(self.sputtering, SputterConfig):
+                raise PIC2DValidationError("sputtering must be a SputterConfig")
+        if self.external_circuit is not None:
+            from .external_circuit import ExternalCircuitConfig
+
+            if not isinstance(self.external_circuit, ExternalCircuitConfig):
+                raise PIC2DValidationError("external_circuit must be an ExternalCircuitConfig")
         if self.neutral_inventory is not None and (self.mcc is None or self.mcc.neutral_density_per_m3 <= 0.0):
             raise PIC2DValidationError("neutral_inventory requires an MCC configuration with a positive neutral density")
         if not isfinite(self.macro_weight) or self.macro_weight <= 0.0:
@@ -374,7 +395,10 @@ class PIC2DConfig:
           | ({} if not self.dielectric_active else {"dielectric": self.dielectric.to_dict()}) \
           | ({} if not self.field_scheme_active else {"field_scheme": self.field_scheme.to_dict()}) \
           | ({} if not self.resampling_active else {"resampling": self.resampling.to_dict(), "resampling_interval_steps": self.resampling_interval_steps}) \
-          | ({} if not self.mixed_precision_active else {"mixed_precision": self.mixed_precision.to_dict()})  # type: ignore[union-attr]
+          | ({} if not self.mixed_precision_active else {"mixed_precision": self.mixed_precision.to_dict()}) \
+          | ({} if not self.local_ecdi_active else {"local_ecdi": self.local_ecdi.to_dict()}) \
+          | ({} if not self.sputtering_active else {"sputtering": self.sputtering.to_dict()}) \
+          | ({} if not self.external_circuit_active else {"external_circuit": self.external_circuit.to_dict()})  # type: ignore[union-attr]
         # (each key is present only when its option is on, so v1.0-v1.3 config identities are unchanged;
         #  v2.0.5: K = 1 keeps every v2.0.x identity, K != 1 is part of the identity;
         #  v2.5.0: the spatial neutral block (model name + parameters) enters only when declared)
@@ -468,6 +492,24 @@ class PIC2DConfig:
         """Impact #3: mixed-precision FP32 compute + fused push-deposit is enabled."""
 
         return self.mixed_precision is not None and bool(self.mixed_precision.enabled)
+
+    @property
+    def local_ecdi_active(self) -> bool:
+        """Section B1: self-consistent local ECDI anomalous transport closure is enabled."""
+
+        return self.local_ecdi is not None and bool(self.local_ecdi.enabled)
+
+    @property
+    def sputtering_active(self) -> bool:
+        """Section B2: ceramic channel wall sputtering & erosion lifetime tally is enabled."""
+
+        return self.sputtering is not None and bool(self.sputtering.enabled)
+
+    @property
+    def external_circuit_active(self) -> bool:
+        """Section B3: anode RLC PPU filter + cathode keeper external circuit is enabled."""
+
+        return self.external_circuit is not None and bool(self.external_circuit.enabled)
 
     def coulomb_step(self, step: int) -> bool:
         """v2.4.0: the Coulomb cycle runs at the end of step ``step`` (every ``cycle_steps`` steps, like the ion subcycle rule)."""
@@ -3379,6 +3421,24 @@ class Simulation:
         """Instantaneous dielectric surface charge per node (C), without pulling the particles."""
 
         return self.backend.surface_charge_map()
+
+    def local_ecdi_summary(self) -> dict[str, float] | None:
+        """Summary statistics of the local ECDI anomalous transport field ``alpha(r, z)``, if active."""
+
+        fn = getattr(self.backend, "local_ecdi_summary", None)
+        return None if fn is None else fn()
+
+    def erosion_summary(self) -> dict[str, Any] | None:
+        """Axial ceramic wall sputtering erosion profile and breakthrough lifetime, if active."""
+
+        fn = getattr(self.backend, "erosion_summary", None)
+        return None if fn is None else fn()
+
+    def external_circuit_summary(self) -> dict[str, Any] | None:
+        """Current state and telemetry of the anode RLC + cathode keeper external circuit, if active."""
+
+        fn = getattr(self.backend, "external_circuit_summary", None)
+        return None if fn is None else fn()
 
     def step_graph_state(self) -> bool | str:
         """CUDA-graph state of the step: ``True`` (captured), ``"lazy"`` (enabled, captured on the first step), ``False``."""

@@ -35,6 +35,7 @@ from .mcc import MAX_EXCITATION_LEVELS, NullCollisionMCC, XenonCrossSections
 from .mesh import MeshMasks
 from .neutrals_spatial import NEUTRAL_RNG_STREAM, NEUTRAL_SPATIAL_LEDGER_KEYS, SINK_FIXED_POINT
 from .models import (
+    BoundaryPotentials,
     ELECTRON_MASS_KG,
     ELEMENTARY_CHARGE_C,
     EPSILON_0_F_PER_M,
@@ -1504,12 +1505,14 @@ if wp is not None:
         alpha_dt_e_over_m: F64, stats: wp.array(dtype=F64), tally_slot: int, mass_weight: F64, mode: int,
         alpha_z: wp.array(dtype=F64), use_alpha_z: int, dt_e_over_m: F64,
         e_weight: wp.array(dtype=F64), weighted: int,
+        alpha_2d: wp.array(dtype=F64), use_alpha_2d: int,
     ):
         # v1.4 sensitivity hook: speed-preserving velocity change with probability 1 - exp(-alpha omega_ce dt) at
         # the particle's |B| (same map as the CPU reference).  mode 0 = isotropic redirect (v1.4, also randomises
         # v_parallel); mode 1 = v2.1.0 rotation of the perpendicular velocity about B by a uniform random angle
         # (Brandt et al. 2016: v_parallel and |v| unchanged, gyro-centre shifted).
-        # Optional spatially-resolved axial profile alpha(z) (use_alpha_z=1) sampled from Pillar 3 ECDI scans.
+        # Optional spatially-resolved axial profile alpha(z) (use_alpha_z=1) or 2D local ECDI field alpha(r, z)
+        # (use_alpha_2d=1, Section B1 Lafleur-Baalrud-Chabert closure).
         p = wp.tid()
         hit = F64(0.0)
         dpz = F64(0.0)
@@ -1533,7 +1536,15 @@ if wp is not None:
             bx = w00 * b_r[n00] + w10 * b_r[n00 + stride] + w01 * b_r[n00 + 1] + w11 * b_r[n00 + stride + 1]
             bz = w00 * b_z[n00] + w10 * b_z[n00 + stride] + w01 * b_z[n00 + 1] + w11 * b_z[n00 + stride + 1]
             rate_coeff = alpha_dt_e_over_m
-            if use_alpha_z != 0:
+            if use_alpha_2d != 0:
+                alpha_local = (
+                    w00 * alpha_2d[n00]
+                    + w10 * alpha_2d[n00 + stride]
+                    + w01 * alpha_2d[n00 + 1]
+                    + w11 * alpha_2d[n00 + stride + 1]
+                )
+                rate_coeff = alpha_local * dt_e_over_m
+            elif use_alpha_z != 0:
                 alpha_local = (F64(1.0) - t) * alpha_z[j] + t * alpha_z[j + 1]
                 rate_coeff = alpha_local * dt_e_over_m
             probability = F64(1.0) - wp.exp(-rate_coeff * wp.sqrt(bx * bx + bz * bz))
@@ -2255,6 +2266,16 @@ class WarpBackend:
         inverse_volume = np.zeros(grid.node_shape)
         inverse_volume[masks.plasma_node] = 1.0 / (ELEMENTARY_CHARGE_C * self._shape_vol_m3[masks.plasma_node])
         self.inverse_volume = f64(inverse_volume)
+        inv_shape_vol_m3 = np.zeros(grid.node_shape, dtype=np.float64)
+        inv_shape_vol_m3[masks.plasma_node] = 1.0 / self._shape_vol_m3[masks.plasma_node]
+        self._inv_shape_vol_dev = f64(inv_shape_vol_m3)
+        self._anode_mask_dev = i32(masks.anode_node)
+        self._active_potentials = config.potentials
+        self._current_anode_v = float(config.potentials.anode_v)
+        self._wall_radius_per_col = np.asarray(
+            grid.r_m[np.minimum(masks.top_plasma_cell + 1, self.nr)], dtype=np.float64
+        )
+        self._sputter_start_time_s = 0.0
         # v2.0.4: occupancy floor of the runtime omega_pe dt statistic as a deposited charge (a run constant: safe inside the CUDA graph)
         self.omega_pe_gate_min_charge_c = float(omega_pe_gate_min_macro_particles(config) * ELEMENTARY_CHARGE_C * config.macro_weight)
         zeros = lambda dtype=wp.float64: wp.zeros(self.node_count, dtype=dtype, device=dev)  # noqa: E731
@@ -2352,6 +2373,37 @@ class WarpBackend:
                 ion_subcycle=config.ion_subcycle,
                 device=dev,
             )
+        # Section B1: self-consistent local ECDI anomalous transport closure alpha(r, z, t)
+        self.local_ecdi: Any = None
+        if config.local_ecdi_active:
+            from .ecdi_closure import WarpLocalECDIStage
+
+            self.local_ecdi = WarpLocalECDIStage(
+                config.local_ecdi,
+                self.node_count,
+                dev,
+                ion_mass_kg=self.ion.mass_kg,
+                plasma_node_mask=masks.plasma_node,
+            )
+        # Section B2: ceramic channel wall sputtering & breakthrough lifetime accumulator
+        self.sputter: Any = None
+        if config.sputtering_active:
+            from .sputtering import WarpSputterStage
+
+            body_r = grid.geometry.body_dielectric_radius_m if masks.has_plume else None
+            self.sputter = WarpSputterStage(
+                config.sputtering,
+                self.nz,
+                dev,
+                body_dielectric_radius_m=body_r,
+            )
+        # Section B3: anode RLC PPU filter + hollow-cathode keeper external circuit coupling
+        self.external_circuit: Any = None
+        if config.external_circuit_active:
+            from .external_circuit import ExternalCircuitSolver
+
+            self.external_circuit = ExternalCircuitSolver(config.external_circuit)
+            self.set_anode_potential(self.external_circuit.state.v_anode_v)
         self.diag_steps = 0
         self.diagnostic_generation = 0     # v2.0.2: incremented by every reset_diagnostics (window bridging)
         self._far_flat = np.flatnonzero(masks.far_field_node.ravel())   # v2.0.2: far-field node rows of the window sums
@@ -2682,6 +2734,77 @@ class WarpBackend:
         wp.copy(self.inject_ctrl, wp.array(
             np.array([float(self.state_meta["injection_carry"]), 0.0, self.emission_rate_per_step]), dtype=wp.float64, device=self.device))
 
+    def set_anode_potential(self, v_anode_v: float) -> None:
+        """Update the Dirichlet anode potential in-place on device (CUDA-graph-safe)."""
+
+        from .external_circuit import update_boundary_potential_device
+
+        v_val = float(v_anode_v)
+        if not isfinite(v_val):
+            raise PIC2DValidationError("v_anode_v must be finite")
+        self._current_anode_v = v_val
+        self._active_potentials = BoundaryPotentials(anode_v=v_val, exit_v=self.config.potentials.exit_v)
+        dev = self.device
+        if self.prod_ecsim is not None:
+            update_boundary_potential_device(self.prod_ecsim.d_boundary, self._anode_mask_dev, v_val, dev)
+        elif self.gpu_poisson is not None:
+            update_boundary_potential_device(self.gpu_poisson.boundary, self._anode_mask_dev, v_val, dev)
+            if not self.gpu_poisson.ecsim:
+                wp.launch(
+                    matvec_kernel,
+                    dim=self.node_count,
+                    inputs=[
+                        self.gpu_poisson.boundary,
+                        self.gpu_poisson.unknown,
+                        self.gpu_poisson.cond_r,
+                        self.gpu_poisson.cond_z,
+                        self.nr,
+                        self.nz,
+                        self.gpu_poisson.offset,
+                    ],
+                    device=dev,
+                )
+        elif self.device_direct is not None:
+            update_boundary_potential_device(self.device_direct.boundary, self._anode_mask_dev, v_val, dev)
+            wp.launch(
+                matvec_kernel,
+                dim=self.node_count,
+                inputs=[
+                    self.device_direct.boundary,
+                    self.device_direct.unknown,
+                    self.device_direct.cond_r,
+                    self.device_direct.cond_z,
+                    self.nr,
+                    self.nz,
+                    self.device_direct.offset,
+                ],
+                device=dev,
+            )
+
+    def local_ecdi_summary(self) -> dict[str, float] | None:
+        """Summary statistics of the local ECDI anomalous transport field ``alpha(r, z)``, if active."""
+
+        if self.local_ecdi is None:
+            return None
+        self.flush()
+        return self.local_ecdi.summary_cpu()
+
+    def erosion_summary(self) -> dict[str, Any] | None:
+        """Axial ceramic wall sputtering erosion profile and breakthrough lifetime, if active."""
+
+        if self.sputter is None:
+            return None
+        self.flush()
+        elapsed = max(self.time_s - self._sputter_start_time_s, 0.0)
+        return self.sputter.summary_cpu(self._wall_radius_per_col, self.masks.grid.dz_m, elapsed)
+
+    def external_circuit_summary(self) -> dict[str, Any] | None:
+        """Current state and telemetry of the anode RLC + cathode keeper external circuit, if active."""
+
+        if self.external_circuit is None:
+            return None
+        return self.external_circuit.summary()
+
     def charge_maps(self) -> tuple[np.ndarray, np.ndarray]:
         """v2.0: node charge maps from the last deposit (positions at the start of the last step)."""
 
@@ -2747,6 +2870,13 @@ class WarpBackend:
         elif state.neutral_particles is not None:
             raise PIC2DValidationError("state carries spatial neutrals but the configuration has none")
         self.stats.zero_()
+        if self.local_ecdi is not None:
+            self.local_ecdi.reset()
+        if self.sputter is not None:
+            self.sputter.reset()
+            self._sputter_start_time_s = float(state.time_s)
+        if self.external_circuit is not None:
+            self.set_anode_potential(self.external_circuit.state.v_anode_v)
         if self._fast_append is not None:
             self._fast_append.reset_counters()
         self.steps_since_sync = 0
@@ -2927,11 +3057,15 @@ class WarpBackend:
             or self.prod_ecsim.precond_update_interval <= 1
             or (step_index % self.prod_ecsim.precond_update_interval == 0)
         )
+        ecdi_step = (
+            self.local_ecdi is not None
+            and (step_index % self.local_ecdi.config.update_interval_steps == 0)
+        )
         if use_step_graph:
-            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e, update_precond)
+            self._step_graph_launch(ion_step, redo_ions, accumulate, moments, coulomb_step, neutral_step, sort_step, redo_e, update_precond, ecdi_step)
         else:
             self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=False, coulomb_step=coulomb_step,
-                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=True)
+                              neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=True, ecdi_step=ecdi_step)
         if self.device_direct is not None and self.steps_since_sync + 1 >= self.sync_interval:
             self.device_direct.queue_residual_check()  # read and enforced in _sync (outside the captured step)
         if self.prod_ecsim is not None and use_step_graph and self.steps_since_sync + 1 >= self.sync_interval:
@@ -2968,12 +3102,13 @@ class WarpBackend:
         return None
 
     def _step_graph_launch(self, ion_step: bool, redo_ions: bool, accumulate: bool, moments: bool, coulomb_step: bool = False,
-                           neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True, update_precond: bool = True) -> None:
+                           neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True, update_precond: bool = True,
+                           ecdi_step: bool = False) -> None:
         """Replay (capturing on first use) the CUDA graph of this step variant for the current particle arrays."""
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, ecdi_step, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
@@ -2982,10 +3117,18 @@ class WarpBackend:
                 wp.load_module(module=sys.modules[__name__], device=self.device)   # no module loads inside a capture
                 if self.ion_mcc is not None:
                     wp.load_module(module=warp_ion_mcc, device=self.device)
-                if self.see_active:
+                if self.see_active or self.sputter is not None:
                     from . import warp_see
 
                     wp.load_module(module=warp_see, device=self.device)
+                if self.local_ecdi is not None:
+                    from . import ecdi_closure
+
+                    wp.load_module(module=ecdi_closure, device=self.device)
+                if self.sputter is not None:
+                    from . import sputtering
+
+                    wp.load_module(module=sputtering, device=self.device)
                 if self.coulomb is not None:
                     from . import warp_coulomb
 
@@ -3024,7 +3167,8 @@ class WarpBackend:
             try:
                 with wp.ScopedCapture(device=self.device) as capture:
                     self._launch_step(ion_step, redo_ions, accumulate, moments=moments, fixed_shape=True, coulomb_step=coulomb_step,
-                                      neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=update_precond)
+                                      neutral_step=neutral_step, sort_step=sort_step, redo_e=redo_e, update_precond=update_precond,
+                                      ecdi_step=ecdi_step)
             finally:
                 self.profile = profile
             graph = capture.graph
@@ -3036,7 +3180,7 @@ class WarpBackend:
 
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
                      coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True,
-                     update_precond: bool = True) -> None:
+                     update_precond: bool = True, ecdi_step: bool = False) -> None:
         """Issue every device operation of one step.
 
         With ``fixed_shape`` the launch dimensions are the array capacities and nothing
@@ -3163,13 +3307,24 @@ class WarpBackend:
             wp.launch(host_source_kernel, dim=self.node_count, inputs=[self.q_e, self.q_i, self.ratio, self.surface, self.source_dev], device=dev)
             source = self.source_dev.numpy().reshape(grid.node_shape)
             self._record_d2h_bytes(self.node_count * 8)
-            result = self.host_poisson.solve(source, config.potentials)  # type: ignore[union-attr]
+            result = self.host_poisson.solve(source, self._active_potentials)  # type: ignore[union-attr]
             iterations = result.diagnostics.iterations
             wp.copy(self.phi, wp.array(result.phi_v.ravel(), dtype=wp.float64, device=dev))
             self.sync_count += 1
         self.last_iterations = iterations
         self._mark("poisson")
         wp.launch(efield_kernel, dim=self.node_count, inputs=[self.phi, self.code_r, self.code_z, grid.dr_m, grid.dz_m, self.nz, self.e_r, self.e_z], device=dev)
+        if self.local_ecdi is not None and ecdi_step:
+            self.local_ecdi.launch(
+                self.q_e,
+                self._inv_shape_vol_dev,
+                self.e_r,
+                self.e_z,
+                self.b_r,
+                self.b_z,
+                self.plasma_node,
+                do_relax=True,
+            )
         wp.launch(peak_density_kernel, dim=self.node_count, inputs=[self.q_e, self.inverse_volume, self.omega_pe_gate_min_charge_c, self.stats, STATS_PEAK_DENSITY, STATS_PEAK_DENSITY_RESOLVED],
                   device=dev)
 
@@ -3307,17 +3462,22 @@ class WarpBackend:
                 model.launch_fast_hand_off(ions, self.slots, i_dim, config.neutrals_spatial.time_acceleration * config.macro_weight)   # type: ignore[union-attr]
             self._mark("ion-mcc")
 
-        if config.anomalous is not None and e_dim:
-            # v1.4 hook: Bohm-type scattering after the push, before the MCC (as the CPU reference)
+        if (config.anomalous is not None or self.local_ecdi is not None) and e_dim:
+            # v1.4 hook: Bohm-type / Section B1 local ECDI scattering after the push, before the MCC
             dt_e_over_m = dt * ELEMENTARY_CHARGE_C / ELECTRON_MASS_KG
+            alpha_scalar = config.anomalous.alpha if config.anomalous is not None else 0.0
+            bohm_mode = (1 if config.anomalous.rotation else 0) if config.anomalous is not None else 1
+            alpha_2d = self.local_ecdi.d_alpha_node if self.local_ecdi is not None else self.dummy_f64
+            use_alpha_2d = 1 if self.local_ecdi is not None else 0
             wp.launch(
                 bohm_kernel, dim=padded_dim(e_dim, PARTICLE_BLOCK), block_dim=PARTICLE_BLOCK,
                 inputs=[electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags, self.slots,
                         self.seed_table, self.step_counter, self.b_r, self.b_z, grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
-                        config.anomalous.alpha * dt_e_over_m, self.stats, STATS_ANOMALOUS,
-                        ELECTRON_MASS_KG * config.macro_weight, 1 if config.anomalous.rotation else 0,
+                        alpha_scalar * dt_e_over_m, self.stats, STATS_ANOMALOUS,
+                        ELECTRON_MASS_KG * config.macro_weight, bohm_mode,
                         self.anomalous_alpha_z, 1 if self.anomalous_use_z else 0, dt_e_over_m,
-                        electrons.weight_mult, 1 if self.weighted_particles else 0],
+                        electrons.weight_mult, 1 if self.weighted_particles else 0,
+                        alpha_2d, use_alpha_2d],
                 device=dev,
             )
 
@@ -3398,6 +3558,42 @@ class WarpBackend:
                       device=dev)
             wp.launch(add_injected_slots_kernel, dim=1, inputs=[self.slots, self.inject_ctrl], device=dev)
             wp.launch(carry_kernel, dim=1, inputs=[self.inject_ctrl, self.stats, STATS_CARRY], device=dev)
+        if self.sputter is not None and ion_step and i_dim:
+            # Section B2: tally ceramic channel sputtering BEFORE SEE clears see_hit_i; clear flag ourselves if ion SEE is off.
+            self.sputter.launch(
+                r=ions.r,
+                z=ions.z,
+                vr=ions.vr,
+                vt=ions.vt,
+                vz=ions.vz,
+                wall_hit=self.see_hit_i,
+                slots=self.slots,
+                slot=1,
+                dim=i_dim,
+                e_r=self.e_r,
+                e_z=self.e_z,
+                b_r=self.b_r,
+                b_z=self.b_z,
+                dr=grid.dr_m,
+                dz=grid.dz_m,
+                z_min=geometry.z_min_m,
+                nr=self.nr,
+                plasma_cell=self.plasma_cell,
+                charge=self.ion.charge_c,
+                ion_mass=self.ion.mass_kg,
+                base_weight=config.macro_weight,
+                dt=dt * config.ion_subcycle,
+                charge_state=ions.charge_state,
+                weight_mult=ions.weight_mult,
+                weighted=self.weighted_particles,
+                phi_arr=self.phi,
+                fold_map=self.tsc_fold_map,
+                ec_gather=(1 if self.ec_gather_active else 0),
+                shape_order=self.shape_order,
+                pusher_mode=self.pusher_mode_int,
+                clear_flag=(0 if self.see_ion_induced else 1),
+            )
+            self._mark("sputter")
         if self.see_active:
             # v2.2.0: the wall's secondaries join last (as the CPU reference appends them after MCC and injection); the
             # stage reads the pre-push arrays of the flagged dead slots (untouched by every kernel above) and this
@@ -3490,7 +3686,7 @@ class WarpBackend:
                 # v1.4: the injection count and carry are device-side (fixed-shape step)
                 self.injected_since_sync = int(stats[STATS_INJECTED])
                 self.state_meta["injection_carry"] = float(stats[STATS_CARRY])
-            if config.anomalous is not None:
+            if config.anomalous is not None or self.local_ecdi is not None:
                 cumulative["anomalous"] = cumulative.get("anomalous", 0.0) + float(stats[STATS_ANOMALOUS])
             add = lambda key, value: cumulative.__setitem__(key, cumulative.get(key, 0.0) + float(value))  # noqa: E731
             for base, pz_base, label in ((STATS_E_WCOUNTS, STATS_E_PZ, "electrons"), (STATS_I_WCOUNTS, STATS_I_PZ, "ions")):
@@ -3501,9 +3697,19 @@ class WarpBackend:
                 add(f"pz_anode_{label}", stats[pz_base])
                 add(f"pz_exit_{label}", stats[pz_base + 1])
                 add(f"pz_wall_{label}", stats[pz_base + 2])
+            if self.external_circuit is not None and self.steps_since_sync > 0:
+                dt_sync = float(self.steps_since_sync) * config.dt_s
+                i_discharge_a = (
+                    (float(stats[STATS_E_WCOUNTS]) - float(stats[STATS_I_WCOUNTS]))
+                    * ELEMENTARY_CHARGE_C
+                    * config.macro_weight
+                    / dt_sync
+                )
+                ckt_state = self.external_circuit.step(dt_sync, i_discharge_a)
+                self.set_anode_potential(ckt_state.v_anode_v)
             add("pz_impulse", stats[STATS_PZ_IMPULSE])
             add("pz_impulse_electric", stats[STATS_PZ_ELECTRIC])
-            if self.mcc is not None or config.anomalous is not None:
+            if self.mcc is not None or config.anomalous is not None or self.local_ecdi is not None:
                 add("pz_collisions", stats[STATS_PZ_COLLISIONS])
             if self.mcc is not None:
                 add("pz_born", stats[STATS_PZ_BORN])

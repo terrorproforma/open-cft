@@ -539,6 +539,19 @@ def main() -> None:
     parser.add_argument("--cuda-smem-deposit", action="store_true", help="Enable native .cu warp-aggregated / shared-memory int64 depositor")
     parser.add_argument("--dsmc-nn", action="store_true", help="Enable 2D GPU DSMC VHS neutral-neutral elastic collisions")
     parser.add_argument("--enforce-scl-see", action="store_true", help="Enable coarse-grid retarding-sheath Hobbs-Wesson SCL SEE clamping")
+    parser.add_argument("--local-ecdi", action="store_true", help="Enable Section B1 self-consistent local ECDI alpha(r, z, t) closure")
+    parser.add_argument("--ecdi-c", type=float, default=0.08, help="Local ECDI kinetic saturation prefactor c_ecdi")
+    parser.add_argument("--ecdi-alpha-min", type=float, default=1.0e-3, help="Local ECDI minimum baseline alpha floor")
+    parser.add_argument("--ecdi-interval", type=int, default=10, help="Steps between GPU local ECDI alpha(r, z) updates")
+    parser.add_argument("--sputtering", action="store_true", help="Enable Section B2 ceramic channel sputtering erosion & lifetime tally")
+    parser.add_argument("--sputter-material", choices=("auto", "BN", "Al2O3"), default="auto", help="Ceramic wall sputtering material")
+    parser.add_argument("--wall-thickness-mm", type=float, default=1.0, help="Ceramic channel wall thickness in mm for lifetime estimate")
+    parser.add_argument("--rlc-circuit", action="store_true", help="Enable Section B3 anode RLC PPU filter + cathode keeper circuit")
+    parser.add_argument("--rlc-r", type=float, default=10.0, help="External circuit ballast resistance R in ohms")
+    parser.add_argument("--rlc-l-uh", type=float, default=100.0, help="External circuit filter inductance L in uH")
+    parser.add_argument("--rlc-c-uf", type=float, default=0.1, help="External circuit shunt capacitance C in uF")
+    parser.add_argument("--keeper-v", type=float, default=0.0, help="Hollow cathode keeper voltage offset V_k0 in V")
+    parser.add_argument("--keeper-r", type=float, default=0.0, help="Hollow cathode keeper impedance R_k in ohms")
     parser.add_argument("--gcs-sync-dir", type=Path, default=None, help="Optional /gcs/... mirror directory (copied cleanly from local SSD)")
     parser.add_argument("--alpha", type=float, default=0.0, help="Override Bohm anomalous parameter alpha (0 = preset default)")
     parser.add_argument("--alpha-z-json", type=Path, default=None, help="Path to Pillar 3 ECDI axial scan JSON for spatially-resolved alpha(z)")
@@ -708,6 +721,39 @@ def main() -> None:
         from cft_revival.pic2d.warp_mixed_precision import MixedPrecisionConfig
 
         mp_cfg = MixedPrecisionConfig(enabled=True)
+    local_ecdi_cfg = None
+    if args.local_ecdi:
+        from cft_revival.pic2d.ecdi_closure import LocalECDIConfig
+
+        local_ecdi_cfg = LocalECDIConfig(
+            enabled=True,
+            c_ecdi=float(args.ecdi_c),
+            alpha_min=float(args.ecdi_alpha_min),
+            update_interval_steps=int(args.ecdi_interval),
+        )
+    sputter_cfg = None
+    if args.sputtering:
+        from cft_revival.pic2d.sputtering import SputterConfig
+
+        sput_mat = see_mat if args.sputter_material == "auto" else args.sputter_material
+        sputter_cfg = SputterConfig(
+            enabled=True,
+            material=sput_mat,
+            wall_thickness_m=float(args.wall_thickness_mm) * 1.0e-3,
+        )
+    ext_ckt_cfg = None
+    if args.rlc_circuit:
+        from cft_revival.pic2d.external_circuit import ExternalCircuitConfig
+
+        ext_ckt_cfg = ExternalCircuitConfig(
+            enabled=True,
+            supply_voltage_v=float(anode_v),
+            resistance_ohm=float(args.rlc_r),
+            inductance_h=float(args.rlc_l_uh) * 1.0e-6,
+            capacitance_f=float(args.rlc_c_uf) * 1.0e-6,
+            cathode_keeper_drop_v=float(args.keeper_v),
+            cathode_impedance_ohm=float(args.keeper_r),
+        )
     spatial_cfg = None
     if args.spatial_neutrals:
         # Self-consistent 2D Knudsen-initialized test-particle neutrals + Xe(6s) metastables
@@ -762,6 +808,9 @@ def main() -> None:
         resampling=resampling_cfg,
         resampling_interval_steps=int(args.resample_interval),
         mixed_precision=mp_cfg,
+        local_ecdi=local_ecdi_cfg,
+        sputtering=sputter_cfg,
+        external_circuit=ext_ckt_cfg,
         poisson=poisson_cfg,
         limits=StabilityLimits(
             max_omega_pe_dt=0.55,
@@ -997,16 +1046,48 @@ def main() -> None:
             diag = sim.diagnostic_arrays()
             omega_pe_dt = float(sim.backend.last_tally.max_omega_pe_dt) if sim.backend.last_tally is not None else 0.0
 
+            ckt_sum = sim.external_circuit_summary()
+            live_anode_v = float(ckt_sum["v_anode_v"]) if ckt_sum is not None else anode_v
             snap, row = _compute_snapshot_and_metrics(
                 grid=grid, masks=masks, b_r=b_r_arr, b_z=b_z_arr, b_mag=b_mag, psi=psi,
                 state=st, diag=diag, macro_weight=cfg.macro_weight,
                 prev_cum=prev_cum, prev_time_s=prev_time_s,
                 steps_per_s=ema_sps, ms_per_step=ms_step, omega_pe_dt=omega_pe_dt,
                 cathode_box=cathode_box,
-                anode_v=anode_v, mdot_kg_s=mdot_kg_s, feed_a=feed_a,
+                anode_v=live_anode_v, mdot_kg_s=mdot_kg_s, feed_a=feed_a,
                 cusp_planes_mm=cusp_planes_mm, cusp_labels=cusp_labels,
                 sr=snap_sr, sz=snap_sz,
             )
+            ecdi_sum = sim.local_ecdi_summary()
+            if ecdi_sum is not None:
+                row["ecdi_alpha_mean"] = round(float(ecdi_sum["alpha_mean"]), 5)
+                row["ecdi_alpha_max"] = round(float(ecdi_sum["alpha_max"]), 5)
+                row["ecdi_alpha_p95"] = round(float(ecdi_sum["alpha_p95"]), 5)
+                snap["ecdi"] = ecdi_sum
+            sput_sum = sim.erosion_summary()
+            if sput_sum is not None:
+                peak_col = int(sput_sum["peak_col"])
+                peak_z_mm = float((grid.geometry.z_min_m + (peak_col + 0.5) * grid.dz_m) * 1e3)
+                life_hr = float(sput_sum["lifetime_hr"])
+                row["sputter_material"] = str(sput_sum["material"])
+                row["peak_erosion_nm_s"] = round(float(sput_sum["peak_erosion_nm_s"]), 4)
+                row["peak_erosion_mm_khr"] = round(float(sput_sum["peak_erosion_mm_khr"]), 4)
+                row["mean_erosion_mm_khr"] = round(float(sput_sum["mean_erosion_mm_khr"]), 4)
+                row["peak_erosion_z_mm"] = round(peak_z_mm, 3)
+                row["lifetime_hr"] = round(life_hr, 1) if np.isfinite(life_hr) else None
+                snap["sputtering"] = {
+                    "material": str(sput_sum["material"]),
+                    "peak_erosion_mm_khr": float(sput_sum["peak_erosion_mm_khr"]),
+                    "peak_erosion_z_mm": peak_z_mm,
+                    "lifetime_hr": life_hr if np.isfinite(life_hr) else None,
+                    "erosion_mm_khr_per_col": [round(float(v), 4) for v in sput_sum["erosion_mm_khr_per_col"]],
+                }
+            if ckt_sum is not None:
+                row["v_anode_v"] = round(float(ckt_sum["v_anode_v"]), 3)
+                row["v_cap_v"] = round(float(ckt_sum["v_cap_v"]), 3)
+                row["i_supply_ma"] = round(float(ckt_sum["i_supply_a"]) * 1e3, 3)
+                row["v_cathode_drop_v"] = round(float(ckt_sum["v_cathode_drop_v"]), 3)
+                snap["external_circuit"] = ckt_sum
             prev_cum = dict(st.cumulative)
             prev_time_s = float(st.time_s)
 
