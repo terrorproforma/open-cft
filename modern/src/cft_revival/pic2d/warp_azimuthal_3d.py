@@ -77,6 +77,7 @@ from .bspline_tsc import build_plasma_fold_map
 from .mesh import MeshMasks
 from .models import (
     ELEMENTARY_CHARGE_C,
+    EV_J,
     LIGHT_SPEED_M_PER_S,
     BoundaryPotentials,
     Grid2D,
@@ -206,6 +207,11 @@ class WarpAzimuthal3DConfig:
     relativistic: bool = True
     boundary_mode: Literal["absorbing", "reflecting"] = "absorbing"
     dielectric_wall_charging: bool = False
+    cathode_replenish: bool = False
+    replenish_te_ev: float = 5.0
+    replenish_ti_ev: float = 0.5
+    ionization_z_frac_min: float = 0.15
+    ionization_z_frac_max: float = 0.45
     mcc_collision_freq_hz: float = 0.0
     seed: int = 42
 
@@ -227,6 +233,12 @@ class WarpAzimuthal3DConfig:
         sub = _int_min("ion_subcycle", self.ion_subcycle, 1)
         if self.boundary_mode not in ("absorbing", "reflecting"):
             raise PIC2DValidationError("boundary_mode must be 'absorbing' or 'reflecting'")
+        rep_te = _positive_real("replenish_te_ev", self.replenish_te_ev)
+        rep_ti = _positive_real("replenish_ti_ev", self.replenish_ti_ev)
+        iz_min = _finite_real("ionization_z_frac_min", self.ionization_z_frac_min)
+        iz_max = _finite_real("ionization_z_frac_max", self.ionization_z_frac_max)
+        if not (0.0 <= iz_min < iz_max <= 1.0):
+            raise PIC2DValidationError("ionization_z_frac_min/max must satisfy 0 <= min < max <= 1")
         mcc_nu = _finite_real("mcc_collision_freq_hz", self.mcc_collision_freq_hz)
         if mcc_nu < 0.0:
             raise PIC2DValidationError("mcc_collision_freq_hz must be non-negative")
@@ -239,6 +251,11 @@ class WarpAzimuthal3DConfig:
         object.__setattr__(self, "dt_s", dt)
         object.__setattr__(self, "macro_weight", w)
         object.__setattr__(self, "ion_subcycle", sub)
+        object.__setattr__(self, "cathode_replenish", bool(self.cathode_replenish))
+        object.__setattr__(self, "replenish_te_ev", rep_te)
+        object.__setattr__(self, "replenish_ti_ev", rep_ti)
+        object.__setattr__(self, "ionization_z_frac_min", iz_min)
+        object.__setattr__(self, "ionization_z_frac_max", iz_max)
         object.__setattr__(self, "mcc_collision_freq_hz", mcc_nu)
         object.__setattr__(self, "seed", seed)
 
@@ -1472,6 +1489,10 @@ if wp is not None:
         relativistic: int,
         boundary_mode: int,
         dielectric_wall_charging: int,
+        cathode_replenish: int,
+        v_th_replenish: F64,
+        ioniz_z_min: F64,
+        ioniz_z_max: F64,
         mcc_prob: F64,
         seed_arr: wp.array(dtype=wp.int32),
         fold_map: wp.array(dtype=wp.int32),
@@ -1629,76 +1650,125 @@ if wp is not None:
                 r_new = wp.clamp(F64(2.0) * r_wall - r_new, F64(0.0), wp.max(r_wall - eps_r, F64(0.0)))
                 vr_new = -wp.abs(vr_new)
         else:
+            hit_type = 0
             if z_new < z_min:
-                alive[p] = 0
+                hit_type = 1
                 wp.atomic_add(abs_counts, 0, 1)
-                return
-            if z_new >= z_max:
-                alive[p] = 0
+            elif z_new >= z_max:
+                hit_type = 2
                 wp.atomic_add(abs_counts, 1, 1)
-                return
-            i_cell = int(wp.floor(r_new / dr))
-            j_cell = wp.clamp(int(wp.floor((z_new - z_min) / dz)), 0, nz - 1)
-            in_plasma = (i_cell >= 0) and (i_cell < nr) and (plasma_cell[i_cell * nz + j_cell] != 0)
-            if not in_plasma:
-                alive[p] = 0
-                wp.atomic_add(abs_counts, 2, 1)
-                if dielectric_wall_charging != 0:
-                    # Deposit modal surface charge on plasma-side wall nodes of impact cell
-                    fr_c = wp.clamp(r_new / dr, F64(0.0), F64(nr) - F64(1.0e-12))
-                    fz_c = wp.clamp((z_new - z_min) / dz, F64(0.0), F64(nz) - F64(1.0e-12))
-                    ic = wp.clamp(int(wp.floor(fr_c)), 0, nr - 1)
-                    jc = wp.clamp(int(wp.floor(fz_c)), 0, nz - 1)
-                    sc = fr_c - F64(ic)
-                    tc = fz_c - F64(jc)
-                    stride = nz + 1
-                    n_nodes = (nr + 1) * stride
-                    b00 = ic * stride + jc
-                    b10 = b00 + stride
-                    b01 = b00 + 1
-                    b11 = b10 + 1
-                    ww00 = ((F64(1.0) - sc) * (F64(1.0) - tc)) if wall_node[b00] != 0 else F64(0.0)
-                    ww10 = (sc * (F64(1.0) - tc)) if wall_node[b10] != 0 else F64(0.0)
-                    ww01 = ((F64(1.0) - sc) * tc) if wall_node[b01] != 0 else F64(0.0)
-                    ww11 = (sc * tc) if wall_node[b11] != 0 else F64(0.0)
-                    wsum = ww00 + ww10 + ww01 + ww11
-                    if wsum > F64(0.0):
-                        qp = q_macro * w[p] / wsum
-                        q00 = ww00 * qp
-                        q10 = ww10 * qp
-                        q01 = ww01 * qp
-                        q11 = ww11 * qp
-                        wp.atomic_add(surf_q_cos, b00, q00)
-                        wp.atomic_add(surf_q_cos, b10, q10)
-                        wp.atomic_add(surf_q_cos, b01, q01)
-                        wp.atomic_add(surf_q_cos, b11, q11)
-                        if max_mode >= 1:
-                            th_w = th_new * inv_sector
-                            c1 = wp.cos(th_w)
-                            s1 = wp.sin(th_w)
-                            two_c1 = F64(2.0) * c1
-                            c_prev = F64(1.0)
-                            s_prev = F64(0.0)
-                            c_curr = c1
-                            s_curr = s1
-                            for m in range(1, max_mode + 1):
-                                off = m * n_nodes
-                                fc = F64(2.0) * c_curr
-                                fs = F64(2.0) * s_curr
-                                wp.atomic_add(surf_q_cos, off + b00, q00 * fc)
-                                wp.atomic_add(surf_q_cos, off + b10, q10 * fc)
-                                wp.atomic_add(surf_q_cos, off + b01, q01 * fc)
-                                wp.atomic_add(surf_q_cos, off + b11, q11 * fc)
-                                wp.atomic_add(surf_q_sin, off + b00, q00 * fs)
-                                wp.atomic_add(surf_q_sin, off + b10, q10 * fs)
-                                wp.atomic_add(surf_q_sin, off + b01, q01 * fs)
-                                wp.atomic_add(surf_q_sin, off + b11, q11 * fs)
-                                c_next = two_c1 * c_curr - c_prev
-                                s_next = two_c1 * s_curr - s_prev
-                                c_prev = c_curr
-                                s_prev = s_curr
-                                c_curr = c_next
-                                s_curr = s_next
+            else:
+                i_cell = int(wp.floor(r_new / dr))
+                j_cell = wp.clamp(int(wp.floor((z_new - z_min) / dz)), 0, nz - 1)
+                in_plasma = (i_cell >= 0) and (i_cell < nr) and (plasma_cell[i_cell * nz + j_cell] != 0)
+                if not in_plasma:
+                    hit_type = 3
+                    wp.atomic_add(abs_counts, 2, 1)
+                    if dielectric_wall_charging != 0:
+                        # Deposit modal surface charge on plasma-side wall nodes of impact cell
+                        fr_c = wp.clamp(r_new / dr, F64(0.0), F64(nr) - F64(1.0e-12))
+                        fz_c = wp.clamp((z_new - z_min) / dz, F64(0.0), F64(nz) - F64(1.0e-12))
+                        ic = wp.clamp(int(wp.floor(fr_c)), 0, nr - 1)
+                        jc = wp.clamp(int(wp.floor(fz_c)), 0, nz - 1)
+                        sc = fr_c - F64(ic)
+                        tc = fz_c - F64(jc)
+                        stride = nz + 1
+                        n_nodes = (nr + 1) * stride
+                        b00 = ic * stride + jc
+                        b10 = b00 + stride
+                        b01 = b00 + 1
+                        b11 = b10 + 1
+                        ww00 = ((F64(1.0) - sc) * (F64(1.0) - tc)) if wall_node[b00] != 0 else F64(0.0)
+                        ww10 = (sc * (F64(1.0) - tc)) if wall_node[b10] != 0 else F64(0.0)
+                        ww01 = ((F64(1.0) - sc) * tc) if wall_node[b01] != 0 else F64(0.0)
+                        ww11 = (sc * tc) if wall_node[b11] != 0 else F64(0.0)
+                        wsum = ww00 + ww10 + ww01 + ww11
+                        if wsum > F64(0.0):
+                            qp = q_macro * w[p] / wsum
+                            q00 = ww00 * qp
+                            q10 = ww10 * qp
+                            q01 = ww01 * qp
+                            q11 = ww11 * qp
+                            wp.atomic_add(surf_q_cos, b00, q00)
+                            wp.atomic_add(surf_q_cos, b10, q10)
+                            wp.atomic_add(surf_q_cos, b01, q01)
+                            wp.atomic_add(surf_q_cos, b11, q11)
+                            if max_mode >= 1:
+                                th_w = th_new * inv_sector
+                                c1 = wp.cos(th_w)
+                                s1 = wp.sin(th_w)
+                                two_c1 = F64(2.0) * c1
+                                c_prev = F64(1.0)
+                                s_prev = F64(0.0)
+                                c_curr = c1
+                                s_curr = s1
+                                for m in range(1, max_mode + 1):
+                                    off = m * n_nodes
+                                    fc = F64(2.0) * c_curr
+                                    fs = F64(2.0) * s_curr
+                                    wp.atomic_add(surf_q_cos, off + b00, q00 * fc)
+                                    wp.atomic_add(surf_q_cos, off + b10, q10 * fc)
+                                    wp.atomic_add(surf_q_cos, off + b01, q01 * fc)
+                                    wp.atomic_add(surf_q_cos, off + b11, q11 * fc)
+                                    wp.atomic_add(surf_q_sin, off + b00, q00 * fs)
+                                    wp.atomic_add(surf_q_sin, off + b10, q10 * fs)
+                                    wp.atomic_add(surf_q_sin, off + b01, q01 * fs)
+                                    wp.atomic_add(surf_q_sin, off + b11, q11 * fs)
+                                    c_next = two_c1 * c_curr - c_prev
+                                    s_next = two_c1 * s_curr - s_prev
+                                    c_prev = c_curr
+                                    s_prev = s_curr
+                                    c_curr = c_next
+                                    s_curr = s_next
+
+            if hit_type != 0:
+                if cathode_replenish == 0:
+                    alive[p] = 0
+                    return
+                # Graph-safe in-place cathode emission / ionization-zone recycling
+                rng_rep = wp.rand_init(seed_arr[0] ^ 0x2F6E2B1, p)
+                u_r = wp.max(F64(wp.randf(rng_rep)), F64(1.0e-6))
+                u_th = F64(wp.randf(rng_rep))
+                u_z = F64(wp.randf(rng_rep))
+                u1 = wp.max(F64(wp.randf(rng_rep)), F64(1.0e-12))
+                u2 = F64(wp.randf(rng_rep))
+                u3 = wp.max(F64(wp.randf(rng_rep)), F64(1.0e-12))
+                u4 = F64(wp.randf(rng_rep))
+                mag1 = wp.sqrt(F64(-2.0) * wp.log(u1))
+                mag2 = wp.sqrt(F64(-2.0) * wp.log(u3))
+                g1 = mag1 * wp.cos(F64(_TWO_PI) * u2)
+                g2 = mag1 * wp.sin(F64(_TWO_PI) * u2)
+                g3 = mag2 * wp.cos(F64(_TWO_PI) * u4)
+
+                if charge_c < F64(0.0) and hit_type == 1:
+                    # Anode-collected electron replenished at cathode/exit plane moving upstream
+                    z_new = z_max - F64(0.5) * dz
+                    vr_new = g1 * v_th_replenish
+                    vt_new = g2 * v_th_replenish
+                    vz_new = -wp.abs(g3) * v_th_replenish
+                else:
+                    # Ion beam / wall-loss particle recycled into the ionization zone
+                    z_new = ioniz_z_min + u_z * (ioniz_z_max - ioniz_z_min)
+                    vr_new = g1 * v_th_replenish
+                    vt_new = g2 * v_th_replenish
+                    vz_new = g3 * v_th_replenish
+
+                j_sp = wp.clamp(int(wp.floor((z_new - z_min) / dz)), 0, nz - 1)
+                rw_sp = wall_r_cell[j_sp]
+                r_new = wp.clamp(
+                    rw_sp * F64(0.95) * wp.sqrt(u_r),
+                    F64(1.0e-4) * dr,
+                    wp.max(rw_sp - F64(1.0e-4) * dr, F64(0.0)),
+                )
+                th_new = theta_span * u_th
+                if th_new >= theta_span or th_new < F64(0.0):
+                    th_new = F64(0.0)
+                r[p] = r_new
+                theta[p] = th_new
+                z[p] = z_new
+                vr[p] = vr_new
+                vt[p] = vt_new
+                vz[p] = vz_new
                 return
 
         # 6. Optional isotropic elastic MCC neutral scattering (counter-based GPU RNG)
@@ -1875,10 +1945,14 @@ class WarpAzimuthal3DEngine:
         self.step_count: int = 0
         self.time_s: float = 0.0
         self._step_graph: Any | None = None
+        self.graph_capture_count: int = 0
+        self.graph_recapture_count: int = 0
+        self.graph_launch_count: int = 0
         self._prev_phi_cos: np.ndarray | None = None
         self._prev_phi_sin: np.ndarray | None = None
         self._phase_delta_sum = np.zeros(self.n_modes, dtype=np.float64)
         self._phase_time_sum: float = 0.0
+        self._last_diag_time_s: float | None = None
         self._last_max_res: float = 0.0
 
     def _init_static_device_arrays(self) -> None:
@@ -2164,6 +2238,7 @@ class WarpAzimuthal3DEngine:
         self._prev_phi_sin = None
         self._phase_delta_sum.fill(0.0)
         self._phase_time_sum = 0.0
+        self._last_diag_time_s = None
 
     def load_particle_arrays(
         self,
@@ -2407,10 +2482,16 @@ class WarpAzimuthal3DEngine:
         rel_flag = 1 if self.config.relativistic else 0
         b_mode = 1 if self.config.boundary_mode == "reflecting" else 0
         diel_flag = 1 if self.config.dielectric_wall_charging else 0
+        rep_flag = 1 if self.config.cathode_replenish else 0
         dr = float(self.grid.dr_m)
         dz = float(self.grid.dz_m)
         z_min = float(self.grid.geometry.z_min_m)
         z_max = float(self.grid.geometry.domain_z_max_m)
+        z_len = max(z_max - z_min, dz)
+        ioniz_z_min = z_min + self.config.ionization_z_frac_min * z_len
+        ioniz_z_max = z_min + self.config.ionization_z_frac_max * z_len
+        v_th_e_rep = sqrt(EV_J * self.config.replenish_te_ev / float(self.electron.mass_kg))
+        v_th_i_rep = sqrt(EV_J * self.config.replenish_ti_ev / float(self.ion.mass_kg))
         mcc_p_e = float(1.0 - np.exp(-self.config.mcc_collision_freq_hz * self.config.dt_s)) if self.config.mcc_collision_freq_hz > 0.0 else 0.0
 
         if self._e_buf.count > 0:
@@ -2427,6 +2508,7 @@ class WarpAzimuthal3DEngine:
                     float(self.config.dt_s), dr, dz, z_min, z_max, self.nr, self.nz,
                     self.max_mode, self.theta_span_rad, self.inv_sector,
                     int(self.config.shape_order), gather_mode, rel_flag, b_mode, diel_flag,
+                    rep_flag, v_th_e_rep, ioniz_z_min, ioniz_z_max,
                     mcc_p_e, self._seed_e_dev, self._fold_map_dev,
                     self._plasma_cell_dev, self._wall_node_dev, self._wall_r_cell_dev,
                     self.phi_cos_dev, self.phi_sin_dev,
@@ -2452,6 +2534,7 @@ class WarpAzimuthal3DEngine:
                     ion_dt, dr, dz, z_min, z_max, self.nr, self.nz,
                     self.max_mode, self.theta_span_rad, self.inv_sector,
                     int(self.config.shape_order), gather_mode, rel_flag, b_mode, diel_flag,
+                    rep_flag, v_th_i_rep, ioniz_z_min, ioniz_z_max,
                     0.0, self._seed_i_dev, self._fold_map_dev,
                     self._plasma_cell_dev, self._wall_node_dev, self._wall_r_cell_dev,
                     self.phi_cos_dev, self.phi_sin_dev,
@@ -2657,6 +2740,10 @@ class WarpAzimuthal3DEngine:
         rel_flag = 1 if self.config.relativistic else 0
         b_mode = 1 if self.config.boundary_mode == "reflecting" else 0
         diel_flag = 1 if self.config.dielectric_wall_charging else 0
+        rep_flag = 1 if self.config.cathode_replenish else 0
+        z_min_w = float(self.grid.geometry.z_min_m)
+        z_max_w = float(self.grid.geometry.domain_z_max_m)
+        z_len_w = max(z_max_w - z_min_w, float(self.grid.dz_m))
         wp.launch(
             push_boris_3d_kernel,
             dim=1,
@@ -2667,9 +2754,11 @@ class WarpAzimuthal3DEngine:
                 float(self.electron.charge_c), float(self.electron.mass_kg),
                 float(self.electron.charge_c * self.electron.macro_weight),
                 float(self.config.dt_s), float(self.grid.dr_m), float(self.grid.dz_m),
-                float(self.grid.geometry.z_min_m), float(self.grid.geometry.domain_z_max_m),
+                z_min_w, z_max_w,
                 self.nr, self.nz, self.max_mode, self.theta_span_rad, self.inv_sector,
                 int(self.config.shape_order), gather_mode, rel_flag, b_mode, diel_flag,
+                rep_flag, 1.0e5, z_min_w + self.config.ionization_z_frac_min * z_len_w,
+                z_min_w + self.config.ionization_z_frac_max * z_len_w,
                 0.0, self._seed_e_dev, self._fold_map_dev,
                 self._plasma_cell_dev, self._wall_node_dev, self._wall_r_cell_dev,
                 self.phi_cos_dev, self.phi_sin_dev,
@@ -2692,6 +2781,9 @@ class WarpAzimuthal3DEngine:
             self._launch_compute_efield()
             self._launch_push(push_ions=True)
         self._step_graph = capture.graph
+        if self.graph_capture_count > 0:
+            self.graph_recapture_count += 1
+        self.graph_capture_count += 1
 
     # -------------------------------------------------- First-Principles Diagnostics
 
@@ -2830,6 +2922,34 @@ class WarpAzimuthal3DEngine:
             hall_param_eff=hall_param_eff,
         )
 
+    def get_electron_density_2d(self) -> np.ndarray:
+        """Return azimuthally averaged (``m = 0``) electron number density ``n_e(r, z)`` [m^-3]."""
+
+        rec0 = self.rho_e_cos_dev.numpy().reshape(self.modal_shape)[0]
+        return np.maximum(-rec0 / ELEMENTARY_CHARGE_C, 0.0).copy()
+
+    def get_ion_density_2d(self) -> np.ndarray:
+        """Return azimuthally averaged (``m = 0``) ion number density ``n_i(r, z)`` [m^-3]."""
+
+        rho0 = self.rho_cos_dev.numpy().reshape(self.modal_shape)[0]
+        rec0 = self.rho_e_cos_dev.numpy().reshape(self.modal_shape)[0]
+        return np.maximum((rho0 - rec0) / ELEMENTARY_CHARGE_C, 0.0).copy()
+
+    def get_e_theta_rms_2d(
+        self,
+        *,
+        e_theta_cos: np.ndarray | None = None,
+        e_theta_sin: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Return spatially resolved azimuthal RMS electric field ``E_theta_rms(r, z)`` [V/m]."""
+
+        etc = self.e_theta_cos_dev.numpy().reshape(self.modal_shape) if e_theta_cos is None else e_theta_cos
+        ets = self.e_theta_sin_dev.numpy().reshape(self.modal_shape) if e_theta_sin is None else e_theta_sin
+        et_ms_2d = np.zeros(self.node_shape, dtype=np.float64)
+        for m in range(1, self.n_modes):
+            et_ms_2d += 0.5 * (etc[m] ** 2 + ets[m] ** 2)
+        return np.sqrt(np.maximum(et_ms_2d, 0.0))
+
     def step(self, *, compute_diagnostics: bool = True) -> WarpAzimuthal3DStepResult:
         """Execute one self-consistent 3D3V spectral-azimuthal PIC cycle."""
 
@@ -2841,9 +2961,11 @@ class WarpAzimuthal3DEngine:
             if self._step_graph is None:
                 self.capture_step_graph()
             wp.capture_launch(self._step_graph)
+            self.graph_launch_count += 1
             max_res = self._verify_gpu_pcg_residual() if compute_diagnostics else 0.0
         elif self._step_graph is not None and push_ions:
             wp.capture_launch(self._step_graph)
+            self.graph_launch_count += 1
             max_res = self._verify_gpu_pcg_residual() if compute_diagnostics else 0.0
         else:
             self._launch_deposit()
@@ -2889,6 +3011,13 @@ class WarpAzimuthal3DEngine:
         ez_c = self.e_z_cos_dev.numpy().reshape(self.modal_shape).copy()
         ez_s = self.e_z_sin_dev.numpy().reshape(self.modal_shape).copy()
 
+        dt_diag = (
+            (self.time_s - self._last_diag_time_s)
+            if self._last_diag_time_s is not None
+            else self.config.dt_s
+        )
+        self._last_diag_time_s = self.time_s
+
         diag = self.compute_diagnostics(
             phi_cos=phi_c,
             phi_sin=phi_s,
@@ -2896,7 +3025,7 @@ class WarpAzimuthal3DEngine:
             e_theta_cos=et_c,
             e_theta_sin=et_s,
             e_z_cos=ez_c,
-            dt_elapsed_s=self.config.dt_s,
+            dt_elapsed_s=dt_diag,
         )
 
         abs_e = self._abs_e_dev.numpy()
