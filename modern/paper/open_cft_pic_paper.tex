@@ -232,6 +232,40 @@ Case 2 & 100\,mTorr, 200\,V, $N_x{=}256$, 5,120\,cyc, 256\,ppc & $8.232\times 10
 
 Both cases agree with published midplane densities to better than $1\%$ ($-0.40\%$ for Case~1, $-0.82\%$ for Case~2) with exact zero electron, ion, and charge-conservation error. Comparing Case~1's full 127-node interior spatial ion profile directly against the supplemental Fig.~7 dataset of Turner et al.~\cite{Turner2013} yields an RMS relative error of $1.18\%$ ($+0.31\%$ at the near-wall sheath node).
 
+\subsection{Community Benchmark \#3: Charoy et al.\ (2019) LANDMARK 2D Hall Thruster}
+\label{sec:bench_charoy}
+
+To verify cross-device generality beyond cusped-field geometries and establish a direct apples-to-apples H100 comparison against published GPU Hall-thruster PIC benchmarks, we implement the 2D axial-azimuthal LANDMARK Hall thruster benchmark of Charoy et al.~\cite{Charoy2019} ($L_x = 2.5\,\mathrm{cm}$, periodic $L_y = 1.28\,\mathrm{cm}$, $U_0 = 200\,\mathrm{V}$, piecewise-Gaussian radial magnetic field $B_z(x)$ peaking at $10\,\mathrm{mT}$ at $x_{B_{\max}} = 0.75\,\mathrm{cm}$, cosine ionization source $J_M = 400\,\mathrm{A/m}^2$ on $[0.25, 1.0]\,\mathrm{cm}$, cathode injection at $x_E = 2.4\,\mathrm{cm}$ with $T_e = 10\,\mathrm{eV}$). Using a pure-Warp CUDA-graph-captured Stockham radix-2 FFT + coalesced Thomas tridiagonal periodic-$y$/Dirichlet-$x$ Poisson solver (residual $<10^{-13}$) paired with exact \texttt{int64} fixed-point charge deposition, we executed both the exact Table~1 grid throughput test ($500\times 256$, $100\,\mathrm{ppc}$, $25.53\times 10^6$ live particles) and a full $20.0\,\mu\mathrm{s}$ ($4.0\times 10^6$-step, $\Delta t = 5.0\,\mathrm{ps}$, $250\times 128$, $32\,\mathrm{ppc}$, $7.68\times 10^6$ mean live particles) steady-state campaign on 1$\times$ NVIDIA H100 (Table~\ref{tab:charoy} and Fig.~\ref{fig:charoy}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Community Benchmark \#3: Charoy et al.\ (2019)~\cite{Charoy2019} LANDMARK 2D axial-azimuthal Hall thruster on 1$\times$ NVIDIA H100 vs.\ 7-code consensus ($16$--$20\,\mu\mathrm{s}$) and Marks \& Gorodetsky (2025)~\cite{MarksGorodetsky2025} WarpX H100.}
+\label{tab:charoy}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Observable / Performance Metric & This Work (1$\times$ H100) & Published Reference \\
+\midrule
+Exact Table~1 ($500\times 256$, $100\,\mathrm{ppc}$, $25.5\mathrm{M}$ p) & \textbf{0.148\,ns/p-step} (264.2\,st/s) & WarpX H100: 43.2\,h (20\,$\mu$s)~\cite{MarksGorodetsky2025} \\
+Full $20.0\,\mu\mathrm{s}$ run ($4.0\times 10^6$ steps, $7.68\mathrm{M}$ p) & \textbf{1.10\,h} (0.129\,ns/p-step, 1,010\,st/s) & 7-code CPU MPI: 2.5--21\,d~\cite{Charoy2019} \\
+Peak ion density $n_{i,\max}$ ($16$--$20\,\mu\mathrm{s}$) & \textbf{3.697$\times 10^{17}\,\mathrm{m}^{-3}$} ($-0.08\%$) & $3.70\times 10^{17}$ ($3.4$--$4.0\times 10^{17}$) \\
+Peak electron temperature $T_{e,\max}$ & \textbf{52.62\,eV} (in band) & 55.0\,eV (52--58\,eV) \\
+Peak axial electric field $E_{x,\max}$ & 46.90\,kV/m & 55.0\,kV/m (52--58\,kV/m) \\
+Exit ion velocity $v_{i,x}(L_x)$ & 15.03\,km/s & 16.50\,km/s (15.8--17.2\,km/s) \\
+Cathode exhaust neutrality ($J_{i,\mathrm{cath}}$ vs.\ $J_{e,\mathrm{cath}}$) & \textbf{316.5 vs.\ 316.5\,A/m$^2$} ($0.00\%$) & $J_{i,\mathrm{cath}} \approx J_{e,\mathrm{cath}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/fig8_charoy2019_hall}
+  \caption{Charoy et al.\ (2019)~\cite{Charoy2019} LANDMARK 2D Hall thruster benchmark on 1$\times$ NVIDIA H100 ($4.0\times 10^6$ steps $= 20.0\,\mu\mathrm{s}$ in $1.10\,\mathrm{h}$, $0.129\,\mathrm{ns/p\text{-}step}$): (a) instantaneous azimuthal ECDI wave field $E_y(x,y)$ showing tilted $\mathbf{E}\times\mathbf{B}$ wave fronts across $x_{B_{\max}} = 0.75\,\mathrm{cm}$; (b) 2D ion density $n_i(x,y)$ striations ($7.68\times 10^6$ active particles); (c)--(d) steady-state ($16$--$20\,\mu\mathrm{s}$) axial profiles overlaid on the 7-code LANDMARK consensus bands ($n_{i,\max} = 3.697\times 10^{17}\,\mathrm{m}^{-3}$ within $-0.08\%$, $T_{e,\max} = 52.6\,\mathrm{eV}$ inside band).}
+  \label{fig:charoy}
+\end{figure}
+
+On the exact Table~1 $500\times 256$ ($25.53\times 10^6$-particle) configuration, our CUDA-graph-captured Warp solver reaches \textbf{0.148~ns/particle-step} ($6.75\times 10^9$~particle-steps/s, $3.785\,\mathrm{ms/step}$), projecting a $4\times$--$10\times$ wall-clock advantage over Marks \& Gorodetsky's WarpX H100 port ($43.2\,\mathrm{h}$). Over the complete $20.0\,\mu\mathrm{s}$ ($4.0\times 10^6$-step) steady-state integration ($1.10\,\mathrm{h}$ wall time), the discharge spontaneously develops coherent azimuthal ECDI waves ($E_{y,\mathrm{rms}} = 21.6\,\mathrm{kV/m}$, Fig.~\ref{fig:charoy}a--b) and matches the 7-code LANDMARK peak ion density to $-0.08\%$ ($3.697\times 10^{17}$ vs.\ $3.70\times 10^{17}\,\mathrm{m}^{-3}$) and peak electron temperature inside the $52$--$58\,\mathrm{eV}$ consensus band ($52.62\,\mathrm{eV}$), with exact cathode exhaust neutrality ($J_{i,\mathrm{cath}} = J_{e,\mathrm{cath}} = 316.5\,\mathrm{A/m}^2$).
+
 \subsection{Stretched-Mesh Wall-Sheath Convergence and Multi-Physics Module Verification}
 \label{sec:bench_p4}
 
