@@ -548,20 +548,26 @@ class CudaSuperParticleKernels:
             self._fn_step = ctypes.c_void_p()
             self._fn_step_smem = ctypes.c_void_p()
             self._fn_step_fp32_soa = ctypes.c_void_p()
+            self._fn_step_smem_fp32_soa = ctypes.c_void_p()
             self._fn_step_tsc = ctypes.c_void_p()
             self._fn_step_tsc_smem = ctypes.c_void_p()
             self._fn_step_tsc_fp32_soa = ctypes.c_void_p()
+            self._fn_step_tsc_smem_fp32_soa = ctypes.c_void_p()
             self._fn_commit_births = ctypes.c_void_p()
+            self._fn_commit_births_fp32_e = ctypes.c_void_p()
             self._fn_advance_slots = ctypes.c_void_p()
 
             for attr_name, symbol in (
                 ("_fn_step", b"super_electron_step_kernel"),
                 ("_fn_step_smem", b"super_electron_step_smem_kernel"),
                 ("_fn_step_fp32_soa", b"super_electron_step_fp32_soa_kernel"),
+                ("_fn_step_smem_fp32_soa", b"super_electron_step_smem_fp32_soa_kernel"),
                 ("_fn_step_tsc", b"super_electron_step_tsc_kernel"),
                 ("_fn_step_tsc_smem", b"super_electron_step_tsc_smem_kernel"),
                 ("_fn_step_tsc_fp32_soa", b"super_electron_step_tsc_fp32_soa_kernel"),
+                ("_fn_step_tsc_smem_fp32_soa", b"super_electron_step_tsc_smem_fp32_soa_kernel"),
                 ("_fn_commit_births", b"super_commit_births_kernel"),
+                ("_fn_commit_births_fp32_e", b"super_commit_births_fp32_e_kernel"),
                 ("_fn_advance_slots", b"super_advance_slots_kernel"),
             ):
                 _cu_check(
@@ -584,7 +590,12 @@ class CudaSuperParticleKernels:
             )
             self.max_optin_smem_bytes = int(max_optin.value) if max_optin.value > 0 else 49152
             self.sm_count = max(int(sm_count.value), 1)
-            for fn_smem in (self._fn_step_smem, self._fn_step_tsc_smem):
+            for fn_smem in (
+                self._fn_step_smem,
+                self._fn_step_tsc_smem,
+                self._fn_step_smem_fp32_soa,
+                self._fn_step_tsc_smem_fp32_soa,
+            ):
                 drv.cuFuncSetAttribute(
                     fn_smem,
                     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -791,7 +802,32 @@ class CudaSuperParticleKernels:
         stream = self._stream()
         is_tsc = int(config.shape_order) == 2
 
+        smem_bytes = config.node_count * 8
+        use_smem = (
+            prefer_smem_tile
+            and config.fuse_deposit
+            and next_charge_acc is not None
+            and smem_bytes <= self.max_optin_smem_bytes
+        )
+
         if is_fp32_soa:
+            if use_smem:
+                grid_x = min(max(self.sm_count, 1), max((int(dim) + block - 1) // block, 1))
+                fn_fp32_smem = self._fn_step_tsc_smem_fp32_soa if is_tsc else self._fn_step_smem_fp32_soa
+                _cu_check(
+                    self._drv.cuLaunchKernel(
+                        fn_fp32_smem,
+                        ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
+                        ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
+                        ctypes.c_uint(smem_bytes),
+                        stream,
+                        args,
+                        ctypes.c_void_p(0),
+                    ),
+                    "cuLaunchKernel(super_electron_step_tsc_smem_fp32_soa)" if is_tsc else "cuLaunchKernel(super_electron_step_smem_fp32_soa)",
+                )
+                return "fp32_soa_smem_tile_tsc" if is_tsc else "fp32_soa_smem_tile"
+
             grid_x = max((int(dim) + block - 1) // block, 1)
             fn_fp32 = self._fn_step_tsc_fp32_soa if is_tsc else self._fn_step_fp32_soa
             _cu_check(
@@ -807,14 +843,6 @@ class CudaSuperParticleKernels:
                 "cuLaunchKernel(super_electron_step_tsc_fp32_soa)" if is_tsc else "cuLaunchKernel(super_electron_step_fp32_soa)",
             )
             return "fp32_soa_tsc" if is_tsc else "fp32_soa"
-
-        smem_bytes = config.node_count * 8
-        use_smem = (
-            prefer_smem_tile
-            and config.fuse_deposit
-            and next_charge_acc is not None
-            and smem_bytes <= self.max_optin_smem_bytes
-        )
 
         if use_smem:
             grid_x = min(max(self.sm_count, 1), max((int(dim) + block - 1) // block, 1))
@@ -941,9 +969,11 @@ class CudaSuperParticleKernels:
         block = 128
         grid_x = max((bcap + block - 1) // block, 1)
         stream = self._stream()
+        is_fp32_e = getattr(e_r, "dtype", None) == wp.float32
+        fn_commit = self._fn_commit_births_fp32_e if is_fp32_e else self._fn_commit_births
         _cu_check(
             self._drv.cuLaunchKernel(
-                self._fn_commit_births,
+                fn_commit,
                 ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
                 ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
                 ctypes.c_uint(0),
@@ -951,7 +981,7 @@ class CudaSuperParticleKernels:
                 args,
                 ctypes.c_void_p(0),
             ),
-            "cuLaunchKernel(super_commit_births)",
+            "cuLaunchKernel(super_commit_births_fp32_e)" if is_fp32_e else "cuLaunchKernel(super_commit_births)",
         )
         if advance_slots:
             adv_args = (ctypes.c_void_p * 5)(

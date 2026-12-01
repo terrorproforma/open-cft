@@ -126,6 +126,7 @@ class SuperParticleBridgeConfig:
     fp32_compute: bool = False
     birth_queue_capacity: int = 32768
     wall_queue_capacity: int = 32768
+    allow_operator_split_coulomb: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "enabled", _validate_bool("enabled", self.enabled))
@@ -141,6 +142,11 @@ class SuperParticleBridgeConfig:
             "wall_queue_capacity",
             _validate_positive_int("wall_queue_capacity", self.wall_queue_capacity),
         )
+        object.__setattr__(
+            self,
+            "allow_operator_split_coulomb",
+            _validate_bool("allow_operator_split_coulomb", self.allow_operator_split_coulomb),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +155,7 @@ class SuperParticleBridgeConfig:
             "fp32_compute": self.fp32_compute,
             "birth_queue_capacity": self.birth_queue_capacity,
             "wall_queue_capacity": self.wall_queue_capacity,
+            "allow_operator_split_coulomb": self.allow_operator_split_coulomb,
         }
 
     @classmethod
@@ -161,6 +168,7 @@ class SuperParticleBridgeConfig:
             "fp32_compute",
             "birth_queue_capacity",
             "wall_queue_capacity",
+            "allow_operator_split_coulomb",
         }
         unknown = sorted(set(data.keys()) - allowed)
         if unknown:
@@ -385,12 +393,23 @@ class WarpSuperParticleBridge:
             )
             self._alpha_2d_from_z = wp.array(alpha_2d_host, dtype=wp.float64, device=dev)
 
-        self._super_cfg_cache: dict[tuple[bool, int, int], SuperParticleConfig] = {}
+        self._super_cfg_cache: dict[tuple[bool, int, int, bool], SuperParticleConfig] = {}
+        if self.uses_fp32_soa(backend):
+            ensure_f32 = getattr(backend, "_ensure_electron_fp32_buffers", None)
+            if callable(ensure_f32):
+                ensure_f32()
         self.super_config: SuperParticleConfig = self.build_super_config(backend, fuse_deposit=True)
         self.last_kernel_variant: str = "noop"
 
+    def uses_fp32_soa(self, backend: Any) -> bool:
+        """Return True when the bridge should execute directly on persistent FP32 electron SoA buffers."""
+        return bool(self.config.fp32_compute or getattr(backend, "particle_fp32", False))
+
     @staticmethod
-    def can_accelerate(backend: Any) -> tuple[bool, str]:
+    def can_accelerate(
+        backend: Any,
+        config: SuperParticleBridgeConfig | None = None,
+    ) -> tuple[bool, str]:
         """Return ``(supported, reason)`` for whether ``backend`` can use the fused super-kernel."""
         if wp is None or not super_particle_available():
             return False, "CUDA + NVRTC/nvcc + Driver API unavailable"
@@ -414,7 +433,10 @@ class WarpSuperParticleBridge:
         if bool(getattr(backend, "meta_on", False)):
             return False, "metastables_v1 channels are not supported by the super-kernel"
         if getattr(backend, "coulomb", None) is not None:
-            return False, "Coulomb collisions interleave between push and Bohm/MCC and cannot be fused"
+            sp_cfg = config if config is not None else getattr(getattr(backend, "config", None), "super_particle", None)
+            allow_coulomb = True if sp_cfg is None else bool(getattr(sp_cfg, "allow_operator_split_coulomb", True))
+            if not allow_coulomb:
+                return False, "Coulomb collisions disabled for super-kernel (allow_operator_split_coulomb=False)"
         if getattr(backend, "multispecies", None) is not None:
             return False, "multi-species Xe2+/Xe3+ ionization is not supported by the super-kernel"
         if bool(getattr(backend, "weighted_particles", False)):
@@ -536,7 +558,7 @@ class WarpSuperParticleBridge:
             r_exit=float(geom.exit_radius_m),
             ec_gather=ec_gather,
             relativistic=True,
-            fp32_compute=bool(self.config.fp32_compute),
+            fp32_compute=self.uses_fp32_soa(backend),
             fuse_deposit=bool(fuse_deposit),
             deposit_ecsim_sigma=False,
             ecsim_mass_coeff=0.0,
@@ -550,7 +572,8 @@ class WarpSuperParticleBridge:
             1 if bool(getattr(backend, "ec_gather_active", False)) else 0
         )
         shape_order = int(getattr(backend, "shape_order", 1))
-        key = (bool(fuse_deposit), ec_gather, shape_order)
+        use_fp32 = self.uses_fp32_soa(backend)
+        key = (bool(fuse_deposit), ec_gather, shape_order, use_fp32)
         sp_cfg = self._super_cfg_cache.get(key)
         if sp_cfg is None:
             sp_cfg = self.build_super_config(backend, fuse_deposit=fuse_deposit)
@@ -571,7 +594,7 @@ class WarpSuperParticleBridge:
         register-resident pass followed (when MCC is enabled) by device-side
         birth deposition, ``commit_births``, and ``advance_slots``.
         """
-        supported, reason = self.can_accelerate(backend)
+        supported, reason = self.can_accelerate(backend, self.config)
         if not supported:
             raise PIC2DValidationError(f"WarpSuperParticleBridge cannot accelerate backend: {reason}")
 
@@ -585,6 +608,16 @@ class WarpSuperParticleBridge:
         dev = self.device
         sp_cfg = self._get_cached_config(backend, fuse_deposit)
         self.super_config = sp_cfg
+        use_fp32 = self.uses_fp32_soa(backend)
+        if use_fp32 and getattr(electrons, "r_f32", None) is None:
+            ensure_f32 = getattr(backend, "_ensure_electron_fp32_buffers", None)
+            if callable(ensure_f32):
+                ensure_f32()
+        e_r = electrons.r_f32 if (use_fp32 and getattr(electrons, "r_f32", None) is not None) else electrons.r
+        e_z = electrons.z_f32 if (use_fp32 and getattr(electrons, "z_f32", None) is not None) else electrons.z
+        e_vr = electrons.vr_f32 if (use_fp32 and getattr(electrons, "vr_f32", None) is not None) else electrons.vr
+        e_vt = electrons.vt_f32 if (use_fp32 and getattr(electrons, "vt_f32", None) is not None) else electrons.vt
+        e_vz = electrons.vz_f32 if (use_fp32 and getattr(electrons, "vz_f32", None) is not None) else electrons.vz
 
         # Reset per-step atomic queue counts (overflow counters & stats persist across the interval)
         wp.launch(
@@ -620,15 +653,18 @@ class WarpSuperParticleBridge:
             n_neutral = None
             neutral_scale = None
 
-        wall_hit_flags = backend.see_hit_e if bool(getattr(backend, "see_active", False)) else None
+        need_wall_flags = bool(getattr(backend, "see_active", False)) or (
+            getattr(backend, "cut_cell_wall", None) is not None
+        )
+        wall_hit_flags = backend.see_hit_e if need_wall_flags else None
 
         self.last_kernel_variant = self.kernels.launch_electron_step(
             sp_cfg,
-            r=electrons.r,
-            z=electrons.z,
-            vr=electrons.vr,
-            vt=electrons.vt,
-            vz=electrons.vz,
+            r=e_r,
+            z=e_z,
+            vr=e_vr,
+            vt=e_vt,
+            vz=e_vz,
             alive=electrons.alive_flags,
             e_r=backend.e_r,
             e_z=backend.e_z,
@@ -699,11 +735,11 @@ class WarpSuperParticleBridge:
                 slots=backend.slots,
                 e_capacity=int(electrons.capacity),
                 i_capacity=int(ions.capacity),
-                e_r=electrons.r,
-                e_z=electrons.z,
-                e_vr=electrons.vr,
-                e_vt=electrons.vt,
-                e_vz=electrons.vz,
+                e_r=e_r,
+                e_z=e_z,
+                e_vr=e_vr,
+                e_vt=e_vt,
+                e_vz=e_vz,
                 e_alive=electrons.alive_flags,
                 i_r=ions.r,
                 i_z=ions.z,
@@ -734,6 +770,10 @@ class WarpSuperParticleBridge:
 
     def accumulate_stats_to_backend(self, backend: Any) -> dict[str, float]:
         """Read interval super-kernel stats at ``_sync()``, enforce fail-closed guards, and merge into ``backend.stats``."""
+        if self.uses_fp32_soa(backend):
+            sync_f32 = getattr(backend, "_sync_electron_f32_to_f64", None)
+            if callable(sync_f32):
+                sync_f32()
         st = self.buffers.stats.numpy()
         bst = self._birth_stats.numpy()
         birth_ovf_dev = int(self.buffers.birth_overflow.numpy()[0])

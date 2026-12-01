@@ -182,6 +182,7 @@ def stream_seed(seed: int, step: int, stream: int) -> int:
 
 if wp is not None:
     F64 = wp.float64
+    F32 = wp.float32
 
     from .bspline_tsc import (
         deposit_tsc_fixed_kernel,
@@ -1662,6 +1663,693 @@ if wp is not None:
             n += threads
         partial[k] = acc
 
+    # ------------------------------------------------------------------ T3.1 FP32 SoA helpers
+    @wp.kernel
+    def cast_soa_f64_to_f32_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        r32: wp.array(dtype=F32), z32: wp.array(dtype=F32),
+        vr32: wp.array(dtype=F32), vt32: wp.array(dtype=F32), vz32: wp.array(dtype=F32),
+        count: int,
+    ):
+        p = wp.tid()
+        if p < count:
+            r32[p] = F32(r[p])
+            z32[p] = F32(z[p])
+            vr32[p] = F32(vr[p])
+            vt32[p] = F32(vt[p])
+            vz32[p] = F32(vz[p])
+
+    @wp.kernel
+    def cast_soa_f32_to_f64_kernel(
+        r32: wp.array(dtype=F32), z32: wp.array(dtype=F32),
+        vr32: wp.array(dtype=F32), vt32: wp.array(dtype=F32), vz32: wp.array(dtype=F32),
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        slots: wp.array(dtype=wp.int32), slot: int,
+    ):
+        p = wp.tid()
+        if p < slots[slot]:
+            r[p] = F64(r32[p])
+            z[p] = F64(z32[p])
+            vr[p] = F64(vr32[p])
+            vt[p] = F64(vt32[p])
+            vz[p] = F64(vz32[p])
+
+    @wp.kernel
+    def copy_slot_scalar_kernel(slots: wp.array(dtype=wp.int32), slot: int, dst: wp.array(dtype=wp.int32)):
+        dst[0] = slots[slot]
+
+    @wp.kernel
+    def sync_tail_f64_to_f32_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        r32: wp.array(dtype=F32), z32: wp.array(dtype=F32),
+        vr32: wp.array(dtype=F32), vt32: wp.array(dtype=F32), vz32: wp.array(dtype=F32),
+        start_slot: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+    ):
+        p = start_slot[0] + wp.tid()
+        if p < slots[slot]:
+            r32[p] = F32(r[p])
+            z32[p] = F32(z[p])
+            vr32[p] = F32(vr[p])
+            vt32[p] = F32(vt[p])
+            vz32[p] = F32(vz[p])
+
+    @wp.kernel
+    def sync_wall_queue_f32_to_f64_kernel(
+        wq_count: wp.array(dtype=wp.int32), wq_cap: int, wq_pid: wp.array(dtype=wp.int32),
+        r32: wp.array(dtype=F32), z32: wp.array(dtype=F32),
+        vr32: wp.array(dtype=F32), vt32: wp.array(dtype=F32), vz32: wp.array(dtype=F32),
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+    ):
+        k = wp.tid()
+        n_q = wp.min(wq_count[0], wq_cap)
+        if k < n_q:
+            p = wq_pid[k]
+            if p >= 0:
+                r[p] = F64(r32[p])
+                z[p] = F64(z32[p])
+                vr[p] = F64(vr32[p])
+                vt[p] = F64(vt32[p])
+                vz[p] = F64(vz32[p])
+
+    @wp.kernel
+    def sync_flagged_f32_to_f64_kernel(
+        hit: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        r32: wp.array(dtype=F32), z32: wp.array(dtype=F32),
+        vr32: wp.array(dtype=F32), vt32: wp.array(dtype=F32), vz32: wp.array(dtype=F32),
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        if p < slots[slot]:
+            if hit[p] != 0:
+                r[p] = F64(r32[p])
+                z[p] = F64(z32[p])
+                vr[p] = F64(vr32[p])
+                vt[p] = F64(vt32[p])
+                vz[p] = F64(vz32[p])
+
+    @wp.kernel
+    def deposit_fixed_f32_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), slot: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
+        accumulator: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        fr = F64(r[p]) / dr
+        fz = (F64(z[p]) - z_min) / dz
+        i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+        j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+        s = fr - F64(i)
+        t = fz - F64(j)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        base = i * stride + j
+        wp.atomic_add(accumulator, base, wp.int64(wp.rint(w00 * scale)))
+        wp.atomic_add(accumulator, base + stride, wp.int64(wp.rint(w10 * scale)))
+        wp.atomic_add(accumulator, base + 1, wp.int64(wp.rint(w01 * scale)))
+        wp.atomic_add(accumulator, base + stride + 1, wp.int64(wp.rint(w11 * scale)))
+
+    @wp.kernel
+    def deposit_tsc_fixed_f32_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), slot: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
+        fold_map: wp.array(dtype=wp.int32),
+        accumulator: wp.array(dtype=wp.int64),
+    ):
+        p = wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        ur = wp.clamp(F64(r[p]) / dr, F64(0.0), F64(nr))
+        uz = wp.clamp((F64(z[p]) - z_min) / dz, F64(0.0), F64(nz))
+        kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+        kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+        dr_off = ur - F64(kr)
+        dz_off = uz - F64(kz)
+        ir = tsc_indices_1d(kr, nr + 1, 1)
+        jz = tsc_indices_1d(kz, nz + 1, 0)
+        wr = tsc_weights_vec(dr_off)
+        wz = tsc_weights_vec(dz_off)
+        stride = nz + 1
+        for a in range(3):
+            row = ir[a] * stride
+            wra = wr[a]
+            for b in range(3):
+                c_val = wp.int64(wp.rint((wra * wz[b]) * scale))
+                if c_val != wp.int64(0):
+                    wp.atomic_add(accumulator, fold_map[row + jz[b]], c_val)
+
+    @wp.kernel
+    def deposit_moment_f32_kernel(
+        r: wp.array(dtype=F32), z: wp.array(dtype=F32), alive: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), slot: int,
+        vr: wp.array(dtype=F32), vt: wp.array(dtype=F32), vz: wp.array(dtype=F32),
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
+        weight_sum: wp.array(dtype=F64), vr_sum: wp.array(dtype=F64), vt_sum: wp.array(dtype=F64),
+        vz_sum: wp.array(dtype=F64), v2_sum: wp.array(dtype=F64),
+        weight_mult: wp.array(dtype=F64), weighted: int,
+    ):
+        p = wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        fr = F64(r[p]) / dr
+        fz = (F64(z[p]) - z_min) / dz
+        i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+        j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+        s = fr - F64(i)
+        t = fz - F64(j)
+        stride = nz + 1
+        base = i * stride + j
+        w_p = weight_mult[p] if weighted != 0 else F64(1.0)
+        vr_p = F64(vr[p])
+        vt_p = F64(vt[p])
+        vz_p = F64(vz[p])
+        v2 = vr_p * vr_p + vt_p * vt_p + vz_p * vz_p
+        for k in range(4):
+            di = k % 2
+            dj = k // 2
+            w = F64(0.0)
+            if k == 0:
+                w = (F64(1.0) - s) * (F64(1.0) - t) * w_p
+            elif k == 1:
+                w = s * (F64(1.0) - t) * w_p
+            elif k == 2:
+                w = (F64(1.0) - s) * t * w_p
+            else:
+                w = s * t * w_p
+            n = base + di * stride + dj
+            wp.atomic_add(weight_sum, n, w)
+            wp.atomic_add(vr_sum, n, w * vr_p)
+            wp.atomic_add(vt_sum, n, w * vt_p)
+            wp.atomic_add(vz_sum, n, w * vz_p)
+            wp.atomic_add(v2_sum, n, w * v2)
+
+    @wp.kernel
+    def deposit_tail_super_f64_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64), alive: wp.array(dtype=wp.int32),
+        start_slot: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int, scale: F64,
+        fold_map: wp.array(dtype=wp.int32), shape_order: int,
+        accumulator: wp.array(dtype=wp.int64),
+    ):
+        p = start_slot[0] + wp.tid()
+        if p >= slots[slot] or alive[p] == 0:
+            return
+        rp = r[p]
+        zp = z[p]
+        stride = nz + 1
+        if shape_order == 2:
+            ur = wp.clamp(rp / dr, F64(0.0), F64(nr))
+            uz = wp.clamp((zp - z_min) / dz, F64(0.0), F64(nz))
+            kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+            kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+            dr_off = ur - F64(kr)
+            dz_off = uz - F64(kz)
+            ir = tsc_indices_1d(kr, nr + 1, 1)
+            jz = tsc_indices_1d(kz, nz + 1, 0)
+            wr = tsc_weights_vec(dr_off)
+            wz = tsc_weights_vec(dz_off)
+            for a in range(3):
+                row = ir[a] * stride
+                wra = wr[a]
+                for b in range(3):
+                    c_val = wp.int64(wp.rint((wra * wz[b]) * scale))
+                    if c_val != wp.int64(0):
+                        wp.atomic_add(accumulator, fold_map[row + jz[b]], c_val)
+        else:
+            fr = rp / dr
+            fz = (zp - z_min) / dz
+            i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+            j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+            s = fr - F64(i)
+            t = fz - F64(j)
+            base = i * stride + j
+            wp.atomic_add(accumulator, base, wp.int64(wp.rint((F64(1.0) - s) * (F64(1.0) - t) * scale)))
+            wp.atomic_add(accumulator, base + stride, wp.int64(wp.rint(s * (F64(1.0) - t) * scale)))
+            wp.atomic_add(accumulator, base + 1, wp.int64(wp.rint((F64(1.0) - s) * t * scale)))
+            wp.atomic_add(accumulator, base + stride + 1, wp.int64(wp.rint(s * t * scale)))
+
+    # ------------------------------------------------------------------ T3.5 GPU Cut-Cell Wall bridge kernels
+    @wp.kernel
+    def cut_cell_set_seed_kernel(
+        seed_table: wp.array(dtype=wp.int32), seed_streams: int, stream_col: int,
+        step_counter: wp.array(dtype=wp.int32), out_seed: wp.array(dtype=wp.int32),
+    ):
+        out_seed[0] = seed_table[seed_streams * step_counter[0] + stream_col]
+
+    @wp.kernel
+    def cut_cell_prepare_rays_kernel(
+        r: wp.array(dtype=F64), z: wp.array(dtype=F64),
+        vr: wp.array(dtype=F64), vt: wp.array(dtype=F64), vz: wp.array(dtype=F64),
+        hit: wp.array(dtype=wp.int32), slots: wp.array(dtype=wp.int32), slot: int,
+        charge_state: wp.array(dtype=wp.int32), has_charge_state: int,
+        e_r: wp.array(dtype=F64), e_z: wp.array(dtype=F64),
+        b_r: wp.array(dtype=F64), b_z: wp.array(dtype=F64),
+        phi: wp.array(dtype=F64), fold_map: wp.array(dtype=wp.int32),
+        ec_gather: int, shape_order: int, pusher_mode: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
+        charge: F64, mass: F64, dt: F64, flag_bound: int, clear_flag: int,
+        out_r0: wp.array(dtype=F64), out_z0: wp.array(dtype=F64),
+        out_r1: wp.array(dtype=F64), out_z1: wp.array(dtype=F64),
+        out_vr: wp.array(dtype=F64), out_vt: wp.array(dtype=F64), out_vz: wp.array(dtype=F64),
+        out_ex: wp.array(dtype=F64), out_ez: wp.array(dtype=F64),
+    ):
+        p = wp.tid()
+        if p >= flag_bound:
+            return
+        active = 0
+        if p < slots[slot]:
+            if hit[p] != 0:
+                active = 1
+        if active == 0:
+            out_r0[p] = F64(0.0)
+            out_z0[p] = z_min
+            out_r1[p] = F64(0.0)
+            out_z1[p] = z_min
+            out_vr[p] = F64(0.0)
+            out_vt[p] = F64(0.0)
+            out_vz[p] = F64(0.0)
+            out_ex[p] = F64(0.0)
+            out_ez[p] = F64(0.0)
+            return
+        if clear_flag != 0:
+            hit[p] = 0
+        rp = r[p]
+        zp = z[p]
+        fr = rp / dr
+        fz = (zp - z_min) / dz
+        i = wp.clamp(int(wp.floor(fr)), 0, nr - 1)
+        j = wp.clamp(int(wp.floor(fz)), 0, nz - 1)
+        s = fr - F64(i)
+        t = fz - F64(j)
+        w00 = (F64(1.0) - s) * (F64(1.0) - t)
+        w10 = s * (F64(1.0) - t)
+        w01 = (F64(1.0) - s) * t
+        w11 = s * t
+        stride = nz + 1
+        n00 = i * stride + j
+        n10 = n00 + stride
+        n01 = n00 + 1
+        n11 = n10 + 1
+        if shape_order == 2:
+            ur = wp.clamp(rp / dr, F64(0.0), F64(nr))
+            uz = wp.clamp((zp - z_min) / dz, F64(0.0), F64(nz))
+            kr = wp.clamp(int(wp.floor(ur + F64(0.5))), 0, nr)
+            kz = wp.clamp(int(wp.floor(uz + F64(0.5))), 0, nz)
+            dr_off = ur - F64(kr)
+            dz_off = uz - F64(kz)
+            ir_t = tsc_indices_1d(kr, nr + 1, 1)
+            jz_t = tsc_indices_1d(kz, nz + 1, 0)
+            wr_t = tsc_weights_vec(dr_off)
+            wz_t = tsc_weights_vec(dz_off)
+            dwr_t = tsc_dweights_vec(dr_off, F64(1.0) / dr)
+            dwz_t = tsc_dweights_vec(dz_off, F64(1.0) / dz)
+            r0 = ir_t[0] * stride
+            r1 = ir_t[1] * stride
+            r2 = ir_t[2] * stride
+            j0 = jz_t[0]
+            j1 = jz_t[1]
+            j2 = jz_t[2]
+            tp00 = phi[fold_map[r0 + j0]]
+            tp10 = phi[fold_map[r1 + j0]]
+            tp20 = phi[fold_map[r2 + j0]]
+            tp01 = phi[fold_map[r0 + j1]]
+            tp11 = phi[fold_map[r1 + j1]]
+            tp21 = phi[fold_map[r2 + j1]]
+            tp02 = phi[fold_map[r0 + j2]]
+            tp12 = phi[fold_map[r1 + j2]]
+            tp22 = phi[fold_map[r2 + j2]]
+            grad_r = (
+                wz_t[0] * (dwr_t[0] * (tp00 - tp10) + dwr_t[2] * (tp20 - tp10))
+                + wz_t[1] * (dwr_t[0] * (tp01 - tp11) + dwr_t[2] * (tp21 - tp11))
+                + wz_t[2] * (dwr_t[0] * (tp02 - tp12) + dwr_t[2] * (tp22 - tp12))
+            )
+            if rp <= F64(0.0):
+                grad_r = F64(0.0)
+            tq0 = wr_t[0] * tp00 + wr_t[1] * tp10 + wr_t[2] * tp20
+            tq1 = wr_t[0] * tp01 + wr_t[1] * tp11 + wr_t[2] * tp21
+            tq2 = wr_t[0] * tp02 + wr_t[1] * tp12 + wr_t[2] * tp22
+            grad_z = dwz_t[0] * (tq0 - tq1) + dwz_t[2] * (tq2 - tq1)
+            ex = -grad_r
+            ez = -grad_z
+        elif ec_gather != 0:
+            p00 = phi[n00]
+            p10 = phi[n10]
+            p01 = phi[n01]
+            p11 = phi[n11]
+            ex = -((F64(1.0) - t) * (p10 - p00) + t * (p11 - p01)) / dr
+            ez = -((F64(1.0) - s) * (p01 - p00) + s * (p11 - p10)) / dz
+        else:
+            ex = w00 * e_r[n00] + w10 * e_r[n10] + w01 * e_r[n01] + w11 * e_r[n11]
+            ez = w00 * e_z[n00] + w10 * e_z[n10] + w01 * e_z[n01] + w11 * e_z[n11]
+        bx = w00 * b_r[n00] + w10 * b_r[n10] + w01 * b_r[n01] + w11 * b_r[n11]
+        bz = w00 * b_z[n00] + w10 * b_z[n10] + w01 * b_z[n01] + w11 * b_z[n11]
+        vx0 = vr[p]
+        vy0 = vt[p]
+        vz0 = vz[p]
+        q_int = 1
+        if has_charge_state != 0:
+            q_int = wp.max(charge_state[p], 1)
+        q_eff = charge * F64(q_int)
+        r_new = rp
+        z_new = zp
+        vr_new = vx0
+        vt_new = vy0
+        vz_new = vz0
+        if ec_gather == 2:
+            hk = q_eff * dt / (F64(2.0) * mass)
+            br_b = hk * bx
+            bz_b = hk * bz
+            inv_d = F64(1.0) / (F64(1.0) + br_b * br_b + bz_b * bz_b)
+            ux = vx0 + hk * ex
+            uy = vy0
+            uz = vz0 + hk * ez
+            vbar_r = ((F64(1.0) + br_b * br_b) * ux + bz_b * uy + (br_b * bz_b) * uz) * inv_d
+            vbar_t = (-bz_b * ux + uy + br_b * uz) * inv_d
+            vbar_z = ((br_b * bz_b) * ux - br_b * uy + (F64(1.0) + bz_b * bz_b) * uz) * inv_d
+            v_x = F64(2.0) * vbar_r - vx0
+            v_y = F64(2.0) * vbar_t - vy0
+            v_z = F64(2.0) * vbar_z - vz0
+            x_new = rp + vbar_r * dt
+            y_new = vbar_t * dt
+            r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+            cos_a = F64(1.0)
+            sin_a = F64(0.0)
+            if r_new > F64(0.0):
+                cos_a = x_new / r_new
+                sin_a = y_new / r_new
+            vr_new = v_x * cos_a + v_y * sin_a
+            vt_new = -v_x * sin_a + v_y * cos_a
+            vz_new = v_z
+            z_new = zp + vbar_z * dt
+        else:
+            if pusher_mode == 1:
+                v = exact_angle_boris_wp(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
+            else:
+                v = relativistic_boris(vx0, vy0, vz0, ex, ez, bx, bz, q_eff, mass, dt)
+            x_new = rp + v[0] * dt
+            y_new = v[1] * dt
+            r_new = wp.sqrt(x_new * x_new + y_new * y_new)
+            cos_a = F64(1.0)
+            sin_a = F64(0.0)
+            if r_new > F64(0.0):
+                cos_a = x_new / r_new
+                sin_a = y_new / r_new
+            vr_new = v[0] * cos_a + v[1] * sin_a
+            vt_new = -v[0] * sin_a + v[1] * cos_a
+            vz_new = v[2]
+            z_new = zp + vz_new * dt
+        # Extend the ray forward along the impact trajectory so inscribed staircased plasma cells
+        # always intersect the exact analytic piecewise-linear cone at the exact geometric hit point.
+        dr_p = r_new - rp
+        dz_p = z_new - zp
+        step_len = wp.sqrt(dr_p * dr_p + dz_p * dz_p)
+        min_reach = F64(2.5) * wp.sqrt(dr * dr + dz * dz)
+        if step_len > F64(1.0e-30):
+            ext = wp.max(F64(1.0), min_reach / step_len)
+            r_ext = rp + ext * dr_p
+            z_ext = zp + ext * dz_p
+        else:
+            v_mer = wp.sqrt(vr_new * vr_new + vz_new * vz_new)
+            if v_mer > F64(1.0e-30):
+                r_ext = rp + min_reach * (vr_new / v_mer)
+                z_ext = zp + min_reach * (vz_new / v_mer)
+            else:
+                r_ext = rp + min_reach
+                z_ext = zp
+        out_r0[p] = rp
+        out_z0[p] = zp
+        out_r1[p] = r_ext
+        out_z1[p] = z_ext
+        out_vr[p] = vr_new
+        out_vt[p] = vt_new
+        out_vz[p] = vz_new
+        out_ex[p] = ex
+        out_ez[p] = ez
+
+    @wp.kernel
+    def cut_cell_sync_sputter_cols_kernel(
+        bin_vol: wp.array(dtype=F64),
+        bin_impacts: wp.array(dtype=F64),
+        out_vol: wp.array(dtype=F64),
+        out_impacts: wp.array(dtype=F64),
+    ):
+        j = wp.tid()
+        out_vol[j] = bin_vol[j]
+        out_impacts[j] = bin_impacts[j]
+
+    @wp.kernel
+    def cut_cell_see_tally_kernel(
+        cc_hit: wp.array(dtype=wp.int32),
+        cc_r_hit: wp.array(dtype=F64),
+        cc_z_hit: wp.array(dtype=F64),
+        cc_nr: wp.array(dtype=F64),
+        cc_nz: wp.array(dtype=F64),
+        cc_mat_id: wp.array(dtype=wp.int32),
+        cc_see_count: wp.array(dtype=wp.int32),
+        cc_see_yield: wp.array(dtype=F64),
+        ray_ex: wp.array(dtype=F64),
+        ray_ez: wp.array(dtype=F64),
+        r0_arr: wp.array(dtype=F64),
+        z0_arr: wp.array(dtype=F64),
+        in_weight: wp.array(dtype=F64),
+        weighted: int,
+        is_ion: int,
+        ion_yield: F64,
+        max_emitted: int,
+        enforce_scl: int,
+        scl_yield: F64,
+        seed_table: wp.array(dtype=wp.int32),
+        step_counter: wp.array(dtype=wp.int32),
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
+        plasma_node: wp.array(dtype=wp.int32),
+        scale: F64,
+        wall_accumulator: wp.array(dtype=wp.int64),
+        stats: wp.array(dtype=wp.float64),
+        accumulate: int,
+        see_columns: wp.array(dtype=F64),
+        flag_bound: int,
+        out_count: wp.array(dtype=wp.int32),
+    ):
+        p = wp.tid()
+        n = 0
+        impact = F64(0.0)
+        yield_sum = F64(0.0)
+        clamped = F64(0.0)
+        if p < flag_bound:
+            if cc_hit[p] != 0 and cc_mat_id[p] != 0:
+                if is_ion != 0:
+                    delta = ion_yield
+                    seed = seed_table[SEED_STREAMS * step_counter[0] + 4]
+                    rng = wp.rand_init(seed, p)
+                    u0 = F64(wp.randf(rng))
+                    base = wp.floor(delta)
+                    n = int(base)
+                    if u0 < delta - base:
+                        n = n + 1
+                    n = wp.min(n, max_emitted)
+                else:
+                    delta = cc_see_yield[p]
+                    n = cc_see_count[p]
+                    if enforce_scl != 0:
+                        # Retarding sheath for electrons: E . n_inward > 0 pushes electrons back into wall.
+                        e_dot_n = ray_ex[p] * cc_nr[p] + ray_ez[p] * cc_nz[p]
+                        if e_dot_n > F64(0.0) and delta > scl_yield:
+                            delta = scl_yield
+                            seed = seed_table[SEED_STREAMS * step_counter[0] + 4]
+                            rng = wp.rand_init(seed, p)
+                            u0 = F64(wp.randf(rng))
+                            base = wp.floor(delta)
+                            n = int(base)
+                            if u0 < delta - base:
+                                n = n + 1
+                            n = wp.min(n, max_emitted)
+                    impact = F64(1.0)
+                    yield_sum = delta
+                    if delta > F64(max_emitted):
+                        clamped = F64(1.0)
+                if n > 0:
+                    r_h = cc_r_hit[p]
+                    z_h = cc_z_hit[p]
+                    stride = nz + 1
+                    gr = wp.clamp(r_h / dr, F64(0.0), F64(nr) - F64(1.0e-12))
+                    gz = wp.clamp((z_h - z_min) / dz, F64(0.0), F64(nz) - F64(1.0e-12))
+                    ii = int(wp.floor(gr))
+                    jw = int(wp.floor(gz))
+                    ss = gr - F64(ii)
+                    tt = gz - F64(jw)
+                    m00 = ii * stride + jw
+                    m10 = m00 + stride
+                    m01 = m00 + 1
+                    m11 = m10 + 1
+                    a00 = (F64(1.0) - ss) * (F64(1.0) - tt) if plasma_node[m00] != 0 else F64(0.0)
+                    a10 = ss * (F64(1.0) - tt) if plasma_node[m10] != 0 else F64(0.0)
+                    a01 = (F64(1.0) - ss) * tt if plasma_node[m01] != 0 else F64(0.0)
+                    a11 = ss * tt if plasma_node[m11] != 0 else F64(0.0)
+                    total = (a00 + a10) + (a01 + a11)
+                    if total <= F64(0.0):
+                        gr = wp.clamp(r0_arr[p] / dr, F64(0.0), F64(nr) - F64(1.0e-12))
+                        gz = wp.clamp((z0_arr[p] - z_min) / dz, F64(0.0), F64(nz) - F64(1.0e-12))
+                        ii = int(wp.floor(gr))
+                        jw = int(wp.floor(gz))
+                        ss = gr - F64(ii)
+                        tt = gz - F64(jw)
+                        m00 = ii * stride + jw
+                        m10 = m00 + stride
+                        m01 = m00 + 1
+                        m11 = m10 + 1
+                        a00 = (F64(1.0) - ss) * (F64(1.0) - tt) if plasma_node[m00] != 0 else F64(0.0)
+                        a10 = ss * (F64(1.0) - tt) if plasma_node[m10] != 0 else F64(0.0)
+                        a01 = (F64(1.0) - ss) * tt if plasma_node[m01] != 0 else F64(0.0)
+                        a11 = ss * tt if plasma_node[m11] != 0 else F64(0.0)
+                        total = (a00 + a10) + (a01 + a11)
+                    w_p = in_weight[p] if weighted != 0 else F64(1.0)
+                    wp_wall = w_p * scale
+                    if total > F64(0.0):
+                        units = wp.int64(n)
+                        wp.atomic_add(wall_accumulator, m00, wp.int64(wp.rint(a00 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m10, wp.int64(wp.rint(a10 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m01, wp.int64(wp.rint(a01 / total * wp_wall)) * units)
+                        wp.atomic_add(wall_accumulator, m11, wp.int64(wp.rint(a11 / total * wp_wall)) * units)
+                    if accumulate != 0:
+                        col = wp.clamp(int((z_h - z_min) / dz), 0, nz - 1)
+                        wp.atomic_add(see_columns, col, F64(n) * w_p)
+            out_count[p] = n
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(impact)), offset=STATS_SEE_IMPACTS)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(yield_sum)), offset=STATS_SEE_YIELD_SUM)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(clamped)), offset=STATS_SEE_CLAMPED)
+
+    @wp.kernel
+    def cut_cell_see_spawn_kernel(
+        r0_arr: wp.array(dtype=F64), z0_arr: wp.array(dtype=F64),
+        cc_r_hit: wp.array(dtype=F64), cc_z_hit: wp.array(dtype=F64),
+        cc_nr: wp.array(dtype=F64), cc_nz: wp.array(dtype=F64),
+        cc_see_r: wp.array(dtype=F64), cc_see_z: wp.array(dtype=F64),
+        cc_see_vr: wp.array(dtype=F64), cc_see_vt: wp.array(dtype=F64), cc_see_vz: wp.array(dtype=F64),
+        cc_see_comp: wp.array(dtype=wp.int32),
+        count: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), e_capacity: int,
+        dr: F64, dz: F64, z_min: F64, nr: int, nz: int,
+        plasma_cell: wp.array(dtype=wp.int32),
+        nudge_m: F64, thermal_speed: F64, is_ion: int,
+        seed_table: wp.array(dtype=wp.int32), step_counter: wp.array(dtype=wp.int32),
+        out_r: wp.array(dtype=F64), out_z: wp.array(dtype=F64),
+        out_vr: wp.array(dtype=F64), out_vt: wp.array(dtype=F64), out_vz: wp.array(dtype=F64),
+        out_alive: wp.array(dtype=wp.int32),
+        in_weight: wp.array(dtype=F64), out_weight: wp.array(dtype=F64), weighted: int,
+        stats: wp.array(dtype=F64), emitted_slot: int, electron_mass_weight: F64,
+        accumulate: int, see_column_energy: wp.array(dtype=F64), flag_bound: int,
+    ):
+        p = wp.tid()
+        n = 0
+        if p < flag_bound:
+            n = count[p]
+        emitted = F64(0.0)
+        back = F64(0.0)
+        ke = F64(0.0)
+        pz = F64(0.0)
+        if n > 0:
+            nr_h = cc_nr[p]
+            nz_h = cc_nz[p]
+            r_b = cc_see_r[p] if is_ion == 0 else wp.max(cc_r_hit[p] + nudge_m * nr_h, F64(0.0))
+            z_b = cc_see_z[p] if is_ion == 0 else (cc_z_hit[p] + nudge_m * nz_h)
+            # Ensure birth coordinate sits strictly inside a plasma cell (for inscribed staircased masks)
+            # by sliding strictly inward along the true cone normal (n_r, n_z).
+            fi_b = wp.clamp(int(wp.floor(r_b / dr)), 0, nr - 1)
+            jj_b = wp.clamp(int(wp.floor((z_b - z_min) / dz)), 0, nz - 1)
+            if plasma_cell[fi_b * nz + jj_b] == 0:
+                step_in = F64(0.25) * wp.min(dr, dz)
+                found = 0
+                for stp in range(1, 9):
+                    if found == 0:
+                        rc = wp.max(r_b + F64(stp) * step_in * nr_h, F64(0.0))
+                        zc = z_b + F64(stp) * step_in * nz_h
+                        fi_c = int(wp.floor(rc / dr))
+                        jj_c = int(wp.floor((zc - z_min) / dz))
+                        if fi_c >= 0 and fi_c < nr and jj_c >= 0 and jj_c < nz:
+                            if plasma_cell[fi_c * nz + jj_c] != 0:
+                                r_b = rc
+                                z_b = zc
+                                found = 1
+                if found == 0:
+                    r_b = r0_arr[p]
+                    z_b = z0_arr[p]
+
+            base = slots[0] + offsets[p]
+            col = wp.clamp(int((cc_z_hit[p] - z_min) / dz), 0, nz - 1)
+            seed = seed_table[SEED_STREAMS * step_counter[0] + 4]
+            rng = wp.rand_init(seed, p + 1048576)
+            w_p = in_weight[p] if weighted != 0 else F64(1.0)
+            em_w = electron_mass_weight * w_p
+
+            for k in range(n):
+                d = base + k
+                vr_s = F64(0.0)
+                vt_s = F64(0.0)
+                vz_s = F64(0.0)
+                is_back = 0
+                if is_ion == 0 and k == 0:
+                    vr_s = cc_see_vr[p]
+                    vt_s = cc_see_vt[p]
+                    vz_s = cc_see_vz[p]
+                    comp = cc_see_comp[p]
+                    if comp == 1 or comp == 2:
+                        is_back = 1
+                else:
+                    # Strictly inward flux-weighted half-Maxwellian in exact tilted wall orthonormal basis
+                    u3 = wp.clamp(F64(wp.randf(rng)), F64(1.0e-30), F64(1.0) - F64(1.0e-15))
+                    u4 = wp.clamp(F64(wp.randf(rng)), F64(1.0e-30), F64(1.0))
+                    u5 = F64(wp.randf(rng))
+                    v_n = thermal_speed * wp.sqrt(F64(-2.0) * wp.log(u3))
+                    rad = wp.sqrt(F64(-2.0) * wp.log(u4))
+                    phi_a = F64(6.283185307179586) * u5
+                    v_t1 = thermal_speed * rad * wp.cos(phi_a)
+                    v_t2 = thermal_speed * rad * wp.sin(phi_a)
+                    vr_s = v_n * nr_h + v_t1 * nz_h
+                    vt_s = v_t2
+                    vz_s = v_n * nz_h - v_t1 * nr_h
+                if d >= e_capacity:
+                    wp.atomic_add(stats, STATS_OVERFLOW, F64(1.0))
+                else:
+                    out_r[d] = r_b
+                    out_z[d] = z_b
+                    out_vr[d] = vr_s
+                    out_vt[d] = vt_s
+                    out_vz[d] = vz_s
+                    out_alive[d] = 1
+                    out_weight[d] = w_p
+                    k_e = kinetic_energy(vr_s, vt_s, vz_s, em_w)
+                    emitted += F64(1.0)
+                    back += F64(is_back)
+                    ke += k_e
+                    pz += em_w * vz_s
+                    if accumulate != 0:
+                        wp.atomic_add(see_column_energy, col, k_e)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(emitted)), offset=emitted_slot)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(back)), offset=STATS_SEE_BACKSCATTERED)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(ke)), offset=STATS_SEE_KE)
+        wp.tile_atomic_add(stats, wp.tile_sum(wp.tile(pz)), offset=STATS_SEE_PZ)
+
+    @wp.kernel
+    def cut_cell_see_commit_kernel(
+        count: wp.array(dtype=wp.int32), offsets: wp.array(dtype=wp.int32),
+        slots: wp.array(dtype=wp.int32), flag_bound: int, e_capacity: int,
+    ):
+        total = 0
+        if flag_bound > 0:
+            total = offsets[flag_bound - 1] + count[flag_bound - 1]
+        slots[0] = wp.min(slots[0] + total, e_capacity)
+
 
 def efield_stencil_codes(masks: MeshMasks) -> tuple[np.ndarray, np.ndarray]:
     """Per-node finite-difference stencil selectors matching ``poisson.electric_field_nodes``."""
@@ -2052,6 +2740,11 @@ class DeviceSpecies:
     alive_flags: Any
     charge_state: Any = None
     weight_mult: Any = None
+    r_f32: Any = None
+    z_f32: Any = None
+    vr_f32: Any = None
+    vt_f32: Any = None
+    vz_f32: Any = None
 
 
 # Per-interval device statistics (float64; counts are exact integers in binary64).
@@ -2091,6 +2784,8 @@ class WarpBackend:
         fast_atomic_append: bool = False,
         particle_sort_interval: int = 0,
         use_cuda_smem_deposit: bool = False,
+        particle_fp32: bool = False,
+        cut_cell_wall_gpu: bool = False,
     ) -> None:
         if wp is None:
             raise PIC2DDeviceError("NVIDIA Warp is unavailable")
@@ -2098,6 +2793,10 @@ class WarpBackend:
             raise PIC2DValidationError("the Warp backend requires fixed-point deposition")
         if not isinstance(fast_atomic_append, bool):
             raise PIC2DValidationError("fast_atomic_append must be a bool")
+        if not isinstance(particle_fp32, bool):
+            raise PIC2DValidationError("particle_fp32 must be a bool")
+        if not isinstance(cut_cell_wall_gpu, bool):
+            raise PIC2DValidationError("cut_cell_wall_gpu must be a bool")
         if (
             isinstance(particle_sort_interval, bool)
             or not isinstance(particle_sort_interval, (int, np.integer))
@@ -2483,16 +3182,49 @@ class WarpBackend:
             self.probability = 0.0
             self.ionization_probability = 0.0
             self.neutral_density_ctrl = wp.zeros(1, dtype=wp.float64, device=dev)
+        self.particle_fp32 = bool(particle_fp32 or getattr(config, "particle_fp32", False))
+        self.cut_cell_wall_gpu_active = bool(cut_cell_wall_gpu or getattr(config, "cut_cell_wall_gpu", False))
+        self.cut_cell_wall: Any = None
+        if self.cut_cell_wall_gpu_active and not self.stretched_active:
+            from .cut_cell_wall_gpu import CutCellWallGPU
+
+            self.cut_cell_wall = CutCellWallGPU(
+                grid,
+                device=dev,
+                sputter_config=config.sputtering if config.sputtering_active else None,
+                see_config=config.see if self.see_active else None,
+                axial_bins=self.nz,
+                capacity=1024,
+            )
+        self._cc_r0: Any = None
+        self._cc_z0: Any = None
+        self._cc_r1: Any = None
+        self._cc_z1: Any = None
+        self._cc_vr: Any = None
+        self._cc_vt: Any = None
+        self._cc_vz: Any = None
+        self._cc_ex: Any = None
+        self._cc_ez: Any = None
+        self._super_tail_slot = wp.zeros(1, dtype=wp.int32, device=dev)
         self._super_bridge: Any = None
         self._super_bridge_fallback_reason: str = ""
-        if getattr(config, "super_particle_active", False) and not self.stretched_active:
-            from .warp_super_particle_bridge import WarpSuperParticleBridge
+        if (getattr(config, "super_particle_active", False) or self.particle_fp32) and not self.stretched_active:
+            from .warp_super_particle_bridge import SuperParticleBridgeConfig, WarpSuperParticleBridge
 
-            ok, reason = WarpSuperParticleBridge.can_accelerate(self)
+            sp_cfg = (
+                config.super_particle
+                if getattr(config, "super_particle_active", False) and config.super_particle is not None
+                else SuperParticleBridgeConfig(enabled=True, fp32_compute=True)
+            )
+            ok, reason = WarpSuperParticleBridge.can_accelerate(self, sp_cfg)
             if ok:
-                self._super_bridge = WarpSuperParticleBridge(self, config.super_particle)
+                self._super_bridge = WarpSuperParticleBridge(self, sp_cfg)
             else:
                 self._super_bridge_fallback_reason = reason
+        self._e_fp32_active = bool(
+            self.particle_fp32
+            or (self._super_bridge is not None and bool(self._super_bridge.config.fp32_compute))
+        )
         self._obs_e_growth = 0
         self._obs_i_growth = 0
         self._has_obs_growth = False
@@ -2551,13 +3283,71 @@ class WarpBackend:
     def time_s(self) -> float:
         return float(self.state_meta["time_s"])
 
-    def _alloc_species(self, capacity: int) -> DeviceSpecies:
+    def _alloc_species(self, capacity: int, *, with_fp32: bool = False) -> DeviceSpecies:
         dev = self.device
         arrays = [wp.zeros(capacity, dtype=wp.float64, device=dev) for _ in range(5)]
         alive = wp.zeros(capacity, dtype=wp.int32, device=dev)
         charge_state = wp.ones(capacity, dtype=wp.int32, device=dev)
         weight_mult = wp.ones(capacity, dtype=wp.float64, device=dev)
+        if with_fp32:
+            f32_arrays = [wp.zeros(capacity, dtype=wp.float32, device=dev) for _ in range(5)]
+            return DeviceSpecies(capacity, 0, 0, *arrays, alive, charge_state, weight_mult, *f32_arrays)
         return DeviceSpecies(capacity, 0, 0, *arrays, alive, charge_state, weight_mult)
+
+    def _ensure_electron_fp32_buffers(self) -> None:
+        """Allocate persistent fixed-address FP32 SoA electron arrays (outside CUDA graphs) and populate from FP64."""
+        self._e_fp32_active = True
+        electrons = self.species.get("e")
+        if electrons is None:
+            return
+        if electrons.r_f32 is not None and electrons.r_f32.shape[0] == electrons.capacity:
+            return
+        dev = self.device
+        cap = int(electrons.capacity)
+        electrons.r_f32 = wp.zeros(cap, dtype=wp.float32, device=dev)
+        electrons.z_f32 = wp.zeros(cap, dtype=wp.float32, device=dev)
+        electrons.vr_f32 = wp.zeros(cap, dtype=wp.float32, device=dev)
+        electrons.vt_f32 = wp.zeros(cap, dtype=wp.float32, device=dev)
+        electrons.vz_f32 = wp.zeros(cap, dtype=wp.float32, device=dev)
+        self.step_graphs.clear()
+        self._sync_electron_f64_to_f32(count=max(int(electrons.bound), int(electrons.alive)))
+
+    def _sync_electron_f64_to_f32(self, *, count: int | None = None) -> None:
+        electrons = self.species.get("e")
+        if electrons is None or electrons.r_f32 is None:
+            return
+        n = int(electrons.alive) if count is None else int(count)
+        if n <= 0:
+            return
+        n = min(n, int(electrons.capacity))
+        wp.launch(
+            cast_soa_f64_to_f32_kernel,
+            dim=n,
+            inputs=[
+                electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                n,
+            ],
+            device=self.device,
+        )
+
+    def _sync_electron_f32_to_f64(self, *, dim: int | None = None) -> None:
+        electrons = self.species.get("e")
+        if electrons is None or electrons.r_f32 is None:
+            return
+        n = int(electrons.capacity) if dim is None else int(dim)
+        if n <= 0:
+            return
+        wp.launch(
+            cast_soa_f32_to_f64_kernel,
+            dim=n,
+            inputs=[
+                electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                self.slots, 0,
+            ],
+            device=self.device,
+        )
 
     def _ensure_scratch(self, capacity: int) -> None:
         if capacity <= self.scratch_capacity:
@@ -2586,6 +3376,17 @@ class WarpBackend:
             self.multispecies.ensure_scratch(capacity)
         if self._fast_append is not None:
             self._fast_append.ensure_scratch(capacity)
+        if self.cut_cell_wall is not None:
+            self.cut_cell_wall.ensure_capacity(capacity)
+            self._cc_r0 = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_z0 = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_r1 = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_z1 = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_vr = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_vt = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_vz = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_ex = wp.zeros(capacity, dtype=wp.float64, device=dev)
+            self._cc_ez = wp.zeros(capacity, dtype=wp.float64, device=dev)
 
     def _grow(self, species: DeviceSpecies, minimum: int) -> DeviceSpecies:
         """Reallocate (at a sync) so that ``capacity >= minimum``; copies ``bound`` slots."""
@@ -2594,11 +3395,16 @@ class WarpBackend:
             return species
         capacity = max(minimum, int(1.5 * species.capacity), 1024)
         self.step_graphs.clear()     # captured step graphs are bound to the old arrays
-        new = self._alloc_species(capacity)
+        has_f32 = species.r_f32 is not None
+        new = self._alloc_species(capacity, with_fp32=has_f32)
         if species.bound:
             for src, dst in zip((species.r, species.z, species.vr, species.vt, species.vz, species.alive_flags, species.charge_state, species.weight_mult),
                                 (new.r, new.z, new.vr, new.vt, new.vz, new.alive_flags, new.charge_state, new.weight_mult)):
                 wp.copy(dst, src, count=species.bound)
+            if has_f32:
+                for src, dst in zip((species.r_f32, species.z_f32, species.vr_f32, species.vt_f32, species.vz_f32),
+                                    (new.r_f32, new.z_f32, new.vr_f32, new.vt_f32, new.vz_f32)):
+                    wp.copy(dst, src, count=species.bound)
         new.bound = species.bound
         new.alive = species.alive
         self._ensure_scratch(capacity)
@@ -2611,24 +3417,40 @@ class WarpBackend:
         if species.capacity <= max(2 * minimum, 8192) or target >= species.capacity:
             return species
         self.step_graphs.clear()     # captured step graphs are bound to the old arrays
-        new = self._alloc_species(target)
+        has_f32 = species.r_f32 is not None
+        new = self._alloc_species(target, with_fp32=has_f32)
         if species.bound:
             for src, dst in zip((species.r, species.z, species.vr, species.vt, species.vz, species.alive_flags, species.charge_state, species.weight_mult),
                                 (new.r, new.z, new.vr, new.vt, new.vz, new.alive_flags, new.charge_state, new.weight_mult)):
                 wp.copy(dst, src, count=species.bound)
+            if has_f32:
+                for src, dst in zip((species.r_f32, species.z_f32, species.vr_f32, species.vt_f32, species.vz_f32),
+                                    (new.r_f32, new.z_f32, new.vr_f32, new.vt_f32, new.vz_f32)):
+                    wp.copy(dst, src, count=species.bound)
         new.bound = species.bound
         new.alive = species.alive
         return new
 
-    def _upload(self, particles: ParticleArrays) -> DeviceSpecies:
+    def _upload(self, particles: ParticleArrays, *, with_fp32: bool = False) -> DeviceSpecies:
         capacity = max(2 * particles.count, 1024)
-        species = self._alloc_species(capacity)
+        species = self._alloc_species(capacity, with_fp32=with_fp32)
         if particles.count:
             for values, target in zip(
                 (particles.r_m, particles.z_m, particles.vr_m_per_s, particles.vt_m_per_s, particles.vz_m_per_s),
                 (species.r, species.z, species.vr, species.vt, species.vz),
             ):
                 wp.copy(target, wp.array(values, dtype=wp.float64, device=self.device), count=particles.count)
+            if with_fp32:
+                wp.launch(
+                    cast_soa_f64_to_f32_kernel,
+                    dim=particles.count,
+                    inputs=[
+                        species.r, species.z, species.vr, species.vt, species.vz,
+                        species.r_f32, species.z_f32, species.vr_f32, species.vt_f32, species.vz_f32,
+                        particles.count,
+                    ],
+                    device=self.device,
+                )
             wp.copy(species.alive_flags, wp.array(np.ones(particles.count, dtype=np.int32), dtype=wp.int32, device=self.device), count=particles.count)
             if particles.charge_state is not None:
                 wp.copy(species.charge_state, wp.array(particles.charge_state, dtype=wp.int32, device=self.device), count=particles.count)
@@ -2821,6 +3643,16 @@ class WarpBackend:
         self.flush()
         return self.local_ecdi.summary_cpu()
 
+    def cut_cell_sputter_summary(self) -> dict[str, Any] | None:
+        """Exact tilted-frustum-area sputtering summary from ``CutCellWallGPU``, if active."""
+
+        if self.cut_cell_wall is None:
+            return None
+        self.flush()
+        elapsed = max(self.time_s - self._sputter_start_time_s, 0.0)
+        thickness = self.sputter.config.wall_thickness_m if self.sputter is not None else None
+        return self.cut_cell_wall.sputter_summary_cpu(elapsed, wall_thickness_m=thickness)
+
     def erosion_summary(self) -> dict[str, Any] | None:
         """Axial ceramic wall sputtering erosion profile and breakthrough lifetime, if active."""
 
@@ -2828,6 +3660,20 @@ class WarpBackend:
             return None
         self.flush()
         elapsed = max(self.time_s - self._sputter_start_time_s, 0.0)
+        if self.cut_cell_wall is not None:
+            cc = self.cut_cell_wall.sputter_summary_cpu(
+                elapsed, wall_thickness_m=self.sputter.config.wall_thickness_m
+            )
+            return {
+                **cc,
+                "material": self.sputter.config.resolved_material().name,
+                "eroded_volume_m3": cc["bin_eroded_vol_m3"],
+                "sputter_impacts_per_col": cc["bin_impacts"],
+                "total_sputter_impacts": cc["total_impacts"],
+                "erosion_rate_mm_per_khr": cc["bin_erosion_mm_khr"],
+                "peak_erosion_rate_mm_per_khr": cc["peak_erosion_mm_khr"],
+                "wall_lifetime_hr": cc["lifetime_hr"],
+            }
         return self.sputter.summary_cpu(self._wall_radius_per_col, self.masks.grid.dz_m, elapsed)
 
     def external_circuit_summary(self) -> dict[str, Any] | None:
@@ -2900,7 +3746,7 @@ class WarpBackend:
             or state.ions.weight_mult is not None
         )
         self._last_resample_step = int(state.step)
-        self.species = {"e": self._upload(state.electrons), "i": self._upload(state.ions)}
+        self.species = {"e": self._upload(state.electrons, with_fp32=self._e_fp32_active), "i": self._upload(state.ions)}
         self._set_slots(state.electrons.count, state.ions.count)
         # copy into the existing node arrays so captured graphs stay bound to them
         wp.copy(self.surface, wp.array(state.surface_charge_c.ravel(), dtype=wp.float64, device=self.device))
@@ -2950,6 +3796,9 @@ class WarpBackend:
             self.local_ecdi.reset()
         if self.sputter is not None:
             self.sputter.reset()
+            self._sputter_start_time_s = float(state.time_s)
+        if self.cut_cell_wall is not None:
+            self.cut_cell_wall.reset_accumulators()
             self._sputter_start_time_s = float(state.time_s)
         if self.external_circuit is not None:
             self.set_anode_potential(self.external_circuit.state.v_anode_v)
@@ -3100,6 +3949,29 @@ class WarpBackend:
                             ],
                             device=self.device,
                         )
+                elif slot == 0 and self._e_fp32_active and self._super_bridge is not None and species.r_f32 is not None and not self.weighted_particles:
+                    if self.shape_order == 2:
+                        wp.launch(
+                            deposit_tsc_fixed_f32_kernel,
+                            dim=dim,
+                            inputs=[
+                                species.r_f32, species.z_f32, species.alive_flags,
+                                self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                self.nr, self.nz, FIXED_POINT_SCALE, self.tsc_fold_map, accumulator,
+                            ],
+                            device=self.device,
+                        )
+                    else:
+                        wp.launch(
+                            deposit_fixed_f32_kernel,
+                            dim=dim,
+                            inputs=[
+                                species.r_f32, species.z_f32, species.alive_flags,
+                                self.slots, slot, grid.dr_m, grid.dz_m, grid.geometry.z_min_m,
+                                self.nr, self.nz, FIXED_POINT_SCALE, accumulator,
+                            ],
+                            device=self.device,
+                        )
                 elif self._smem_depositor is not None and not self.weighted_particles and not has_q:
                     if self.shape_order == 2:
                         self._smem_depositor.deposit_tsc(
@@ -3200,7 +4072,7 @@ class WarpBackend:
         # host bookkeeping: no device reads; the bounds are upper limits on the slots in use
         self.ions_dirty = ion_step   # ions are frozen between subcycle pushes; a push dirties the ion charge
         self._e_predeposited = self.mixed_precision_active or (
-            self._super_bridge is not None and not self.emission_enabled and not self.see_active
+            self._super_bridge is not None and (use_step_graph or n_bound > 0)
         )
         if self.mcc is not None and n_bound:
             births = birth_bound(n_bound, self.ionization_probability)
@@ -3235,13 +4107,20 @@ class WarpBackend:
 
         electrons = self.species["e"]
         ions = self.species["i"]
-        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, ecdi_step, record_telemetry, electrons.r.ptr, ions.r.ptr, electrons.capacity, ions.capacity)
+        e_f32_ptr = electrons.r_f32.ptr if electrons.r_f32 is not None else 0
+        key = (ion_step, redo_ions, redo_e, accumulate, moments, coulomb_step, neutral_step, sort_step, update_precond, ecdi_step, record_telemetry, electrons.r.ptr, e_f32_ptr, ions.r.ptr, electrons.capacity, ions.capacity)
         graph = self.step_graphs.get(key)
         if graph is None:
             if not self.step_graphs:
                 import sys
 
                 wp.load_module(module=sys.modules[__name__], device=self.device)   # no module loads inside a capture
+                if self.cut_cell_wall is not None:
+                    from . import cut_cell_wall_gpu, sputtering, warp_see
+
+                    wp.load_module(module=warp_see, device=self.device)
+                    wp.load_module(module=sputtering, device=self.device)
+                    wp.load_module(module=cut_cell_wall_gpu, device=self.device)
                 if self.telemetry_ring is not None:
                     from . import async_sync
 
@@ -3320,6 +4199,138 @@ class WarpBackend:
         wp.capture_launch(graph)
         self._mark("graph-step")
 
+    def _launch_cut_cell_see_stage(
+        self,
+        species: DeviceSpecies,
+        slot: int,
+        dim: int,
+        *,
+        is_ion: bool,
+        accumulate: bool,
+        species_dt: float,
+    ) -> None:
+        """Graph-capturable T3.5 analytic cut-cell ray-cone SEE emission stage."""
+        if dim <= 0 or self.cut_cell_wall is None:
+            return
+        config = self.config
+        grid = self.masks.grid
+        geometry = grid.geometry
+        dev = self.device
+        electrons = self.species["e"]
+        hit = self.see_hit_i if is_ion else self.see_hit_e
+        sp = self.ion if is_ion else self.electron
+        emitted_slot = STATS_SEE_ION_EMITTED if is_ion else STATS_SEE_EMITTED
+        ec_g = 2 if ((not is_ion) and self.exact_ecsim_active) else (1 if self.ec_gather_active else 0)
+        has_q = 1 if (is_ion and getattr(self, "_has_ion_charge_states", False) and species.charge_state is not None) else 0
+        q_arr = species.charge_state if species.charge_state is not None else self.dummy_i32
+
+        wp.launch(
+            cut_cell_prepare_rays_kernel,
+            dim=padded_dim(dim, PARTICLE_BLOCK),
+            block_dim=PARTICLE_BLOCK,
+            inputs=[
+                species.r, species.z, species.vr, species.vt, species.vz,
+                hit, self.slots, slot, q_arr, has_q,
+                self.e_r, self.e_z, self.b_r, self.b_z,
+                self.phi, self.tsc_fold_map, ec_g, self.shape_order, self.pusher_mode_int,
+                grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                sp.charge_c, sp.mass_kg, species_dt, dim, 1,
+                self._cc_r0, self._cc_z0, self._cc_r1, self._cc_z1,
+                self._cc_vr, self._cc_vt, self._cc_vz, self._cc_ex, self._cc_ez,
+            ],
+            device=dev,
+        )
+        wp.launch(
+            cut_cell_set_seed_kernel,
+            dim=1,
+            inputs=[self.seed_table, SEED_STREAMS, 4, self.step_counter, self.cut_cell_wall.d_seed],
+            device=dev,
+        )
+        self.cut_cell_wall.launch_step(
+            self._cc_r0, self._cc_z0, self._cc_r1, self._cc_z1,
+            self._cc_vr, self._cc_vt, self._cc_vz,
+            dim,
+            sputter_mass_kg=sp.mass_kg,
+            see_primary_mass_kg=sp.mass_kg,
+            base_weight=config.macro_weight,
+            weight_mult=species.weight_mult if self.weighted_particles else None,
+            accumulate_sputter=False,
+            run_see=(not is_ion),
+            force_see_emit=False,
+            emit_on_conductor=False,
+        )
+        see_cfg = config.see
+        assert see_cfg is not None
+        thermal_speed = sqrt(EV_J * see_cfg.emission_temperature_ev / ELECTRON_MASS_KG)
+        wp.launch(
+            cut_cell_see_tally_kernel,
+            dim=padded_dim(dim, PARTICLE_BLOCK),
+            block_dim=PARTICLE_BLOCK,
+            inputs=[
+                self.cut_cell_wall.d_hit,
+                self.cut_cell_wall.d_r_hit,
+                self.cut_cell_wall.d_z_hit,
+                self.cut_cell_wall.d_nr,
+                self.cut_cell_wall.d_nz,
+                self.cut_cell_wall.d_mat_id,
+                self.cut_cell_wall.d_see_count,
+                self.cut_cell_wall.d_see_yield,
+                self._cc_ex,
+                self._cc_ez,
+                self._cc_r0,
+                self._cc_z0,
+                species.weight_mult,
+                1 if self.weighted_particles else 0,
+                1 if is_ion else 0,
+                float(see_cfg.ion_induced_yield),
+                int(see_cfg.max_emitted_per_impact),
+                1 if see_cfg.enforce_space_charge_limit else 0,
+                float(see_cfg.space_charge_limit_yield),
+                self.seed_table,
+                self.step_counter,
+                grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                self.plasma_node,
+                FIXED_POINT_SCALE,
+                self.acc_wall,
+                self.stats,
+                1 if accumulate else 0,
+                self.d_see_e,
+                dim,
+                self.see_count,
+            ],
+            device=dev,
+        )
+        wp.utils.array_scan(self.see_count[:dim], self.see_offsets[:dim], inclusive=False)
+        wp.launch(
+            cut_cell_see_spawn_kernel,
+            dim=padded_dim(dim, PARTICLE_BLOCK),
+            block_dim=PARTICLE_BLOCK,
+            inputs=[
+                self._cc_r0, self._cc_z0,
+                self.cut_cell_wall.d_r_hit, self.cut_cell_wall.d_z_hit,
+                self.cut_cell_wall.d_nr, self.cut_cell_wall.d_nz,
+                self.cut_cell_wall.d_see_r, self.cut_cell_wall.d_see_z,
+                self.cut_cell_wall.d_see_vr, self.cut_cell_wall.d_see_vt, self.cut_cell_wall.d_see_vz,
+                self.cut_cell_wall.d_see_component,
+                self.see_count, self.see_offsets, self.slots, electrons.capacity,
+                grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                self.plasma_cell,
+                self.cut_cell_wall.nudge_m, thermal_speed, 1 if is_ion else 0,
+                self.seed_table, self.step_counter,
+                electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz, electrons.alive_flags,
+                species.weight_mult, electrons.weight_mult, 1 if self.weighted_particles else 0,
+                self.stats, emitted_slot, ELECTRON_MASS_KG * config.macro_weight,
+                1 if accumulate else 0, self.d_see_energy, dim,
+            ],
+            device=dev,
+        )
+        wp.launch(
+            cut_cell_see_commit_kernel,
+            dim=1,
+            inputs=[self.see_count, self.see_offsets, self.slots, dim, electrons.capacity],
+            device=dev,
+        )
+
     def _launch_step(self, ion_step: bool, redo_ions: bool, accumulate: bool, *, moments: bool | None = None, fixed_shape: bool,
                      coulomb_step: bool = False, neutral_step: bool = False, sort_step: bool = False, redo_e: bool = True,
                      update_precond: bool = True, ecdi_step: bool = False, record_telemetry: bool = False) -> None:
@@ -3355,6 +4366,8 @@ class WarpBackend:
         self._deposit(ions, 1, self.acc_i, self.q_i, self.ion.charge_c * config.macro_weight, redo=redo_ions, dim=i_dim)
         self._mark("deposit")
 
+        e_fp32_primary = bool(self._e_fp32_active and self._super_bridge is not None and electrons.r_f32 is not None)
+
         def window_branch() -> None:
             # density accumulators from this step's deposits and (every K-th accumulated step) the electron moments at
             # the pre-push positions / velocities: independent of the field solve, so it can overlap the Poisson chain
@@ -3381,6 +4394,13 @@ class WarpBackend:
                         ],
                         device=dev,
                     )
+                elif e_fp32_primary:
+                    wp.launch(deposit_moment_f32_kernel, dim=e_dim,
+                              inputs=[electrons.r_f32, electrons.z_f32, electrons.alive_flags, self.slots, 0,
+                                      electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                                      grid.dr_m, grid.dz_m, grid.geometry.z_min_m, self.nr, self.nz,
+                                      self.d_w, self.d_vr, self.d_vt, self.d_vz, self.d_v2,
+                                      electrons.weight_mult, 1 if self.weighted_particles else 0], device=dev)
                 else:
                     wp.launch(deposit_moment_kernel, dim=e_dim,
                               inputs=[electrons.r, electrons.z, electrons.alive_flags, self.slots, 0, electrons.vr, electrons.vt, electrons.vz,
@@ -3402,6 +4422,8 @@ class WarpBackend:
                 window_branch()
                 self._mark("window")
         if self.prod_ecsim is not None:
+            if self.exact_ecsim_active and e_fp32_primary and e_dim:
+                self._sync_electron_f32_to_f64(dim=e_dim)
             if fixed_shape:
                 if self.prod_ecsim.use_mass_matrix:
                     raise PIC2DValidationError("the matrix-free mass-matrix ECsim solve cannot be step-graph-captured")
@@ -3538,7 +4560,7 @@ class WarpBackend:
             self._super_bridge.launch_fused_electron_step(
                 self,
                 fixed_shape=fixed_shape,
-                fuse_deposit=(not self.emission_enabled and not self.see_active),
+                fuse_deposit=True,
                 flush_wall_charge=False,
             )
         for slot, (species, particles, dim) in enumerate(((self.electron, electrons, e_dim), (self.ion, ions, i_dim))):
@@ -3647,11 +4669,19 @@ class WarpBackend:
         self._mark("push")
 
         if self.coulomb is not None and coulomb_step and (e_dim or i_dim):
-            # v2.4.0: Coulomb collisions of the pushed populations (as the CPU reference: before the ion MCC / anomalous / MCC
-            # stages and this step's births); velocities only, so the frozen ion charge stays valid; pairing through a per-cycle
-            # cell-sorted slot permutation (no particle is moved); seed-table column 5
-            self.coulomb.launch(electrons, ions, self.slots, self.seed_table, self.step_counter, e_dim, i_dim,
-                                dt * config.coulomb.cycle_steps, accumulate)  # type: ignore[union-attr]
+            # v2.4.0 / T3.1: Coulomb collisions of the pushed populations (operator-split after fused super-kernel
+            # when super_bridge is active; velocities only, so fused acc_e and frozen ion charge stay exact).
+            c_e_dim = e_dim
+            c_i_dim = i_dim
+            if use_super_e and not fixed_shape and mcc is not None and e_dim > 0:
+                extra_b = birth_bound(e_dim, self.ionization_probability)
+                c_e_dim = min(e_dim + extra_b, electrons.capacity)
+                c_i_dim = min(i_dim + extra_b, ions.capacity)
+            self.coulomb.launch(
+                electrons, ions, self.slots, self.seed_table, self.step_counter, c_e_dim, c_i_dim,
+                dt * config.coulomb.cycle_steps, accumulate,
+                use_fp32_electrons=e_fp32_primary,
+            )  # type: ignore[union-attr]
             self._mark("coulomb")
 
         spatial_flag = 1 if self.spatial_on else 0
@@ -3838,6 +4868,9 @@ class WarpBackend:
             )
         self._mark("spawn")
 
+        if (use_super_e or e_fp32_primary) and (self.emission_enabled or self.see_active):
+            wp.launch(copy_slot_scalar_kernel, dim=1, inputs=[self.slots, 0, self._super_tail_slot], device=dev)
+
         if self.emission_enabled:
             # v1.4: injection count and carry live on the device (fixed launch shape); v2.0: so does the rate
             r_nodes_host = self.masks.stretched_grid.r_nodes if self.stretched_active else grid.r_m
@@ -3862,47 +4895,119 @@ class WarpBackend:
             wp.launch(add_injected_slots_kernel, dim=1, inputs=[self.slots, self.inject_ctrl], device=dev)
             wp.launch(carry_kernel, dim=1, inputs=[self.inject_ctrl, self.stats, STATS_CARRY], device=dev)
         if self.sputter is not None and ion_step and i_dim:
-            # Section B2: tally ceramic channel sputtering BEFORE SEE clears see_hit_i; clear flag ourselves if ion SEE is off.
-            self.sputter.launch(
-                r=ions.r,
-                z=ions.z,
-                vr=ions.vr,
-                vt=ions.vt,
-                vz=ions.vz,
-                wall_hit=self.see_hit_i,
-                slots=self.slots,
-                slot=1,
-                dim=i_dim,
-                e_r=self.e_r,
-                e_z=self.e_z,
-                b_r=self.b_r,
-                b_z=self.b_z,
-                dr=grid.dr_m,
-                dz=grid.dz_m,
-                z_min=geometry.z_min_m,
-                nr=self.nr,
-                plasma_cell=self.plasma_cell,
-                charge=self.ion.charge_c,
-                ion_mass=self.ion.mass_kg,
-                base_weight=config.macro_weight,
-                dt=dt * config.ion_subcycle,
-                charge_state=ions.charge_state,
-                weight_mult=ions.weight_mult,
-                weighted=self.weighted_particles,
-                phi_arr=self.phi,
-                fold_map=self.tsc_fold_map,
-                ec_gather=(1 if self.ec_gather_active else 0),
-                shape_order=self.shape_order,
-                pusher_mode=self.pusher_mode_int,
-                clear_flag=(0 if self.see_ion_induced else 1),
-            )
+            # Section B2 / T3.5: tally ceramic channel sputtering BEFORE SEE clears see_hit_i; clear flag ourselves if ion SEE is off.
+            if self.cut_cell_wall is not None:
+                has_q_i = 1 if (getattr(self, "_has_ion_charge_states", False) and ions.charge_state is not None) else 0
+                q_arr_i = ions.charge_state if ions.charge_state is not None else self.dummy_i32
+                wp.launch(
+                    cut_cell_prepare_rays_kernel,
+                    dim=padded_dim(i_dim, PARTICLE_BLOCK),
+                    block_dim=PARTICLE_BLOCK,
+                    inputs=[
+                        ions.r, ions.z, ions.vr, ions.vt, ions.vz,
+                        self.see_hit_i, self.slots, 1, q_arr_i, has_q_i,
+                        self.e_r, self.e_z, self.b_r, self.b_z,
+                        self.phi, self.tsc_fold_map, (1 if self.ec_gather_active else 0),
+                        self.shape_order, self.pusher_mode_int,
+                        grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                        self.ion.charge_c, self.ion.mass_kg, dt * config.ion_subcycle,
+                        i_dim, (0 if self.see_ion_induced else 1),
+                        self._cc_r0, self._cc_z0, self._cc_r1, self._cc_z1,
+                        self._cc_vr, self._cc_vt, self._cc_vz, self._cc_ex, self._cc_ez,
+                    ],
+                    device=dev,
+                )
+                self.cut_cell_wall.launch_intersect_and_sputter(
+                    self._cc_r0, self._cc_z0, self._cc_r1, self._cc_z1,
+                    self._cc_vr, self._cc_vt, self._cc_vz,
+                    i_dim,
+                    mass_kg=self.ion.mass_kg,
+                    base_weight=config.macro_weight,
+                    weight_mult=ions.weight_mult if self.weighted_particles else None,
+                    accumulate_sputter=True,
+                )
+                wp.launch(
+                    cut_cell_sync_sputter_cols_kernel,
+                    dim=self.nz,
+                    inputs=[
+                        self.cut_cell_wall.d_bin_eroded_vol_m3,
+                        self.cut_cell_wall.d_bin_impacts,
+                        self.sputter.d_eroded_vol_col,
+                        self.sputter.d_sputter_impacts_col,
+                    ],
+                    device=dev,
+                )
+            else:
+                self.sputter.launch(
+                    r=ions.r,
+                    z=ions.z,
+                    vr=ions.vr,
+                    vt=ions.vt,
+                    vz=ions.vz,
+                    wall_hit=self.see_hit_i,
+                    slots=self.slots,
+                    slot=1,
+                    dim=i_dim,
+                    e_r=self.e_r,
+                    e_z=self.e_z,
+                    b_r=self.b_r,
+                    b_z=self.b_z,
+                    dr=grid.dr_m,
+                    dz=grid.dz_m,
+                    z_min=geometry.z_min_m,
+                    nr=self.nr,
+                    plasma_cell=self.plasma_cell,
+                    charge=self.ion.charge_c,
+                    ion_mass=self.ion.mass_kg,
+                    base_weight=config.macro_weight,
+                    dt=dt * config.ion_subcycle,
+                    charge_state=ions.charge_state,
+                    weight_mult=ions.weight_mult,
+                    weighted=self.weighted_particles,
+                    phi_arr=self.phi,
+                    fold_map=self.tsc_fold_map,
+                    ec_gather=(1 if self.ec_gather_active else 0),
+                    shape_order=self.shape_order,
+                    pusher_mode=self.pusher_mode_int,
+                    clear_flag=(0 if self.see_ion_induced else 1),
+                )
             self._mark("sputter")
         if self.see_active:
-            # v2.2.0: the wall's secondaries join last (as the CPU reference appends them after MCC and injection); the
+            # v2.2.0 / T3.5: the wall's secondaries join last (as the CPU reference appends them after MCC and injection); the
             # stage reads the pre-push arrays of the flagged dead slots (untouched by every kernel above) and this
             # step's e_r / e_z, then the emitted +n e W units join the surface charge (the accumulator was zeroed after
             # the push conversion, so this second conversion adds exactly the emission)
-            if self.fast_atomic_append:
+            if e_fp32_primary and e_dim > 0:
+                if use_super_e and self._super_bridge is not None:
+                    wq_cap = int(self._super_bridge.buffers.wall_queue_capacity)
+                    wp.launch(
+                        sync_wall_queue_f32_to_f64_kernel,
+                        dim=wq_cap,
+                        inputs=[
+                            self._super_bridge.buffers.wall_queue_count,
+                            wq_cap,
+                            self._super_bridge.buffers.wall_queue_pid,
+                            electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                            electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                        ],
+                        device=dev,
+                    )
+                else:
+                    wp.launch(
+                        sync_flagged_f32_to_f64_kernel,
+                        dim=e_dim,
+                        inputs=[
+                            self.see_hit_e, self.slots, 0,
+                            electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                            electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                        ],
+                        device=dev,
+                    )
+            if self.cut_cell_wall is not None:
+                self._launch_cut_cell_see_stage(electrons, 0, e_dim, is_ion=False, accumulate=accumulate, species_dt=dt)
+                if self.see_ion_induced and ion_step and i_dim:
+                    self._launch_cut_cell_see_stage(ions, 1, i_dim, is_ion=True, accumulate=accumulate, species_dt=dt * config.ion_subcycle)
+            elif self.fast_atomic_append:
                 from .warp_fast_append import launch_see_atomic_append
 
                 launch_see_atomic_append(self, electrons, 0, e_dim, is_ion=False, accumulate=accumulate, species_dt=dt)
@@ -3917,6 +5022,35 @@ class WarpBackend:
             wp.launch(wall_int_to_charge_kernel, dim=self.node_count,
                       inputs=[self.acc_wall, ELEMENTARY_CHARGE_C * config.macro_weight / FIXED_POINT_SCALE, self.surface], device=dev)
             self._mark("see")
+        if (use_super_e or e_fp32_primary) and (self.emission_enabled or self.see_active):
+            tail_bound_s = electrons.capacity if fixed_shape else (
+                (self.max_inject_per_step if self.emission_enabled else 0)
+                + (see_birth_bound(e_dim) if self.see_active else 0)
+            )
+            tail_dim_s = min(max(tail_bound_s, 1), max(electrons.capacity, 1))
+            if e_fp32_primary:
+                wp.launch(
+                    sync_tail_f64_to_f32_kernel,
+                    dim=tail_dim_s,
+                    inputs=[
+                        electrons.r, electrons.z, electrons.vr, electrons.vt, electrons.vz,
+                        electrons.r_f32, electrons.z_f32, electrons.vr_f32, electrons.vt_f32, electrons.vz_f32,
+                        self._super_tail_slot, self.slots, 0,
+                    ],
+                    device=dev,
+                )
+            if use_super_e:
+                wp.launch(
+                    deposit_tail_super_f64_kernel,
+                    dim=tail_dim_s,
+                    inputs=[
+                        electrons.r, electrons.z, electrons.alive_flags,
+                        self._super_tail_slot, self.slots, 0,
+                        grid.dr_m, grid.dz_m, geometry.z_min_m, self.nr, self.nz,
+                        FIXED_POINT_SCALE, self.tsc_fold_map, self.shape_order, self.acc_e,
+                    ],
+                    device=dev,
+                )
         if use_fp32_push and (self.mcc is not None or self.multispecies is not None or self.emission_enabled or self.see_active):
             from .warp_prod_fp32 import deposit_tail_f64_kernel
 
@@ -3971,7 +5105,11 @@ class WarpBackend:
 
             # Sort over full allocated capacity so particles appended during this step's
             # spawn / injection / SEE beyond the pre-step bound are always included.
+            if e_fp32_primary:
+                self._sync_electron_f32_to_f64(dim=electrons.capacity)
             launch_sort_species_by_cell(self, electrons, 0, electrons.capacity)
+            if e_fp32_primary:
+                self._sync_electron_f64_to_f32(count=electrons.capacity)
             launch_sort_species_by_cell(self, ions, 1, ions.capacity)
             self._mark("sort")
         wp.launch(tick_kernel, dim=1, inputs=[self.step_counter], device=dev)
@@ -4228,6 +5366,8 @@ class WarpBackend:
             self.steps_since_sync = 0
             self.injected_since_sync = 0
             self._reserve_capacity()
+            if self._e_fp32_active:
+                self._sync_electron_f64_to_f32(count=self.species["e"].alive)
             self._begin_interval()
             omega_scale = sqrt(ELEMENTARY_CHARGE_C**2 / (EPSILON_0_F_PER_M * ELECTRON_MASS_KG)) * config.dt_s
             self.last_tally = StepTally(self.last_iterations, sqrt(peak_density) * omega_scale, sqrt(max_speed2), electrons.alive, ions.alive, sqrt(peak_density_raw) * omega_scale)

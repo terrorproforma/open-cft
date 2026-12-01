@@ -281,6 +281,23 @@ __device__ __forceinline__ double kinetic_energy_f64(double vx, double vy, doubl
     return gm1 * mass_weight * SUPER_C2;
 }
 
+__device__ __forceinline__ float kinetic_energy_f32(float vx, float vy, float vz, float mass_weight_c2) {
+    float speed2 = vx * vx + vy * vy + vz * vz;
+    float b2 = fminf(speed2 * SUPER_INV_C2_F, 0.9999999f);
+    float gm1 = b2 / (1.0f + sqrtf(1.0f - b2));
+    return gm1 * mass_weight_c2;
+}
+
+template <typename T>
+struct is_f32_soa {
+    static const bool value = false;
+};
+
+template <>
+struct is_f32_soa<float> {
+    static const bool value = true;
+};
+
 __device__ __forceinline__ void boris_push_f64(
     double vx0, double vy0, double vz0,
     double ex, double ez,
@@ -537,11 +554,41 @@ __device__ __forceinline__ void tsc_1d_f64(
     k_out = k;
 }
 
-// Core per-particle fused step operating in registers (FP64 state; optional FP32 push ALU).
-// Templated on SHAPE_ORDER (1 = CIC bilinear, 2 = TSC 3x3 quadratic B-spline) so CIC has zero
-// register/branch overhead and TSC runs fully unrolled in registers.
-// Returns true iff particle survived (code == 0), populating (r_new, z_new, vr_new, vt_new, vz_new)
-// and cell/bilinear weights for immediate fused deposition.
+__device__ __forceinline__ void tsc_1d_f32(
+    float u_raw,
+    int n_cells,
+    int reflect_low,
+    int& idx0, int& idx1, int& idx2,
+    float& w0, float& w1, float& w2,
+    float& d_out,
+    int& k_out
+) {
+    float u = clamp_f(u_raw, 0.0f, static_cast<float>(n_cells));
+    int k = clamp_i(static_cast<int>(floorf(u + 0.5f)), 0, n_cells);
+    float d = u - static_cast<float>(k);
+    float hm = 0.5f - d;
+    float hp = 0.5f + d;
+    w0 = 0.5f * (hm * hm);
+    w2 = 0.5f * (hp * hp);
+    w1 = 1.0f - w0 - w2;
+    int im1 = k - 1;
+    if (im1 < 0) {
+        im1 = (reflect_low != 0) ? 1 : 0;
+    }
+    int ip1 = k + 1;
+    if (ip1 > n_cells) {
+        ip1 = n_cells;
+    }
+    idx0 = im1;
+    idx1 = k;
+    idx2 = ip1;
+    d_out = d;
+    k_out = k;
+}
+
+// Core per-particle fused step operating in registers (FP64 state or native FP32 compute).
+// Templated on SHAPE_ORDER (1 = CIC bilinear, 2 = TSC 3x3 quadratic B-spline) and FP32_FAST
+// so CIC has zero register/branch overhead and FP32 SoA executes gather+push+advance in native FP32.
 struct ParticleStepStats {
     double work;
     double speed2;
@@ -559,7 +606,7 @@ struct ParticleStepStats {
     double survived;
 };
 
-template <int SHAPE_ORDER>
+template <int SHAPE_ORDER, bool FP32_FAST = false>
 __device__ __forceinline__ bool super_step_single_electron(
     int p,
     const SuperParticleParams& params,
@@ -1168,6 +1215,1349 @@ __device__ __forceinline__ void flush_warp_stats(const ParticleStepStats& st, do
 }
 
 // ---------------------------------------------------------------------------
+// Native FP32-compute per-particle step & exact-sum int64 deposit (T3.1)
+// Keeps fields (phi, E, B) in FP64 and accumulators in exact int64 while
+// running the hot gather + Boris/ECsim push + advance + TSC/CIC weights in
+// native FP32 registers (massive speedup on consumer/Blackwell GPUs).
+// ---------------------------------------------------------------------------
+struct ParticleStepStatsF32 {
+    float work;
+    float speed2;
+    float dpz_push;
+    float dpz_coll;
+    float bohm_hit;
+    float mcc_cand;
+    float mcc_el;
+    float mcc_exc;
+    float mcc_ion;
+    float mcc_null;
+    float mcc_inel_j;
+    float birth_ovf;
+    float wall_ovf;
+    float survived;
+};
+
+__device__ __forceinline__ void flush_warp_stats_f32(const ParticleStepStatsF32& s, double* __restrict__ stats) {
+    ParticleStepStats d;
+    d.work = static_cast<double>(s.work);
+    d.speed2 = static_cast<double>(s.speed2);
+    d.dpz_push = static_cast<double>(s.dpz_push);
+    d.dpz_coll = static_cast<double>(s.dpz_coll);
+    d.bohm_hit = static_cast<double>(s.bohm_hit);
+    d.mcc_cand = static_cast<double>(s.mcc_cand);
+    d.mcc_el = static_cast<double>(s.mcc_el);
+    d.mcc_exc = static_cast<double>(s.mcc_exc);
+    d.mcc_ion = static_cast<double>(s.mcc_ion);
+    d.mcc_null = static_cast<double>(s.mcc_null);
+    d.mcc_inel_j = static_cast<double>(s.mcc_inel_j);
+    d.birth_ovf = static_cast<double>(s.birth_ovf);
+    d.wall_ovf = static_cast<double>(s.wall_ovf);
+    d.survived = static_cast<double>(s.survived);
+    flush_warp_stats(d, stats);
+}
+
+template <int SHAPE_ORDER>
+__device__ __forceinline__ bool super_step_single_electron_f32(
+    int p,
+    const SuperParticleParams& params,
+    uint32_t step_u32,
+    float rp, float zp,
+    float vx0, float vy0, float vz0,
+    float w_p,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    float& r_new, float& z_new,
+    float& vr_new, float& vt_new, float& vz_new,
+    float& bx_new, float& bz_new,
+    int& dep_base,
+    float& dep_w00, float& dep_w10, float& dep_w01, float& dep_w11,
+    ParticleStepStatsF32& st
+) {
+    const int nr = params.nr;
+    const int nz = params.nz;
+    const int stride = nz + 1;
+    const float inv_dr_f = static_cast<float>(params.inv_dr);
+    const float inv_dz_f = static_cast<float>(params.inv_dz);
+    const float z_min_f = static_cast<float>(params.z_min);
+    const float z_max_f = static_cast<float>(params.z_max);
+    const float dt_f = static_cast<float>(params.dt);
+
+    // (a) Native FP32 E & B gather from FP64 fields (local phi diffs computed before cast!)
+    float fr = rp * inv_dr_f;
+    float fz = (zp - z_min_f) * inv_dz_f;
+    int i = clamp_i(static_cast<int>(floorf(fr)), 0, nr - 1);
+    int j = clamp_i(static_cast<int>(floorf(fz)), 0, nz - 1);
+    float s = fr - static_cast<float>(i);
+    float t = fz - static_cast<float>(j);
+    float om_s = 1.0f - s;
+    float om_t = 1.0f - t;
+    float w00 = om_s * om_t;
+    float w10 = s * om_t;
+    float w01 = om_s * t;
+    float w11 = s * t;
+    int n00 = i * stride + j;
+    int n10 = n00 + stride;
+    int n01 = n00 + 1;
+    int n11 = n10 + 1;
+
+    float ex, ez;
+    if (SHAPE_ORDER == 2) {
+        int ir0, ir1, ir2, jz0, jz1, jz2, kr_g, kz_g;
+        float wr0, wr1, wr2, wz0, wz1, wz2, dr_off, dz_off;
+        tsc_1d_f32(fr, nr, 1, ir0, ir1, ir2, wr0, wr1, wr2, dr_off, kr_g);
+        tsc_1d_f32(fz, nz, 0, jz0, jz1, jz2, wz0, wz1, wz2, dz_off, kz_g);
+
+        int r0 = ir0 * stride;
+        int r1 = ir1 * stride;
+        int r2 = ir2 * stride;
+
+        int m00 = fold_node(tsc_fold_map, r0 + jz0);
+        int m10 = fold_node(tsc_fold_map, r1 + jz0);
+        int m20 = fold_node(tsc_fold_map, r2 + jz0);
+        int m01 = fold_node(tsc_fold_map, r0 + jz1);
+        int m11 = fold_node(tsc_fold_map, r1 + jz1);
+        int m21 = fold_node(tsc_fold_map, r2 + jz1);
+        int m02 = fold_node(tsc_fold_map, r0 + jz2);
+        int m12 = fold_node(tsc_fold_map, r1 + jz2);
+        int m22 = fold_node(tsc_fold_map, r2 + jz2);
+
+        if (phi != nullptr) {
+            float dwr0 = -(0.5f - dr_off) * inv_dr_f;
+            float dwr2 = (0.5f + dr_off) * inv_dr_f;
+            float dwz0 = -(0.5f - dz_off) * inv_dz_f;
+            float dwz2 = (0.5f + dz_off) * inv_dz_f;
+
+            double tp00 = phi[m00];
+            double tp10 = phi[m10];
+            double tp20 = phi[m20];
+            double tp01 = phi[m01];
+            double tp11 = phi[m11];
+            double tp21 = phi[m21];
+            double tp02 = phi[m02];
+            double tp12 = phi[m12];
+            double tp22 = phi[m22];
+
+            float grad_r =
+                wz0 * (dwr0 * static_cast<float>(tp00 - tp10) + dwr2 * static_cast<float>(tp20 - tp10))
+                + wz1 * (dwr0 * static_cast<float>(tp01 - tp11) + dwr2 * static_cast<float>(tp21 - tp11))
+                + wz2 * (dwr0 * static_cast<float>(tp02 - tp12) + dwr2 * static_cast<float>(tp22 - tp12));
+            if (rp <= 0.0f) {
+                grad_r = 0.0f;
+            }
+            float dq0 = wr0 * static_cast<float>(tp00 - tp01) + wr1 * static_cast<float>(tp10 - tp11) + wr2 * static_cast<float>(tp20 - tp21);
+            float dq2 = wr0 * static_cast<float>(tp02 - tp01) + wr1 * static_cast<float>(tp12 - tp11) + wr2 * static_cast<float>(tp22 - tp21);
+            float grad_z = dwz0 * dq0 + dwz2 * dq2;
+            ex = -grad_r;
+            ez = -grad_z;
+        } else {
+            ex = wz0 * (wr0 * static_cast<float>(e_r[m00]) + wr1 * static_cast<float>(e_r[m10]) + wr2 * static_cast<float>(e_r[m20]))
+               + wz1 * (wr0 * static_cast<float>(e_r[m01]) + wr1 * static_cast<float>(e_r[m11]) + wr2 * static_cast<float>(e_r[m21]))
+               + wz2 * (wr0 * static_cast<float>(e_r[m02]) + wr1 * static_cast<float>(e_r[m12]) + wr2 * static_cast<float>(e_r[m22]));
+            ez = wz0 * (wr0 * static_cast<float>(e_z[m00]) + wr1 * static_cast<float>(e_z[m10]) + wr2 * static_cast<float>(e_z[m20]))
+               + wz1 * (wr0 * static_cast<float>(e_z[m01]) + wr1 * static_cast<float>(e_z[m11]) + wr2 * static_cast<float>(e_z[m21]))
+               + wz2 * (wr0 * static_cast<float>(e_z[m02]) + wr1 * static_cast<float>(e_z[m12]) + wr2 * static_cast<float>(e_z[m22]));
+        }
+    } else if (params.ec_gather != 0 && phi != nullptr) {
+        double p00 = phi[n00];
+        double p10 = phi[n10];
+        double p01 = phi[n01];
+        double p11 = phi[n11];
+        ex = -(om_t * static_cast<float>(p10 - p00) + t * static_cast<float>(p11 - p01)) * inv_dr_f;
+        ez = -(om_s * static_cast<float>(p01 - p00) + s * static_cast<float>(p11 - p10)) * inv_dz_f;
+    } else {
+        ex = w00 * static_cast<float>(e_r[n00]) + w10 * static_cast<float>(e_r[n10])
+           + w01 * static_cast<float>(e_r[n01]) + w11 * static_cast<float>(e_r[n11]);
+        ez = w00 * static_cast<float>(e_z[n00]) + w10 * static_cast<float>(e_z[n10])
+           + w01 * static_cast<float>(e_z[n01]) + w11 * static_cast<float>(e_z[n11]);
+    }
+    float bx = w00 * static_cast<float>(b_r[n00]) + w10 * static_cast<float>(b_r[n10])
+             + w01 * static_cast<float>(b_r[n01]) + w11 * static_cast<float>(b_r[n11]);
+    float bz = w00 * static_cast<float>(b_z[n00]) + w10 * static_cast<float>(b_z[n10])
+             + w01 * static_cast<float>(b_z[n01]) + w11 * static_cast<float>(b_z[n11]);
+
+    float mass_weight_f = static_cast<float>(params.mass_weight) * w_p;
+    float mass_weight_c2_f = static_cast<float>(params.mass_weight * SUPER_C2) * w_p;
+    float k_before = kinetic_energy_f32(vx0, vy0, vz0, mass_weight_c2_f);
+
+    // (b) Native FP32 Boris / ECsim push + cylindrical coordinate rotation
+    float vx_n, vy_n, vz_n;
+    float vpos_r, vpos_t, vpos_z;
+    float hk_f = static_cast<float>(0.5 * params.q_over_m * params.dt);
+
+    if (params.ec_gather == 2) {
+        float br_b = hk_f * bx;
+        float bz_b = hk_f * bz;
+        float inv_d = 1.0f / (1.0f + br_b * br_b + bz_b * bz_b);
+        float ux = vx0 + hk_f * ex;
+        float uy = vy0;
+        float uz = vz0 + hk_f * ez;
+        float vbar_r = ((1.0f + br_b * br_b) * ux + bz_b * uy + (br_b * bz_b) * uz) * inv_d;
+        float vbar_t = (-bz_b * ux + uy + br_b * uz) * inv_d;
+        float vbar_z = ((br_b * bz_b) * ux - br_b * uy + (1.0f + bz_b * bz_b) * uz) * inv_d;
+        vx_n = 2.0f * vbar_r - vx0;
+        vy_n = 2.0f * vbar_t - vy0;
+        vz_n = 2.0f * vbar_z - vz0;
+        vpos_r = vbar_r;
+        vpos_t = vbar_t;
+        vpos_z = vbar_z;
+    } else {
+        boris_push_f32(
+            vx0, vy0, vz0, ex, ez, bx, bz,
+            hk_f, params.relativistic,
+            vx_n, vy_n, vz_n
+        );
+        vpos_r = vx_n;
+        vpos_t = vy_n;
+        vpos_z = vz_n;
+    }
+
+    float x_new = rp + vpos_r * dt_f;
+    float y_new = vpos_t * dt_f;
+    r_new = sqrtf(x_new * x_new + y_new * y_new);
+    float cos_a = 1.0f;
+    float sin_a = 0.0f;
+    if (r_new > 0.0f) {
+        float inv_rn = 1.0f / r_new;
+        cos_a = x_new * inv_rn;
+        sin_a = y_new * inv_rn;
+    } else if (vx_n < 0.0f) {
+        vx_n = -vx_n;
+    }
+    vr_new = vx_n * cos_a + vy_n * sin_a;
+    vt_new = -vx_n * sin_a + vy_n * cos_a;
+    vz_new = vz_n;
+    z_new = zp + vpos_z * dt_f;
+
+    float k_after = kinetic_energy_f32(vr_new, vt_new, vz_new, mass_weight_c2_f);
+    st.work = k_after - k_before;
+    st.dpz_push = mass_weight_f * (vz_new - vz0);
+
+    // (c) Boundary classification
+    int code = 0;
+    float fr_n = r_new * inv_dr_f;
+    float fz_n = (z_new - z_min_f) * inv_dz_f;
+    if (z_new < z_min_f) {
+        code = 1;
+    } else if (z_new >= z_max_f) {
+        code = 2;
+    } else if (params.has_plume != 0 && z_new >= static_cast<float>(params.z_exit) && r_new >= static_cast<float>(params.r_outer)) {
+        code = 2;
+    } else {
+        int fi = static_cast<int>(floorf(fr_n));
+        int jj = clamp_i(static_cast<int>(floorf(fz_n)), 0, nz - 1);
+        int inside = 0;
+        if (fi >= 0 && fi < nr) {
+            if (params.plasma_cell_ptr != nullptr) {
+                if (params.plasma_cell_ptr[fi * nz + jj] != 0) {
+                    inside = 1;
+                }
+            } else if (r_new < static_cast<float>(params.r_max)) {
+                inside = 1;
+            }
+        }
+        if (inside == 0) {
+            code = (fi > nr) ? 4 : 3;
+        }
+    }
+
+    if (code != 0) {
+        st.speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new;
+        if (stats != nullptr) {
+            if (code == 4) {
+                atomicAdd(&stats[SUPER_STAT_INVALID], 1.0);
+            } else {
+                atomicAdd(&stats[SUPER_STAT_ANODE_COUNT + (code - 1)], 1.0);
+                atomicAdd(&stats[SUPER_STAT_ANODE_ENERGY + (code - 1)], static_cast<double>(k_after));
+            }
+        }
+        if (code == 3) {
+            double gr = clamp_d(static_cast<double>(r_new) * params.inv_dr, 0.0, static_cast<double>(nr) - 1.0e-12);
+            double gz = clamp_d((static_cast<double>(z_new) - params.z_min) * params.inv_dz, 0.0, static_cast<double>(nz) - 1.0e-12);
+            int ii = clamp_i(static_cast<int>(floor(gr)), 0, nr - 1);
+            int jw = clamp_i(static_cast<int>(floor(gz)), 0, nz - 1);
+            double ss = gr - static_cast<double>(ii);
+            double tt = gz - static_cast<double>(jw);
+            int m00 = ii * stride + jw;
+            int m10 = m00 + stride;
+            int m01 = m00 + 1;
+            int m11 = m10 + 1;
+            double a00 = (params.plasma_node_ptr == nullptr || params.plasma_node_ptr[m00] != 0) ? (1.0 - ss) * (1.0 - tt) : 0.0;
+            double a10 = (params.plasma_node_ptr == nullptr || params.plasma_node_ptr[m10] != 0) ? ss * (1.0 - tt) : 0.0;
+            double a01 = (params.plasma_node_ptr == nullptr || params.plasma_node_ptr[m01] != 0) ? (1.0 - ss) * tt : 0.0;
+            double a11 = (params.plasma_node_ptr == nullptr || params.plasma_node_ptr[m11] != 0) ? ss * tt : 0.0;
+            double total = (a00 + a10) + (a01 + a11);
+            if (total <= 0.0) {
+                if (stats != nullptr) {
+                    atomicAdd(&stats[SUPER_STAT_INVALID], 1.0);
+                }
+            } else {
+                if (wall_hit_flags != nullptr) {
+                    wall_hit_flags[p] = 1;
+                }
+                if (wall_acc != nullptr) {
+                    double wp_wall = static_cast<double>(w_p) * params.fixed_point_scale;
+                    int64_t qsign = params.charge_sign;
+                    atomic_add_i64(&wall_acc[m00], rint_i64((a00 / total) * wp_wall) * qsign);
+                    atomic_add_i64(&wall_acc[m10], rint_i64((a10 / total) * wp_wall) * qsign);
+                    atomic_add_i64(&wall_acc[m01], rint_i64((a01 / total) * wp_wall) * qsign);
+                    atomic_add_i64(&wall_acc[m11], rint_i64((a11 / total) * wp_wall) * qsign);
+                }
+                if (wall_queue_count != nullptr) {
+                    int widx = atomicAdd(wall_queue_count, 1);
+                    if (widx < params.wall_queue_capacity) {
+                        if (wall_queue_pid != nullptr) wall_queue_pid[widx] = p;
+                        if (wall_queue_r != nullptr) wall_queue_r[widx] = static_cast<double>(r_new);
+                        if (wall_queue_z != nullptr) wall_queue_z[widx] = static_cast<double>(z_new);
+                        if (wall_queue_vr != nullptr) wall_queue_vr[widx] = static_cast<double>(vr_new);
+                        if (wall_queue_vt != nullptr) wall_queue_vt[widx] = static_cast<double>(vt_new);
+                        if (wall_queue_vz != nullptr) wall_queue_vz[widx] = static_cast<double>(vz_new);
+                    } else {
+                        if (wall_queue_overflow != nullptr) {
+                            atomicAdd(wall_queue_overflow, 1);
+                        }
+                        st.wall_ovf = 1.0f;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Post-push cell & bilinear weights in native FP32
+    int in_c = clamp_i(static_cast<int>(floorf(fr_n)), 0, nr - 1);
+    int jn_c = clamp_i(static_cast<int>(floorf(fz_n)), 0, nz - 1);
+    float sn = fr_n - static_cast<float>(in_c);
+    float tn = fz_n - static_cast<float>(jn_c);
+    float om_sn = 1.0f - sn;
+    float om_tn = 1.0f - tn;
+    dep_w00 = om_sn * om_tn;
+    dep_w10 = sn * om_tn;
+    dep_w01 = om_sn * tn;
+    dep_w11 = sn * tn;
+    dep_base = in_c * stride + jn_c;
+
+    bx_new = bx;
+    bz_new = bz;
+    if (params.bohm_enabled != 0 || params.deposit_ecsim_sigma != 0) {
+        int bn10 = dep_base + stride;
+        bx_new = dep_w00 * static_cast<float>(b_r[dep_base]) + dep_w10 * static_cast<float>(b_r[bn10])
+               + dep_w01 * static_cast<float>(b_r[dep_base + 1]) + dep_w11 * static_cast<float>(b_r[bn10 + 1]);
+        bz_new = dep_w00 * static_cast<float>(b_z[dep_base]) + dep_w10 * static_cast<float>(b_z[bn10])
+               + dep_w01 * static_cast<float>(b_z[dep_base + 1]) + dep_w11 * static_cast<float>(b_z[bn10 + 1]);
+    }
+
+    const uint32_t key0 = static_cast<uint32_t>(params.rng_seed);
+    const uint32_t key1 = step_u32;
+    const uint32_t pid_u = static_cast<uint32_t>(p);
+
+    // (d) In-register anomalous cross-field Bohm / local 2D ECDI scattering
+    if (params.bohm_enabled != 0) {
+        float alpha_loc = static_cast<float>(params.alpha_scalar);
+        if (params.use_local_alpha != 0 && params.alpha_2d_ptr != nullptr) {
+            int bn10 = dep_base + stride;
+            alpha_loc = dep_w00 * static_cast<float>(params.alpha_2d_ptr[dep_base])
+                      + dep_w10 * static_cast<float>(params.alpha_2d_ptr[bn10])
+                      + dep_w01 * static_cast<float>(params.alpha_2d_ptr[dep_base + 1])
+                      + dep_w11 * static_cast<float>(params.alpha_2d_ptr[bn10 + 1]);
+        }
+        float b_mag = sqrtf(bx_new * bx_new + bz_new * bz_new);
+        float rate_dt = alpha_loc * static_cast<float>(params.dt_e_over_m) * b_mag;
+        if (rate_dt > 0.0f) {
+            float prob = -expm1f(-rate_dt);
+            Philox4 r_bohm = philox4x32_10(pid_u, 1u, 0u, 0u, key0, key1);
+            float u0 = static_cast<float>(u32_to_unit_f64(r_bohm.v[0]));
+            if (u0 < prob) {
+                double u1 = u32_to_unit_f64(r_bohm.v[1]);
+                double vz_pre = static_cast<double>(vz_new);
+                double out_r, out_t, out_z;
+                if (params.bohm_mode == 0) {
+                    double speed = sqrt(
+                        static_cast<double>(vr_new) * static_cast<double>(vr_new)
+                        + static_cast<double>(vt_new) * static_cast<double>(vt_new)
+                        + static_cast<double>(vz_new) * static_cast<double>(vz_new)
+                    );
+                    double u2 = u32_to_unit_f64(r_bohm.v[2]);
+                    isotropic_scatter_f64(speed, u1, u2, out_r, out_t, out_z);
+                } else {
+                    rotate_about_field_f64(
+                        static_cast<double>(vr_new), static_cast<double>(vt_new), static_cast<double>(vz_new),
+                        static_cast<double>(bx_new), static_cast<double>(bz_new), SUPER_TWO_PI * u1,
+                        out_r, out_t, out_z
+                    );
+                }
+                vr_new = static_cast<float>(out_r);
+                vt_new = static_cast<float>(out_t);
+                vz_new = static_cast<float>(out_z);
+                st.bohm_hit = 1.0f;
+                st.dpz_coll += mass_weight_f * static_cast<float>(static_cast<double>(vz_new) - vz_pre);
+            }
+        }
+    }
+
+    // (e) In-register MCC null-collision check
+    if (params.mcc_enabled != 0 && params.mcc_prob > 0.0 && params.nu_max > 0.0) {
+        Philox4 r_mcc0 = philox4x32_10(pid_u, 2u, 0u, 0u, key0, key1);
+        double u0 = u32_to_unit_f64(r_mcc0.v[0]);
+        if (u0 < params.mcc_prob) {
+            st.mcc_cand = 1.0f;
+            double vr_d = static_cast<double>(vr_new);
+            double vt_d = static_cast<double>(vt_new);
+            double vz_d = static_cast<double>(vz_new);
+            double speed2_c = vr_d * vr_d + vt_d * vt_d + vz_d * vz_d;
+            double speed = sqrt(speed2_c);
+            double energy_ev = 0.5 * params.mass * speed2_c / SUPER_EV_J;
+
+            double n_n = params.n_neutral_scalar;
+            if (params.n_neutral_ptr != nullptr) {
+                if (params.neutral_layout == 1) {
+                    n_n = params.n_neutral_ptr[in_c * nz + jn_c];
+                } else if (params.neutral_layout == 2) {
+                    int bn10 = dep_base + stride;
+                    n_n = static_cast<double>(dep_w00) * params.n_neutral_ptr[dep_base]
+                        + static_cast<double>(dep_w10) * params.n_neutral_ptr[bn10]
+                        + static_cast<double>(dep_w01) * params.n_neutral_ptr[dep_base + 1]
+                        + static_cast<double>(dep_w11) * params.n_neutral_ptr[bn10 + 1];
+                }
+            }
+            if (params.neutral_scale_ptr != nullptr) {
+                n_n *= params.neutral_scale_ptr[0];
+            }
+
+            const int n_bins = params.n_energy_bins;
+            const int n_exc = params.n_exc > 0 ? params.n_exc : 1;
+            double nu_el = n_n * sigma_lookup_f64(
+                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 0
+            ) * speed;
+
+            double nu_exc = 0.0;
+            for (int k = 0; k < n_exc; ++k) {
+                double thr_k = (params.exc_thresholds_ptr != nullptr)
+                    ? params.exc_thresholds_ptr[k]
+                    : params.threshold_exc;
+                if (energy_ev >= thr_k) {
+                    nu_exc += n_n * sigma_lookup_f64(
+                        params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
+                    ) * speed;
+                }
+            }
+
+            double nu_ion = 0.0;
+            if (energy_ev >= params.threshold_ion) {
+                nu_ion = n_n * sigma_lookup_f64(
+                    params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + n_exc
+                ) * speed;
+            }
+
+            double selector = u32_to_unit_f64(r_mcc0.v[1]) * params.nu_max;
+            double u2 = u32_to_unit_f64(r_mcc0.v[2]);
+            double u3 = u32_to_unit_f64(r_mcc0.v[3]);
+            double c1 = nu_el;
+            double c2 = c1 + nu_exc;
+            double c3 = c2 + nu_ion;
+            double vz_pre = vz_d;
+            double mass_weight_d = params.mass_weight * static_cast<double>(w_p);
+
+            if (selector < c1) {
+                double or_, ot_, oz_;
+                isotropic_scatter_f64(speed, u2, u3, or_, ot_, oz_);
+                vr_new = static_cast<float>(or_);
+                vt_new = static_cast<float>(ot_);
+                vz_new = static_cast<float>(oz_);
+                st.mcc_el = 1.0f;
+                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
+            } else if (selector < c2) {
+                int level = 0;
+                if (n_exc > 1) {
+                    double acc = c1;
+                    int chosen = -1;
+                    int last_active = 0;
+                    for (int k = 0; k < n_exc; ++k) {
+                        double thr_k = (params.exc_thresholds_ptr != nullptr)
+                            ? params.exc_thresholds_ptr[k]
+                            : params.threshold_exc;
+                        double nuk = 0.0;
+                        if (energy_ev >= thr_k) {
+                            nuk = n_n * sigma_lookup_f64(
+                                params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
+                            ) * speed;
+                        }
+                        if (nuk > 0.0) {
+                            last_active = k;
+                        }
+                        acc += nuk;
+                        if (chosen < 0 && selector < acc) {
+                            chosen = k;
+                        }
+                    }
+                    level = (chosen < 0) ? last_active : chosen;
+                }
+                if (stats != nullptr && level >= 0 && level < SUPER_MAX_EXC_LEVELS) {
+                    atomicAdd(&stats[SUPER_STAT_EXC_LEVELS + level], 1.0);
+                }
+                double thr_ev = (params.exc_thresholds_ptr != nullptr)
+                    ? params.exc_thresholds_ptr[level]
+                    : params.threshold_exc;
+                double e_after = fmax(energy_ev - thr_ev, 0.0);
+                double new_speed = sqrt(2.0 * e_after * SUPER_EV_J / params.mass);
+                double or_, ot_, oz_;
+                isotropic_scatter_f64(new_speed, u2, u3, or_, ot_, oz_);
+                vr_new = static_cast<float>(or_);
+                vt_new = static_cast<float>(ot_);
+                vz_new = static_cast<float>(oz_);
+                st.mcc_exc = 1.0f;
+                st.mcc_inel_j = static_cast<float>(thr_ev * SUPER_EV_J * static_cast<double>(w_p));
+                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
+            } else if (selector < c3) {
+                Philox4 r_ion1 = philox4x32_10(pid_u, 3u, 0u, 0u, key0, key1);
+                Philox4 r_ion2 = philox4x32_10(pid_u, 4u, 0u, 0u, key0, key1);
+                double avail = fmax(energy_ev - params.threshold_ion, 0.0);
+                double u4 = u32_to_unit_f64(r_ion1.v[0]);
+                double b_ev = params.vahedi_b_ev;
+                double e_sec = clamp_d(b_ev * tan(u4 * atan(avail / (2.0 * b_ev))), 0.0, avail);
+                double e_pri = avail - e_sec;
+
+                double pri_speed = sqrt(2.0 * e_pri * SUPER_EV_J / params.mass);
+                double or_, ot_, oz_;
+                isotropic_scatter_f64(pri_speed, u2, u3, or_, ot_, oz_);
+                vr_new = static_cast<float>(or_);
+                vt_new = static_cast<float>(ot_);
+                vz_new = static_cast<float>(oz_);
+
+                double sec_speed = sqrt(2.0 * e_sec * SUPER_EV_J / params.mass);
+                double u5 = u32_to_unit_f64(r_ion1.v[1]);
+                double u6 = u32_to_unit_f64(r_ion1.v[2]);
+                double svr, svt, svz;
+                isotropic_scatter_f64(sec_speed, u5, u6, svr, svt, svz);
+
+                double u7 = fmax(u32_to_unit_f64(r_ion2.v[0]), 1.0e-30);
+                double u8 = u32_to_unit_f64(r_ion2.v[1]);
+                double u9 = fmax(u32_to_unit_f64(r_ion2.v[2]), 1.0e-30);
+                double u10 = u32_to_unit_f64(r_ion2.v[3]);
+                double rad1 = sqrt(-2.0 * log(u7));
+                double rad2 = sqrt(-2.0 * log(u9));
+                double s8, c8;
+                sincos(SUPER_TWO_PI * u8, &s8, &c8);
+                double ivr = params.ion_thermal * rad1 * c8;
+                double ivt = params.ion_thermal * rad1 * s8;
+                double ivz = params.ion_thermal * rad2 * cos(SUPER_TWO_PI * u10);
+
+                if (birth_count != nullptr) {
+                    int bidx = atomicAdd(birth_count, 1);
+                    if (bidx < params.birth_capacity) {
+                        if (birth_r != nullptr) birth_r[bidx] = static_cast<double>(r_new);
+                        if (birth_z != nullptr) birth_z[bidx] = static_cast<double>(z_new);
+                        if (birth_e_vr != nullptr) birth_e_vr[bidx] = svr;
+                        if (birth_e_vt != nullptr) birth_e_vt[bidx] = svt;
+                        if (birth_e_vz != nullptr) birth_e_vz[bidx] = svz;
+                        if (birth_i_vr != nullptr) birth_i_vr[bidx] = ivr;
+                        if (birth_i_vt != nullptr) birth_i_vt[bidx] = ivt;
+                        if (birth_i_vz != nullptr) birth_i_vz[bidx] = ivz;
+                        if (birth_weight != nullptr) birth_weight[bidx] = static_cast<double>(w_p);
+                    } else {
+                        if (birth_overflow != nullptr) {
+                            atomicAdd(birth_overflow, 1);
+                        }
+                        st.birth_ovf = 1.0f;
+                    }
+                }
+                st.mcc_ion = 1.0f;
+                st.mcc_inel_j = static_cast<float>(params.threshold_ion * SUPER_EV_J * static_cast<double>(w_p));
+                st.dpz_coll += static_cast<float>(mass_weight_d * (oz_ - vz_pre));
+            } else {
+                st.mcc_null = 1.0f;
+            }
+        }
+    }
+
+    st.speed2 = vr_new * vr_new + vt_new * vt_new + vz_new * vz_new;
+    st.survived = 1.0f;
+    return true;
+}
+
+__device__ __forceinline__ void super_electron_step_cic_f32_impl(
+    const SuperParticleParams& params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    const int p = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+
+    ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    bool survived = false;
+    int dep_base = -1;
+    int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
+
+    if (p < n_active && alive[p] != 0) {
+        float rp = r[p];
+        float zp = z[p];
+        float vx0 = vr[p];
+        float vy0 = vt[p];
+        float vz0 = vz[p];
+        float w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? static_cast<float>(params.weight_mult_ptr[p]) : 1.0f;
+
+        float r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+        float bx_new = 0.0f, bz_new = 0.0f;
+        float dw00 = 0.0f, dw10 = 0.0f, dw01 = 0.0f, dw11 = 0.0f;
+
+        survived = super_step_single_electron_f32<1>(
+            p, params, step_u32,
+            rp, zp, vx0, vy0, vz0, w_p,
+            e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+            wall_acc, wall_hit_flags,
+            wall_queue_count, wall_queue_overflow, wall_queue_pid,
+            wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+            birth_count, birth_overflow,
+            birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+            birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+            stats,
+            r_new, z_new, vr_new, vt_new, vz_new,
+            bx_new, bz_new,
+            dep_base, dw00, dw10, dw01, dw11,
+            st
+        );
+
+        if (survived) {
+            r[p] = r_new;
+            z[p] = z_new;
+            vr[p] = vr_new;
+            vt[p] = vt_new;
+            vz[p] = vz_new;
+
+            if (params.fuse_deposit != 0) {
+                int stride = params.nz + 1;
+                if (next_charge_acc != nullptr) {
+                    int64_t q_tot = (params.weighted == 0)
+                        ? static_cast<int64_t>(params.fixed_point_scale)
+                        : rint_i64(static_cast<double>(w_p) * params.fixed_point_scale);
+                    float wp_scale_f = static_cast<float>(q_tot);
+                    c00 = static_cast<int64_t>(rintf(dw00 * wp_scale_f));
+                    c10 = static_cast<int64_t>(rintf(dw10 * wp_scale_f));
+                    c01 = static_cast<int64_t>(rintf(dw01 * wp_scale_f));
+                    c11 = q_tot - (c00 + c10 + c01);
+                }
+                if (rho_e != nullptr) {
+                    double q_macro = params.charge * params.weight * static_cast<double>(w_p);
+                    double d00 = static_cast<double>(dw00);
+                    double d10 = static_cast<double>(dw10);
+                    double d01 = static_cast<double>(dw01);
+                    double d11 = 1.0 - (d00 + d10 + d01);
+                    atomicAdd(&rho_e[dep_base], d00 * q_macro);
+                    atomicAdd(&rho_e[dep_base + stride], d10 * q_macro);
+                    atomicAdd(&rho_e[dep_base + 1], d01 * q_macro);
+                    atomicAdd(&rho_e[dep_base + stride + 1], d11 * q_macro);
+                }
+                if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                    double hk = 0.5 * params.q_over_m * params.dt;
+                    double br_b = hk * static_cast<double>(bx_new);
+                    double bz_b = hk * static_cast<double>(bz_new);
+                    double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                    double sig_p = params.ecsim_mass_coeff * static_cast<double>(w_p) * inv_d;
+                    atomicAdd(&sigma_e[dep_base], static_cast<double>(dw00) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + stride], static_cast<double>(dw10) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + 1], static_cast<double>(dw01) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + stride + 1], static_cast<double>(dw11) * sig_p);
+                }
+            }
+        } else {
+            alive[p] = 0;
+        }
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int stride = params.nz + 1;
+    bool do_dep = survived && (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+    unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+    if (do_dep) {
+        unsigned int peer_mask = __match_any_sync(active_mask, dep_base);
+        int leader = __ffs(peer_mask) - 1;
+        int64_t s00 = warp_subgroup_sum_i64(peer_mask, lane, c00);
+        int64_t s10 = warp_subgroup_sum_i64(peer_mask, lane, c10);
+        int64_t s01 = warp_subgroup_sum_i64(peer_mask, lane, c01);
+        int64_t s11 = warp_subgroup_sum_i64(peer_mask, lane, c11);
+        if (lane == leader) {
+            atomic_add_i64(&next_charge_acc[dep_base], s00);
+            atomic_add_i64(&next_charge_acc[dep_base + stride], s10);
+            atomic_add_i64(&next_charge_acc[dep_base + 1], s01);
+            atomic_add_i64(&next_charge_acc[dep_base + stride + 1], s11);
+        }
+    }
+    flush_warp_stats_f32(st, stats);
+}
+
+__device__ __forceinline__ void super_electron_step_tsc_f32_impl(
+    const SuperParticleParams& params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    const int p = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int nr = params.nr;
+    const int nz = params.nz;
+    const int stride = nz + 1;
+    const float inv_dr_f = static_cast<float>(params.inv_dr);
+    const float inv_dz_f = static_cast<float>(params.inv_dz);
+    const float z_min_f = static_cast<float>(params.z_min);
+
+    ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    bool survived = false;
+    int cell_key = -1;
+    int ir[3] = {0, 0, 0};
+    int jz[3] = {0, 0, 0};
+    int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    if (p < n_active && alive[p] != 0) {
+        float rp = r[p];
+        float zp = z[p];
+        float vx0 = vr[p];
+        float vy0 = vt[p];
+        float vz0 = vz[p];
+        float w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? static_cast<float>(params.weight_mult_ptr[p]) : 1.0f;
+
+        float r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+        float bx_new = 0.0f, bz_new = 0.0f;
+        int dep_base = -1;
+        float dw00 = 0.0f, dw10 = 0.0f, dw01 = 0.0f, dw11 = 0.0f;
+
+        survived = super_step_single_electron_f32<2>(
+            p, params, step_u32,
+            rp, zp, vx0, vy0, vz0, w_p,
+            e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+            wall_acc, wall_hit_flags,
+            wall_queue_count, wall_queue_overflow, wall_queue_pid,
+            wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+            birth_count, birth_overflow,
+            birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+            birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+            stats,
+            r_new, z_new, vr_new, vt_new, vz_new,
+            bx_new, bz_new,
+            dep_base, dw00, dw10, dw01, dw11,
+            st
+        );
+
+        if (survived) {
+            r[p] = r_new;
+            z[p] = z_new;
+            vr[p] = vr_new;
+            vt[p] = vt_new;
+            vz[p] = vz_new;
+
+            if (params.fuse_deposit != 0) {
+                int kr = 0, kz = 0;
+                float dr_off = 0.0f, dz_off = 0.0f;
+                float wr[3], wz[3];
+                tsc_1d_f32(r_new * inv_dr_f, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
+                tsc_1d_f32((z_new - z_min_f) * inv_dz_f, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
+                cell_key = kr * stride + kz;
+
+                if (next_charge_acc != nullptr) {
+                    int64_t q_tot = (params.weighted == 0)
+                        ? static_cast<int64_t>(params.fixed_point_scale)
+                        : rint_i64(static_cast<double>(w_p) * params.fixed_point_scale);
+                    float wp_scale_f = static_cast<float>(q_tot);
+                    int64_t sum_outer = 0;
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            int idx = a * 3 + b;
+                            if (idx != 4) {
+                                int64_t cv = static_cast<int64_t>(rintf((wr[a] * wz[b]) * wp_scale_f));
+                                c[idx] = cv;
+                                sum_outer += cv;
+                            }
+                        }
+                    }
+                    c[4] = q_tot - sum_outer;
+                }
+                if (rho_e != nullptr) {
+                    double q_macro = params.charge * params.weight * static_cast<double>(w_p);
+                    double wr_d[3] = {static_cast<double>(wr[0]), 1.0 - static_cast<double>(wr[0]) - static_cast<double>(wr[2]), static_cast<double>(wr[2])};
+                    double wz_d[3] = {static_cast<double>(wz[0]), 1.0 - static_cast<double>(wz[0]) - static_cast<double>(wz[2]), static_cast<double>(wz[2])};
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        int row = ir[a] * stride;
+                        double wra = wr_d[a] * q_macro;
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomicAdd(&rho_e[dst], wra * wz_d[b]);
+                        }
+                    }
+                }
+                if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                    double hk = 0.5 * params.q_over_m * params.dt;
+                    double br_b = hk * static_cast<double>(bx_new);
+                    double bz_b = hk * static_cast<double>(bz_new);
+                    double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                    double sig_p = params.ecsim_mass_coeff * static_cast<double>(w_p) * inv_d;
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        int row = ir[a] * stride;
+                        double wra = static_cast<double>(wr[a]) * sig_p;
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomicAdd(&sigma_e[dst], wra * static_cast<double>(wz[b]));
+                        }
+                    }
+                }
+            }
+        } else {
+            alive[p] = 0;
+        }
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    bool do_dep = survived && (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+    unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+    if (do_dep) {
+        unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
+        int leader = __ffs(peer_mask) - 1;
+        int64_t sc[9];
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
+        }
+        if (lane == leader) {
+            #pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                int row = ir[a] * stride;
+                #pragma unroll
+                for (int b = 0; b < 3; ++b) {
+                    int64_t val = sc[a * 3 + b];
+                    if (val != 0) {
+                        int dst = fold_node(tsc_fold_map, row + jz[b]);
+                        atomic_add_i64(&next_charge_acc[dst], val);
+                    }
+                }
+            }
+        }
+    }
+    flush_warp_stats_f32(st, stats);
+}
+
+__device__ __forceinline__ void super_electron_step_cic_smem_f32_impl(
+    const SuperParticleParams& params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    extern __shared__ int64_t s_acc[];
+    const int node_count = params.node_count;
+    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+
+    if (use_smem) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            s_acc[idx] = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int stride = params.nz + 1;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_padded = ((n_active + 31) / 32) * 32;
+    const int64_t q_tot_unw = static_cast<int64_t>(params.fixed_point_scale);
+
+    ParticleStepStatsF32 acc_st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int p = tid0; p < n_padded; p += total_threads) {
+        ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        bool survived = false;
+        int dep_base = -1;
+        int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
+
+        if (p < n_active && alive[p] != 0) {
+            float rp = r[p];
+            float zp = z[p];
+            float vx0 = vr[p];
+            float vy0 = vt[p];
+            float vz0 = vz[p];
+            float w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? static_cast<float>(params.weight_mult_ptr[p]) : 1.0f;
+
+            float r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+            float bx_new = 0.0f, bz_new = 0.0f;
+            float dw00 = 0.0f, dw10 = 0.0f, dw01 = 0.0f, dw11 = 0.0f;
+
+            survived = super_step_single_electron_f32<1>(
+                p, params, step_u32,
+                rp, zp, vx0, vy0, vz0, w_p,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+                wall_acc, wall_hit_flags,
+                wall_queue_count, wall_queue_overflow, wall_queue_pid,
+                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                r_new, z_new, vr_new, vt_new, vz_new,
+                bx_new, bz_new,
+                dep_base, dw00, dw10, dw01, dw11,
+                st
+            );
+
+            if (survived) {
+                r[p] = r_new;
+                z[p] = z_new;
+                vr[p] = vr_new;
+                vt[p] = vt_new;
+                vz[p] = vz_new;
+
+                if (use_smem) {
+                    int64_t q_tot = (params.weighted == 0) ? q_tot_unw : rint_i64(static_cast<double>(w_p) * params.fixed_point_scale);
+                    float wp_scale_f = static_cast<float>(q_tot);
+                    c00 = static_cast<int64_t>(rintf(dw00 * wp_scale_f));
+                    c10 = static_cast<int64_t>(rintf(dw10 * wp_scale_f));
+                    c01 = static_cast<int64_t>(rintf(dw01 * wp_scale_f));
+                    c11 = q_tot - (c00 + c10 + c01);
+                }
+                if (params.fuse_deposit != 0 && rho_e != nullptr) {
+                    double q_macro = params.charge * params.weight * static_cast<double>(w_p);
+                    double d00 = static_cast<double>(dw00);
+                    double d10 = static_cast<double>(dw10);
+                    double d01 = static_cast<double>(dw01);
+                    double d11 = 1.0 - (d00 + d10 + d01);
+                    atomicAdd(&rho_e[dep_base], d00 * q_macro);
+                    atomicAdd(&rho_e[dep_base + stride], d10 * q_macro);
+                    atomicAdd(&rho_e[dep_base + 1], d01 * q_macro);
+                    atomicAdd(&rho_e[dep_base + stride + 1], d11 * q_macro);
+                }
+                if (params.fuse_deposit != 0 && params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                    double hk = 0.5 * params.q_over_m * params.dt;
+                    double br_b = hk * static_cast<double>(bx_new);
+                    double bz_b = hk * static_cast<double>(bz_new);
+                    double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                    double sig_p = params.ecsim_mass_coeff * static_cast<double>(w_p) * inv_d;
+                    atomicAdd(&sigma_e[dep_base], static_cast<double>(dw00) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + stride], static_cast<double>(dw10) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + 1], static_cast<double>(dw01) * sig_p);
+                    atomicAdd(&sigma_e[dep_base + stride + 1], static_cast<double>(dw11) * sig_p);
+                }
+            } else {
+                alive[p] = 0;
+            }
+        }
+
+        acc_st.work += st.work;
+        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
+        acc_st.dpz_push += st.dpz_push;
+        acc_st.dpz_coll += st.dpz_coll;
+        acc_st.bohm_hit += st.bohm_hit;
+        acc_st.mcc_cand += st.mcc_cand;
+        acc_st.mcc_el += st.mcc_el;
+        acc_st.mcc_exc += st.mcc_exc;
+        acc_st.mcc_ion += st.mcc_ion;
+        acc_st.mcc_null += st.mcc_null;
+        acc_st.mcc_inel_j += st.mcc_inel_j;
+        acc_st.birth_ovf += st.birth_ovf;
+        acc_st.wall_ovf += st.wall_ovf;
+        acc_st.survived += st.survived;
+
+        bool do_dep = survived && use_smem;
+        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+        if (do_dep) {
+            unsigned int peer_mask = __match_any_sync(active_mask, dep_base);
+            int leader = __ffs(peer_mask) - 1;
+            int64_t s00 = warp_subgroup_sum_i64(peer_mask, lane, c00);
+            int64_t s10 = warp_subgroup_sum_i64(peer_mask, lane, c10);
+            int64_t s01 = warp_subgroup_sum_i64(peer_mask, lane, c01);
+            int64_t s11 = warp_subgroup_sum_i64(peer_mask, lane, c11);
+            if (lane == leader) {
+                atomic_add_i64(&s_acc[dep_base], s00);
+                atomic_add_i64(&s_acc[dep_base + stride], s10);
+                atomic_add_i64(&s_acc[dep_base + 1], s01);
+                atomic_add_i64(&s_acc[dep_base + stride + 1], s11);
+            }
+        }
+    }
+
+    if (use_smem) {
+        __syncthreads();
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            int64_t v = s_acc[idx];
+            if (v != 0) {
+                atomic_add_i64(&next_charge_acc[idx], v);
+            }
+        }
+    }
+    flush_warp_stats_f32(acc_st, stats);
+}
+
+__device__ __forceinline__ void super_electron_step_tsc_smem_f32_impl(
+    const SuperParticleParams& params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    extern __shared__ int64_t s_acc[];
+    const int node_count = params.node_count;
+    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+
+    if (use_smem) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            s_acc[idx] = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int nr = params.nr;
+    const int nz = params.nz;
+    const int stride = nz + 1;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_padded = ((n_active + 31) / 32) * 32;
+    const float inv_dr_f = static_cast<float>(params.inv_dr);
+    const float inv_dz_f = static_cast<float>(params.inv_dz);
+    const float z_min_f = static_cast<float>(params.z_min);
+    const int64_t q_tot_unw = static_cast<int64_t>(params.fixed_point_scale);
+
+    ParticleStepStatsF32 acc_st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int p = tid0; p < n_padded; p += total_threads) {
+        ParticleStepStatsF32 st = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        bool survived = false;
+        int cell_key = -1;
+        int ir[3] = {0, 0, 0};
+        int jz[3] = {0, 0, 0};
+        int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+        if (p < n_active && alive[p] != 0) {
+            float rp = r[p];
+            float zp = z[p];
+            float vx0 = vr[p];
+            float vy0 = vt[p];
+            float vz0 = vz[p];
+            float w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? static_cast<float>(params.weight_mult_ptr[p]) : 1.0f;
+
+            float r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+            float bx_new = 0.0f, bz_new = 0.0f;
+            int dep_base = -1;
+            float dw00 = 0.0f, dw10 = 0.0f, dw01 = 0.0f, dw11 = 0.0f;
+
+            survived = super_step_single_electron_f32<2>(
+                p, params, step_u32,
+                rp, zp, vx0, vy0, vz0, w_p,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+                wall_acc, wall_hit_flags,
+                wall_queue_count, wall_queue_overflow, wall_queue_pid,
+                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                r_new, z_new, vr_new, vt_new, vz_new,
+                bx_new, bz_new,
+                dep_base, dw00, dw10, dw01, dw11,
+                st
+            );
+
+            if (survived) {
+                r[p] = r_new;
+                z[p] = z_new;
+                vr[p] = vr_new;
+                vt[p] = vt_new;
+                vz[p] = vz_new;
+
+                if (params.fuse_deposit != 0) {
+                    int kr = 0, kz = 0;
+                    float dr_off = 0.0f, dz_off = 0.0f;
+                    float wr[3], wz[3];
+                    tsc_1d_f32(r_new * inv_dr_f, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
+                    tsc_1d_f32((z_new - z_min_f) * inv_dz_f, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
+                    cell_key = kr * stride + kz;
+
+                    if (use_smem) {
+                        int64_t q_tot = (params.weighted == 0) ? q_tot_unw : rint_i64(static_cast<double>(w_p) * params.fixed_point_scale);
+                        float wp_scale_f = static_cast<float>(q_tot);
+                        int64_t sum_outer = 0;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int idx = a * 3 + b;
+                                if (idx != 4) {
+                                    int64_t cv = static_cast<int64_t>(rintf((wr[a] * wz[b]) * wp_scale_f));
+                                    c[idx] = cv;
+                                    sum_outer += cv;
+                                }
+                            }
+                        }
+                        c[4] = q_tot - sum_outer;
+                    }
+                    if (rho_e != nullptr) {
+                        double q_macro = params.charge * params.weight * static_cast<double>(w_p);
+                        double wr_d[3] = {static_cast<double>(wr[0]), 1.0 - static_cast<double>(wr[0]) - static_cast<double>(wr[2]), static_cast<double>(wr[2])};
+                        double wz_d[3] = {static_cast<double>(wz[0]), 1.0 - static_cast<double>(wz[0]) - static_cast<double>(wz[2]), static_cast<double>(wz[2])};
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = wr_d[a] * q_macro;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&rho_e[dst], wra * wz_d[b]);
+                            }
+                        }
+                    }
+                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                        double hk = 0.5 * params.q_over_m * params.dt;
+                        double br_b = hk * static_cast<double>(bx_new);
+                        double bz_b = hk * static_cast<double>(bz_new);
+                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                        double sig_p = params.ecsim_mass_coeff * static_cast<double>(w_p) * inv_d;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = static_cast<double>(wr[a]) * sig_p;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&sigma_e[dst], wra * static_cast<double>(wz[b]));
+                            }
+                        }
+                    }
+                }
+            } else {
+                alive[p] = 0;
+            }
+        }
+
+        acc_st.work += st.work;
+        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
+        acc_st.dpz_push += st.dpz_push;
+        acc_st.dpz_coll += st.dpz_coll;
+        acc_st.bohm_hit += st.bohm_hit;
+        acc_st.mcc_cand += st.mcc_cand;
+        acc_st.mcc_el += st.mcc_el;
+        acc_st.mcc_exc += st.mcc_exc;
+        acc_st.mcc_ion += st.mcc_ion;
+        acc_st.mcc_null += st.mcc_null;
+        acc_st.mcc_inel_j += st.mcc_inel_j;
+        acc_st.birth_ovf += st.birth_ovf;
+        acc_st.wall_ovf += st.wall_ovf;
+        acc_st.survived += st.survived;
+
+        bool do_dep = survived && use_smem;
+        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+        if (do_dep) {
+            unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
+            int leader = __ffs(peer_mask) - 1;
+            int64_t sc[9];
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
+            }
+            if (lane == leader) {
+                #pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    int row = ir[a] * stride;
+                    #pragma unroll
+                    for (int b = 0; b < 3; ++b) {
+                        int64_t val = sc[a * 3 + b];
+                        if (val != 0) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomic_add_i64(&s_acc[dst], val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (use_smem) {
+        __syncthreads();
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            int64_t v = s_acc[idx];
+            if (v != 0) {
+                atomic_add_i64(&next_charge_acc[idx], v);
+            }
+        }
+    }
+    flush_warp_stats_f32(acc_st, stats);
+}
+
+// ---------------------------------------------------------------------------
 // Templated CIC (shape_order=1) and TSC (shape_order=2) step implementations
 // ---------------------------------------------------------------------------
 
@@ -1501,6 +2891,477 @@ __device__ __forceinline__ void super_electron_step_tsc_impl(
     flush_warp_stats(st, stats);
 }
 
+template <typename SoaT>
+__device__ __forceinline__ void super_electron_step_cic_smem_impl(
+    const SuperParticleParams& params,
+    SoaT* __restrict__ r,
+    SoaT* __restrict__ z,
+    SoaT* __restrict__ vr,
+    SoaT* __restrict__ vt,
+    SoaT* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    extern __shared__ int64_t s_acc[];
+    const int node_count = params.node_count;
+    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+
+    if (use_smem) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            s_acc[idx] = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int stride = params.nz + 1;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_padded = ((n_active + 31) / 32) * 32;
+
+    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    for (int p = tid0; p < n_padded; p += total_threads) {
+        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        bool survived = false;
+        int dep_base = -1;
+        int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
+
+        if (p < n_active && alive[p] != 0) {
+            double rp = static_cast<double>(r[p]);
+            double zp = static_cast<double>(z[p]);
+            double vx0 = static_cast<double>(vr[p]);
+            double vy0 = static_cast<double>(vt[p]);
+            double vz0 = static_cast<double>(vz[p]);
+            double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
+
+            double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+            double bx_new = 0.0, bz_new = 0.0;
+            double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
+
+            survived = super_step_single_electron<1>(
+                p, params, step_u32,
+                rp, zp, vx0, vy0, vz0, w_p,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+                wall_acc, wall_hit_flags,
+                wall_queue_count, wall_queue_overflow, wall_queue_pid,
+                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                r_new, z_new, vr_new, vt_new, vz_new,
+                bx_new, bz_new,
+                dep_base, dw00, dw10, dw01, dw11,
+                st
+            );
+
+            if (survived) {
+                r[p] = static_cast<SoaT>(r_new);
+                z[p] = static_cast<SoaT>(z_new);
+                vr[p] = static_cast<SoaT>(vr_new);
+                vt[p] = static_cast<SoaT>(vt_new);
+                vz[p] = static_cast<SoaT>(vz_new);
+
+                if (params.fuse_deposit != 0) {
+                    if (use_smem) {
+                        double wp_scale = w_p * params.fixed_point_scale;
+                        c00 = rint_i64(dw00 * wp_scale);
+                        c10 = rint_i64(dw10 * wp_scale);
+                        c01 = rint_i64(dw01 * wp_scale);
+                        c11 = rint_i64(dw11 * wp_scale);
+                    }
+                    if (rho_e != nullptr) {
+                        double q_macro = params.charge * params.weight * w_p;
+                        atomicAdd(&rho_e[dep_base], dw00 * q_macro);
+                        atomicAdd(&rho_e[dep_base + stride], dw10 * q_macro);
+                        atomicAdd(&rho_e[dep_base + 1], dw01 * q_macro);
+                        atomicAdd(&rho_e[dep_base + stride + 1], dw11 * q_macro);
+                    }
+                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                        double hk = 0.5 * params.q_over_m * params.dt;
+                        double br_b = hk * bx_new;
+                        double bz_b = hk * bz_new;
+                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                        double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
+                        atomicAdd(&sigma_e[dep_base], dw00 * sig_p);
+                        atomicAdd(&sigma_e[dep_base + stride], dw10 * sig_p);
+                        atomicAdd(&sigma_e[dep_base + 1], dw01 * sig_p);
+                        atomicAdd(&sigma_e[dep_base + stride + 1], dw11 * sig_p);
+                    }
+                }
+            } else {
+                alive[p] = 0;
+            }
+        }
+
+        acc_st.work += st.work;
+        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
+        acc_st.dpz_push += st.dpz_push;
+        acc_st.dpz_coll += st.dpz_coll;
+        acc_st.bohm_hit += st.bohm_hit;
+        acc_st.mcc_cand += st.mcc_cand;
+        acc_st.mcc_el += st.mcc_el;
+        acc_st.mcc_exc += st.mcc_exc;
+        acc_st.mcc_ion += st.mcc_ion;
+        acc_st.mcc_null += st.mcc_null;
+        acc_st.mcc_inel_j += st.mcc_inel_j;
+        acc_st.birth_ovf += st.birth_ovf;
+        acc_st.wall_ovf += st.wall_ovf;
+        acc_st.survived += st.survived;
+
+        bool do_dep = survived && use_smem;
+        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+        if (do_dep) {
+            unsigned int peer_mask = __match_any_sync(active_mask, dep_base);
+            int leader = __ffs(peer_mask) - 1;
+            int64_t s00 = warp_subgroup_sum_i64(peer_mask, lane, c00);
+            int64_t s10 = warp_subgroup_sum_i64(peer_mask, lane, c10);
+            int64_t s01 = warp_subgroup_sum_i64(peer_mask, lane, c01);
+            int64_t s11 = warp_subgroup_sum_i64(peer_mask, lane, c11);
+            if (lane == leader) {
+                atomic_add_i64(&s_acc[dep_base], s00);
+                atomic_add_i64(&s_acc[dep_base + stride], s10);
+                atomic_add_i64(&s_acc[dep_base + 1], s01);
+                atomic_add_i64(&s_acc[dep_base + stride + 1], s11);
+            }
+        }
+    }
+
+    if (use_smem) {
+        __syncthreads();
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            int64_t v = s_acc[idx];
+            if (v != 0) {
+                atomic_add_i64(&next_charge_acc[idx], v);
+            }
+        }
+    }
+
+    flush_warp_stats(acc_st, stats);
+}
+
+template <typename SoaT>
+__device__ __forceinline__ void super_electron_step_tsc_smem_impl(
+    const SuperParticleParams& params,
+    SoaT* __restrict__ r,
+    SoaT* __restrict__ z,
+    SoaT* __restrict__ vr,
+    SoaT* __restrict__ vt,
+    SoaT* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    extern __shared__ int64_t s_acc[];
+    const int node_count = params.node_count;
+    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+
+    if (use_smem) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            s_acc[idx] = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int nr = params.nr;
+    const int nz = params.nz;
+    const int stride = nz + 1;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_padded = ((n_active + 31) / 32) * 32;
+
+    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    for (int p = tid0; p < n_padded; p += total_threads) {
+        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        bool survived = false;
+        int cell_key = -1;
+        int ir[3] = {0, 0, 0};
+        int jz[3] = {0, 0, 0};
+        int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+        if (p < n_active && alive[p] != 0) {
+            double rp = static_cast<double>(r[p]);
+            double zp = static_cast<double>(z[p]);
+            double vx0 = static_cast<double>(vr[p]);
+            double vy0 = static_cast<double>(vt[p]);
+            double vz0 = static_cast<double>(vz[p]);
+            double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
+
+            double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+            double bx_new = 0.0, bz_new = 0.0;
+            int dep_base = -1;
+            double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
+
+            survived = super_step_single_electron<2>(
+                p, params, step_u32,
+                rp, zp, vx0, vy0, vz0, w_p,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+                wall_acc, wall_hit_flags,
+                wall_queue_count, wall_queue_overflow, wall_queue_pid,
+                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                r_new, z_new, vr_new, vt_new, vz_new,
+                bx_new, bz_new,
+                dep_base, dw00, dw10, dw01, dw11,
+                st
+            );
+
+            if (survived) {
+                r[p] = static_cast<SoaT>(r_new);
+                z[p] = static_cast<SoaT>(z_new);
+                vr[p] = static_cast<SoaT>(vr_new);
+                vt[p] = static_cast<SoaT>(vt_new);
+                vz[p] = static_cast<SoaT>(vz_new);
+
+                if (params.fuse_deposit != 0) {
+                    int kr = 0, kz = 0;
+                    double dr_off = 0.0, dz_off = 0.0;
+                    double wr[3], wz[3];
+                    tsc_1d_f64(r_new / params.dr, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
+                    tsc_1d_f64((z_new - params.z_min) / params.dz, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
+                    cell_key = kr * stride + kz;
+
+                    if (use_smem) {
+                        double wp_scale = w_p * params.fixed_point_scale;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                c[a * 3 + b] = rint_i64((wr[a] * wz[b]) * wp_scale);
+                            }
+                        }
+                    }
+                    if (rho_e != nullptr) {
+                        double q_macro = params.charge * params.weight * w_p;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = wr[a] * q_macro;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&rho_e[dst], wra * wz[b]);
+                            }
+                        }
+                    }
+                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                        double hk = 0.5 * params.q_over_m * params.dt;
+                        double br_b = hk * bx_new;
+                        double bz_b = hk * bz_new;
+                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                        double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = wr[a] * sig_p;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&sigma_e[dst], wra * wz[b]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                alive[p] = 0;
+            }
+        }
+
+        acc_st.work += st.work;
+        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
+        acc_st.dpz_push += st.dpz_push;
+        acc_st.dpz_coll += st.dpz_coll;
+        acc_st.bohm_hit += st.bohm_hit;
+        acc_st.mcc_cand += st.mcc_cand;
+        acc_st.mcc_el += st.mcc_el;
+        acc_st.mcc_exc += st.mcc_exc;
+        acc_st.mcc_ion += st.mcc_ion;
+        acc_st.mcc_null += st.mcc_null;
+        acc_st.mcc_inel_j += st.mcc_inel_j;
+        acc_st.birth_ovf += st.birth_ovf;
+        acc_st.wall_ovf += st.wall_ovf;
+        acc_st.survived += st.survived;
+
+        bool do_dep = survived && use_smem;
+        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+        if (do_dep) {
+            unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
+            int leader = __ffs(peer_mask) - 1;
+            int64_t sc[9];
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
+            }
+            if (lane == leader) {
+                #pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    int row = ir[a] * stride;
+                    #pragma unroll
+                    for (int b = 0; b < 3; ++b) {
+                        int64_t val = sc[a * 3 + b];
+                        if (val != 0) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomic_add_i64(&s_acc[dst], val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (use_smem) {
+        __syncthreads();
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            int64_t v = s_acc[idx];
+            if (v != 0) {
+                atomic_add_i64(&next_charge_acc[idx], v);
+            }
+        }
+    }
+
+    flush_warp_stats(acc_st, stats);
+}
+
+template <typename ElectronSoaT>
+__device__ __forceinline__ void super_commit_births_impl(
+    const int32_t* __restrict__ birth_count,
+    int32_t birth_capacity,
+    int32_t* __restrict__ slots,
+    int32_t e_capacity,
+    int32_t i_capacity,
+    const double* __restrict__ birth_r,
+    const double* __restrict__ birth_z,
+    const double* __restrict__ birth_e_vr,
+    const double* __restrict__ birth_e_vt,
+    const double* __restrict__ birth_e_vz,
+    const double* __restrict__ birth_i_vr,
+    const double* __restrict__ birth_i_vt,
+    const double* __restrict__ birth_i_vz,
+    const double* __restrict__ birth_weight,
+    ElectronSoaT* __restrict__ e_r,
+    ElectronSoaT* __restrict__ e_z,
+    ElectronSoaT* __restrict__ e_vr,
+    ElectronSoaT* __restrict__ e_vt,
+    ElectronSoaT* __restrict__ e_vz,
+    int32_t* __restrict__ e_alive,
+    double* __restrict__ e_weight,
+    double* __restrict__ i_r,
+    double* __restrict__ i_z,
+    double* __restrict__ i_vr,
+    double* __restrict__ i_vt,
+    double* __restrict__ i_vz,
+    int32_t* __restrict__ i_alive,
+    double* __restrict__ i_weight,
+    int32_t* __restrict__ species_overflow
+) {
+    int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    int raw_births = birth_count[0];
+    int n_queued = raw_births < birth_capacity ? raw_births : birth_capacity;
+    if (k >= n_queued) {
+        return;
+    }
+    int de = slots[0] + k;
+    int di = slots[1] + k;
+    if (de >= e_capacity || di >= i_capacity) {
+        if (species_overflow != nullptr) {
+            atomicAdd(species_overflow, 1);
+        }
+        return;
+    }
+    double rp = birth_r[k];
+    double zp = birth_z[k];
+    double wp_v = (birth_weight != nullptr) ? birth_weight[k] : 1.0;
+
+    e_r[de] = static_cast<ElectronSoaT>(rp);
+    e_z[de] = static_cast<ElectronSoaT>(zp);
+    e_vr[de] = static_cast<ElectronSoaT>(birth_e_vr[k]);
+    e_vt[de] = static_cast<ElectronSoaT>(birth_e_vt[k]);
+    e_vz[de] = static_cast<ElectronSoaT>(birth_e_vz[k]);
+    e_alive[de] = 1;
+    if (e_weight != nullptr) e_weight[de] = wp_v;
+
+    i_r[di] = rp;
+    i_z[di] = zp;
+    i_vr[di] = birth_i_vr[k];
+    i_vt[di] = birth_i_vt[k];
+    i_vz[di] = birth_i_vz[k];
+    i_alive[di] = 1;
+    if (i_weight != nullptr) i_weight[di] = wp_v;
+}
+
 extern "C" {
 
 // ---------------------------------------------------------------------------
@@ -1656,147 +3517,16 @@ __global__ void super_electron_step_smem_kernel(
     double* __restrict__ stats,
     const int32_t* __restrict__ tsc_fold_map
 ) {
-    extern __shared__ int64_t s_acc[];
-    const int node_count = params.node_count;
-    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
-
-    if (use_smem) {
-        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
-            s_acc[idx] = 0;
-        }
-        __syncthreads();
-    }
-
-    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
-    const uint32_t step_u32 = static_cast<uint32_t>(
-        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    super_electron_step_cic_smem_impl<double>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
     );
-    const int stride = params.nz + 1;
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
-    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int n_padded = ((n_active + 31) / 32) * 32;
-
-    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-
-    for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        bool survived = false;
-        int dep_base = -1;
-        int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
-
-        if (p < n_active && alive[p] != 0) {
-            double rp = r[p];
-            double zp = z[p];
-            double vx0 = vr[p];
-            double vy0 = vt[p];
-            double vz0 = vz[p];
-            double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
-
-            double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
-            double bx_new = 0.0, bz_new = 0.0;
-            double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
-
-            survived = super_step_single_electron<1>(
-                p, params, step_u32,
-                rp, zp, vx0, vy0, vz0, w_p,
-                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
-                wall_acc, wall_hit_flags,
-                wall_queue_count, wall_queue_overflow, wall_queue_pid,
-                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
-                birth_count, birth_overflow,
-                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
-                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
-                stats,
-                r_new, z_new, vr_new, vt_new, vz_new,
-                bx_new, bz_new,
-                dep_base, dw00, dw10, dw01, dw11,
-                st
-            );
-
-            if (survived) {
-                r[p] = r_new;
-                z[p] = z_new;
-                vr[p] = vr_new;
-                vt[p] = vt_new;
-                vz[p] = vz_new;
-
-                if (params.fuse_deposit != 0) {
-                    if (use_smem) {
-                        double wp_scale = w_p * params.fixed_point_scale;
-                        c00 = rint_i64(dw00 * wp_scale);
-                        c10 = rint_i64(dw10 * wp_scale);
-                        c01 = rint_i64(dw01 * wp_scale);
-                        c11 = rint_i64(dw11 * wp_scale);
-                    }
-                    if (rho_e != nullptr) {
-                        double q_macro = params.charge * params.weight * w_p;
-                        atomicAdd(&rho_e[dep_base], dw00 * q_macro);
-                        atomicAdd(&rho_e[dep_base + stride], dw10 * q_macro);
-                        atomicAdd(&rho_e[dep_base + 1], dw01 * q_macro);
-                        atomicAdd(&rho_e[dep_base + stride + 1], dw11 * q_macro);
-                    }
-                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
-                        double hk = 0.5 * params.q_over_m * params.dt;
-                        double br_b = hk * bx_new;
-                        double bz_b = hk * bz_new;
-                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
-                        double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
-                        atomicAdd(&sigma_e[dep_base], dw00 * sig_p);
-                        atomicAdd(&sigma_e[dep_base + stride], dw10 * sig_p);
-                        atomicAdd(&sigma_e[dep_base + 1], dw01 * sig_p);
-                        atomicAdd(&sigma_e[dep_base + stride + 1], dw11 * sig_p);
-                    }
-                }
-            } else {
-                alive[p] = 0;
-            }
-        }
-
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
-
-        bool do_dep = survived && use_smem;
-        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
-        if (do_dep) {
-            unsigned int peer_mask = __match_any_sync(active_mask, dep_base);
-            int leader = __ffs(peer_mask) - 1;
-            int64_t s00 = warp_subgroup_sum_i64(peer_mask, lane, c00);
-            int64_t s10 = warp_subgroup_sum_i64(peer_mask, lane, c10);
-            int64_t s01 = warp_subgroup_sum_i64(peer_mask, lane, c01);
-            int64_t s11 = warp_subgroup_sum_i64(peer_mask, lane, c11);
-            if (lane == leader) {
-                atomic_add_i64(&s_acc[dep_base], s00);
-                atomic_add_i64(&s_acc[dep_base + stride], s10);
-                atomic_add_i64(&s_acc[dep_base + 1], s01);
-                atomic_add_i64(&s_acc[dep_base + stride + 1], s11);
-            }
-        }
-    }
-
-    if (use_smem) {
-        __syncthreads();
-        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
-            int64_t v = s_acc[idx];
-            if (v != 0) {
-                atomic_add_i64(&next_charge_acc[idx], v);
-            }
-        }
-    }
-
-    flush_warp_stats(acc_st, stats);
 }
 
 // ---------------------------------------------------------------------------
@@ -1842,183 +3572,16 @@ __global__ void super_electron_step_tsc_smem_kernel(
     double* __restrict__ stats,
     const int32_t* __restrict__ tsc_fold_map
 ) {
-    extern __shared__ int64_t s_acc[];
-    const int node_count = params.node_count;
-    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
-
-    if (use_smem) {
-        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
-            s_acc[idx] = 0;
-        }
-        __syncthreads();
-    }
-
-    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
-    const uint32_t step_u32 = static_cast<uint32_t>(
-        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    super_electron_step_tsc_smem_impl<double>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
     );
-    const int nr = params.nr;
-    const int nz = params.nz;
-    const int stride = nz + 1;
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
-    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int n_padded = ((n_active + 31) / 32) * 32;
-
-    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-
-    for (int p = tid0; p < n_padded; p += total_threads) {
-        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        bool survived = false;
-        int cell_key = -1;
-        int ir[3] = {0, 0, 0};
-        int jz[3] = {0, 0, 0};
-        int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-
-        if (p < n_active && alive[p] != 0) {
-            double rp = r[p];
-            double zp = z[p];
-            double vx0 = vr[p];
-            double vy0 = vt[p];
-            double vz0 = vz[p];
-            double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
-
-            double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
-            double bx_new = 0.0, bz_new = 0.0;
-            int dep_base = -1;
-            double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
-
-            survived = super_step_single_electron<2>(
-                p, params, step_u32,
-                rp, zp, vx0, vy0, vz0, w_p,
-                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
-                wall_acc, wall_hit_flags,
-                wall_queue_count, wall_queue_overflow, wall_queue_pid,
-                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
-                birth_count, birth_overflow,
-                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
-                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
-                stats,
-                r_new, z_new, vr_new, vt_new, vz_new,
-                bx_new, bz_new,
-                dep_base, dw00, dw10, dw01, dw11,
-                st
-            );
-
-            if (survived) {
-                r[p] = r_new;
-                z[p] = z_new;
-                vr[p] = vr_new;
-                vt[p] = vt_new;
-                vz[p] = vz_new;
-
-                if (params.fuse_deposit != 0) {
-                    int kr = 0, kz = 0;
-                    double dr_off = 0.0, dz_off = 0.0;
-                    double wr[3], wz[3];
-                    tsc_1d_f64(r_new / params.dr, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
-                    tsc_1d_f64((z_new - params.z_min) / params.dz, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
-                    cell_key = kr * stride + kz;
-
-                    if (use_smem) {
-                        double wp_scale = w_p * params.fixed_point_scale;
-                        #pragma unroll
-                        for (int a = 0; a < 3; ++a) {
-                            #pragma unroll
-                            for (int b = 0; b < 3; ++b) {
-                                c[a * 3 + b] = rint_i64((wr[a] * wz[b]) * wp_scale);
-                            }
-                        }
-                    }
-                    if (rho_e != nullptr) {
-                        double q_macro = params.charge * params.weight * w_p;
-                        #pragma unroll
-                        for (int a = 0; a < 3; ++a) {
-                            int row = ir[a] * stride;
-                            double wra = wr[a] * q_macro;
-                            #pragma unroll
-                            for (int b = 0; b < 3; ++b) {
-                                int dst = fold_node(tsc_fold_map, row + jz[b]);
-                                atomicAdd(&rho_e[dst], wra * wz[b]);
-                            }
-                        }
-                    }
-                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
-                        double hk = 0.5 * params.q_over_m * params.dt;
-                        double br_b = hk * bx_new;
-                        double bz_b = hk * bz_new;
-                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
-                        double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
-                        #pragma unroll
-                        for (int a = 0; a < 3; ++a) {
-                            int row = ir[a] * stride;
-                            double wra = wr[a] * sig_p;
-                            #pragma unroll
-                            for (int b = 0; b < 3; ++b) {
-                                int dst = fold_node(tsc_fold_map, row + jz[b]);
-                                atomicAdd(&sigma_e[dst], wra * wz[b]);
-                            }
-                        }
-                    }
-                }
-            } else {
-                alive[p] = 0;
-            }
-        }
-
-        acc_st.work += st.work;
-        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
-        acc_st.dpz_push += st.dpz_push;
-        acc_st.dpz_coll += st.dpz_coll;
-        acc_st.bohm_hit += st.bohm_hit;
-        acc_st.mcc_cand += st.mcc_cand;
-        acc_st.mcc_el += st.mcc_el;
-        acc_st.mcc_exc += st.mcc_exc;
-        acc_st.mcc_ion += st.mcc_ion;
-        acc_st.mcc_null += st.mcc_null;
-        acc_st.mcc_inel_j += st.mcc_inel_j;
-        acc_st.birth_ovf += st.birth_ovf;
-        acc_st.wall_ovf += st.wall_ovf;
-        acc_st.survived += st.survived;
-
-        bool do_dep = survived && use_smem;
-        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
-        if (do_dep) {
-            unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
-            int leader = __ffs(peer_mask) - 1;
-            int64_t sc[9];
-            #pragma unroll
-            for (int k = 0; k < 9; ++k) {
-                sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
-            }
-            if (lane == leader) {
-                #pragma unroll
-                for (int a = 0; a < 3; ++a) {
-                    int row = ir[a] * stride;
-                    #pragma unroll
-                    for (int b = 0; b < 3; ++b) {
-                        int64_t val = sc[a * 3 + b];
-                        if (val != 0) {
-                            int dst = fold_node(tsc_fold_map, row + jz[b]);
-                            atomic_add_i64(&s_acc[dst], val);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (use_smem) {
-        __syncthreads();
-        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
-            int64_t v = s_acc[idx];
-            if (v != 0) {
-                atomic_add_i64(&next_charge_acc[idx], v);
-            }
-        }
-    }
-
-    flush_warp_stats(acc_st, stats);
 }
 
 // ---------------------------------------------------------------------------
@@ -2064,7 +3627,7 @@ __global__ void super_electron_step_fp32_soa_kernel(
     double* __restrict__ stats,
     const int32_t* __restrict__ tsc_fold_map
 ) {
-    super_electron_step_cic_impl<float>(
+    super_electron_step_cic_f32_impl(
         params, r, z, vr, vt, vz, alive,
         e_r, e_z, b_r, b_z, phi, tsc_fold_map,
         next_charge_acc, rho_e, sigma_e, wall_acc,
@@ -2119,7 +3682,117 @@ __global__ void super_electron_step_tsc_fp32_soa_kernel(
     double* __restrict__ stats,
     const int32_t* __restrict__ tsc_fold_map
 ) {
-    super_electron_step_tsc_impl<float>(
+    super_electron_step_tsc_f32_impl(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3C (CIC): Native FP32-SoA Shared-Memory-Tiled Persistent Super-Kernel
+// ---------------------------------------------------------------------------
+__global__ void super_electron_step_smem_fp32_soa_kernel(
+    SuperParticleParams params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    super_electron_step_cic_smem_f32_impl(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3D (TSC): Native FP32-SoA Shared-Memory-Tiled 3x3 TSC Super-Kernel
+// ---------------------------------------------------------------------------
+__global__ void super_electron_step_tsc_smem_fp32_soa_kernel(
+    SuperParticleParams params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    super_electron_step_tsc_smem_f32_impl(
         params, r, z, vr, vt, vz, alive,
         e_r, e_z, b_r, b_z, phi, tsc_fold_map,
         next_charge_acc, rho_e, sigma_e, wall_acc,
@@ -2165,39 +3838,56 @@ __global__ void super_commit_births_kernel(
     double* __restrict__ i_weight,
     int32_t* __restrict__ species_overflow
 ) {
-    int k = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    int raw_births = birth_count[0];
-    int n_queued = raw_births < birth_capacity ? raw_births : birth_capacity;
-    if (k >= n_queued) {
-        return;
-    }
-    int de = slots[0] + k;
-    int di = slots[1] + k;
-    if (de >= e_capacity || di >= i_capacity) {
-        if (species_overflow != nullptr) {
-            atomicAdd(species_overflow, 1);
-        }
-        return;
-    }
-    double rp = birth_r[k];
-    double zp = birth_z[k];
-    double wp_v = (birth_weight != nullptr) ? birth_weight[k] : 1.0;
+    super_commit_births_impl<double>(
+        birth_count, birth_capacity, slots, e_capacity, i_capacity,
+        birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight,
+        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight,
+        species_overflow
+    );
+}
 
-    e_r[de] = rp;
-    e_z[de] = zp;
-    e_vr[de] = birth_e_vr[k];
-    e_vt[de] = birth_e_vt[k];
-    e_vz[de] = birth_e_vz[k];
-    e_alive[de] = 1;
-    if (e_weight != nullptr) e_weight[de] = wp_v;
-
-    i_r[di] = rp;
-    i_z[di] = zp;
-    i_vr[di] = birth_i_vr[k];
-    i_vt[di] = birth_i_vt[k];
-    i_vz[di] = birth_i_vz[k];
-    i_alive[di] = 1;
-    if (i_weight != nullptr) i_weight[di] = wp_v;
+// Kernel 4B: Commit MCC birth queue into FP32 electron SoA & FP64 ion SoA pools
+__global__ void super_commit_births_fp32_e_kernel(
+    const int32_t* __restrict__ birth_count,
+    int32_t birth_capacity,
+    int32_t* __restrict__ slots,
+    int32_t e_capacity,
+    int32_t i_capacity,
+    const double* __restrict__ birth_r,
+    const double* __restrict__ birth_z,
+    const double* __restrict__ birth_e_vr,
+    const double* __restrict__ birth_e_vt,
+    const double* __restrict__ birth_e_vz,
+    const double* __restrict__ birth_i_vr,
+    const double* __restrict__ birth_i_vt,
+    const double* __restrict__ birth_i_vz,
+    const double* __restrict__ birth_weight,
+    float* __restrict__ e_r,
+    float* __restrict__ e_z,
+    float* __restrict__ e_vr,
+    float* __restrict__ e_vt,
+    float* __restrict__ e_vz,
+    int32_t* __restrict__ e_alive,
+    double* __restrict__ e_weight,
+    double* __restrict__ i_r,
+    double* __restrict__ i_z,
+    double* __restrict__ i_vr,
+    double* __restrict__ i_vt,
+    double* __restrict__ i_vz,
+    int32_t* __restrict__ i_alive,
+    double* __restrict__ i_weight,
+    int32_t* __restrict__ species_overflow
+) {
+    super_commit_births_impl<float>(
+        birth_count, birth_capacity, slots, e_capacity, i_capacity,
+        birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+        e_r, e_z, e_vr, e_vt, e_vz, e_alive, e_weight,
+        i_r, i_z, i_vr, i_vt, i_vz, i_alive, i_weight,
+        species_overflow
+    );
 }
 
 __global__ void super_advance_slots_kernel(
