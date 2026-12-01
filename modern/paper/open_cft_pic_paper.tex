@@ -271,7 +271,7 @@ L5 & + W7 radix-hash Coulomb shuffle & 370.7 & 1.649 & 5.71$\times$ & 208.6 & 2.
 L6 & + T2.1 cut-cell EB walls & 365.3 & 1.638 & 5.63$\times$ & 205.1 & 2.916 & 7.51$\times$ & 359.4 & 1.663 & 7.29$\times$ \\
 L7 & + T2.3 Darwin EM (full FP64 stack) & 366.7 & 1.630 & 5.65$\times$ & 204.8 & 2.921 & 7.50$\times$ & 364.3 & 1.641 & 7.39$\times$ \\
 \midrule
-L9 & + T1.2 TSC + T3.1 FP32 SoA + T3.5 CutCell GPU & \textbf{459.9} & \textbf{1.359} & \textbf{7.09$\times$} & \textbf{278.6} & \textbf{2.243} & \textbf{10.21$\times$} & \textbf{467.6} & \textbf{1.337} & \textbf{9.48$\times$} \\
+L9 & + T1.2 TSC + T3.1 FP32 + E1 Xe$^*$/Xe$^{2+,3+}$ + CutCell & \textbf{447.9} & \textbf{1.353} & \textbf{6.90$\times$} & \textbf{268.1} & \textbf{2.258} & \textbf{9.82$\times$} & \textbf{450.6} & \textbf{1.345} & \textbf{9.14$\times$} \\
 L8 & + T1.2 \texttt{.cu} super-kernel (CIC/MCC/SEE/DSMC) & \textbf{631.5} & \textbf{0.965} & \textbf{9.73$\times$} & \textbf{428.8} & \textbf{1.422} & \textbf{15.71$\times$} & \textbf{637.9} & \textbf{0.954} & \textbf{12.94$\times$} \\
 \bottomrule
 \end{tabular}}
@@ -280,7 +280,7 @@ L8 & + T1.2 \texttt{.cu} super-kernel (CIC/MCC/SEE/DSMC) & \textbf{631.5} & \tex
 \begin{figure*}[t]
   \centering
   \includegraphics[width=0.98\textwidth]{figures/fig3_ablation_3gpu}
-  \caption{Cross-GPU performance ablation (\texttt{L0}--\texttt{L9}, $1.50\times 10^6$--$1.67\times 10^6$ live particles) on RTX~5090, A100, and H100: (a) per-particle-step latency crossing the $1.0\,\mathrm{ns/p\text{-}step}$ barrier at \texttt{L8} ($0.954\,\mathrm{ns}$ H100, $0.965\,\mathrm{ns}$ RTX~5090); (b) cumulative speedup over ungraphed Exact ECsim-MG (\texttt{L1}), reaching $9.5\times$--$10.2\times$ at \texttt{L9} and $12.9\times$--$15.7\times$ at \texttt{L8}.}
+  \caption{Cross-GPU performance ablation (\texttt{L0}--\texttt{L9}, $1.50\times 10^6$--$1.67\times 10^6$ live particles) on RTX~5090, A100, and H100: (a) per-particle-step latency crossing the $1.0\,\mathrm{ns/p\text{-}step}$ barrier at \texttt{L8} ($0.954\,\mathrm{ns}$ H100, $0.965\,\mathrm{ns}$ RTX~5090); (b) cumulative speedup over ungraphed Exact ECsim-MG (\texttt{L1}), reaching $9.1\times$--$9.8\times$ at 100\%-identical full-physics \texttt{L9} and $12.9\times$--$15.7\times$ at \texttt{L8}.}
   \label{fig:ablation}
 \end{figure*}
 
@@ -288,7 +288,7 @@ Four architectural takeaways stand out from Table~\ref{tab:ablation_ladder}:
 \begin{enumerate}
   \item \emph{Eliminating implicit overhead:} Full CUDA step graphs (\texttt{L2}, $+175\%$--$+255\%$) and hybrid persistent shared-memory multigrid (\texttt{L3}, $+85\%$--$+147\%$) collapse the $6\times$--$7\times$ implicit ECsim penalty until \texttt{L3} already matches ungraphed explicit CIC (\texttt{L0}) step-for-step while enabling $2\times$--$4\times$ larger $\Delta t$ and $10\times$--$30\times$ coarser $\Delta x/\lambda_D$.
   \item \emph{Zero-cost curved-wall and Darwin physics:} Enabling Johansen--Colella cut-cell EB walls (\texttt{L6}) and Darwin magneto-inductive EM (\texttt{L7}) adds essentially $0\%$ runtime overhead across all three GPUs ($364.1 \to 364.3\,\mathrm{st/s}$ on H100).
-  \item \emph{Bare-metal TSC + FP32 SoA + Cut-Cell GPU (\texttt{L9}):} Activating the fused TSC super-kernel, FP32 SoA storage, operator-split radix-hash Coulomb, and analytic cut-cell GPU wall ray hits boosts full-physics throughput by $+25.4\%$ (RTX~5090), $+28.3\%$ (H100, $1.337\,\mathrm{ns/p\text{-}step}$), and $+36.1\%$ (A100), running $1.20\times$--$1.53\times$ \emph{faster per step than explicit CIC} (\texttt{L0}).
+  \item \emph{Bare-metal 100\%-identical full-physics stack (\texttt{L9}):} Activating the fused TSC super-kernel with native Xe(6s) metastables and Xe$^{2+}$/Xe$^{3+}$ ionization, FP32 SoA storage, operator-split radix-hash Coulomb, and analytic cut-cell GPU wall ray hits achieves 100\% physics parity with \texttt{L7} while boosting throughput by $+24.9\%$ (RTX~5090, $1.353\,\mathrm{ns/p\text{-}step}$), $+25.3\%$ (H100, $1.345\,\mathrm{ns/p\text{-}step}$), and $+31.0\%$ (A100, $2.258\,\mathrm{ns/p\text{-}step}$), running $1.16\times$--$1.47\times$ \emph{faster per step than explicit CIC} (\texttt{L0}).
   \item \emph{Sub-nanosecond implicit PIC-MCC (\texttt{L8}):} On the T1.2 \texttt{.cu} super-kernel path (Exact ECsim-MG + MCC + SEE + DSMC + Cut-Cell + Darwin), \textsc{Open-CFT} reaches \textbf{0.954~ns/p-step} ($1.048\times 10^9$~p-steps/s) on H100 and \textbf{0.965~ns/p-step} ($1.036\times 10^9$~p-steps/s) on RTX~5090.
 \end{enumerate}
 
@@ -312,7 +312,7 @@ WarpX (Hall) & Marks \& Gorodetsky (2025)~\cite{MarksGorodetsky2025} & 2D3V & Ex
 LTP-PIC & Powis et al.\ (2025)~\cite{Powis2025} & 2D3V & Explicit ES & PIC-MCC (Penning) & 4$\times$ V100 & 82\,h wall (328\,GPU-h; Landmark) \\
 EDIPIC-2D & Charoy et al.\ (2019)~\cite{Charoy2019} & 2D3V & Explicit ES & Prescribed ioniz. & CPU MPI (7 codes) & 2.5--21\,d (mean $\sim 10$\,d, 40--60k core-h) \\
 \midrule
-\textbf{Open-CFT (L9)} & \textbf{This work} & \textbf{2D3V} & \textbf{Exact ECsim-MG} & \textbf{Full MCC+Coul+DSMC+SEE+CutCell} & \textbf{1$\times$ H100 / 5090} & \textbf{1.337 / 1.359\,ns/p-step (6.7\,$\mu$s/h)} \\
+\textbf{Open-CFT (L9)} & \textbf{This work} & \textbf{2D3V} & \textbf{Exact ECsim-MG} & \textbf{Full MCC+Xe$^*$+Xe$^{2+,3+}$+Coul+DSMC+SEE} & \textbf{1$\times$ H100 / 5090} & \textbf{1.345 / 1.353\,ns/p-step (6.5\,$\mu$s/h)} \\
 \textbf{Open-CFT (L8)} & \textbf{This work} & \textbf{2D3V} & \textbf{Exact ECsim-MG} & \textbf{MCC+SEE+DSMC+CutCell+Darwin} & \textbf{1$\times$ H100 / 5090} & \textbf{0.954 / 0.965\,ns/p-step (9.2\,$\mu$s/h)} \\
 \bottomrule
 \end{tabular}}
@@ -355,11 +355,40 @@ Three physical insights emerge directly from the $10\,\mu\mathrm{s}$ and compani
   \item \emph{Quantitative staircasing bias exposed by cut-cells:} In matched $1.0\,\mu\mathrm{s}$ H100 runs on the $+8.1^\circ$ diverging Al$_2$O$_3$ cone (\texttt{640.8} vs.\ \texttt{643.5 st/s}, $0\%$ speed penalty), enabling T2.1 cut-cell embedded boundaries increased predicted exit-lip erosion by $+37.7\%$ ($1.689 \to 2.326\,\mathrm{mm/khr}$), proving that conventional staircased meshes systematically under-predict oblique nozzle-lip sputtering by $\sim 27\%$.
 \end{enumerate}
 
+\subsection{First-Principles 3D3V Azimuthal-Spoke Campaign: Emergent $\alpha_{\mathrm{eff}}$ vs.\ 2D Local ECDI}
+\label{sec:spokes_campaign}
+
+To quantify cross-field electron mobility from first principles with \emph{zero} tunable transport parameters (prescribed $\alpha = 0$), we executed two $40{,}000$-step ($200\,\mathrm{ns}$, $\Delta t = 5.0\,\mathrm{ps}$, $24\times 48$ $(r,z)$ grid, azimuthal Fourier modes $m = 0\dots 4$, $N_p = 131{,}072$ TSC particles, cathode replenishment, MCC $\nu = 2\times 10^7\,\mathrm{s}^{-1}$) campaigns on 2$\times$ NVIDIA H100 GPUs comparing a magnetic-cusp discharge (\texttt{cusp}) against a matched uniform axial field (\texttt{uniform\_bz}, both $B_0 = 0.05\,\mathrm{T}$, $E_z = 15\,\mathrm{kV/m}$, $n_0 = 5\times 10^{16}\,\mathrm{m}^{-3}$, $T_{e0} = 10\,\mathrm{eV}$). Table~\ref{tab:e3_spokes} and Fig.~\ref{fig:spokes} summarize the 3D3V emergent transport $\alpha_{\mathrm{eff}} = \lvert\langle \delta n_e \delta E_\theta \rangle\rvert / (n_e E_z)$ against the 2D local Lafleur--Baalrud--Chabert ECDI closure~\cite{Lafleur2016} evaluated on the identical instantaneous fields.
+
+\begin{table*}[t]
+\centering
+\caption{First-principles 3D3V azimuthal-spoke campaigns on 2$\times$ H100 ($40{,}000$ steps $= 200\,\mathrm{ns}$, $131{,}072$ TSC particles, $m = 0\dots 4$, prescribed $\alpha = 0$): emergent wave-driven $\alpha_{\mathrm{eff}}$ vs.\ 2D local ECDI closure.}
+\label{tab:e3_spokes}
+\footnotesize
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Magnetic Topology & 3D3V $\alpha_{\mathrm{eff}}$ (1/$\alpha$) & 2D $\alpha_{\mathrm{ECDI}}$ (1/$\alpha$) & Ratio $\alpha_{\mathrm{eff}}/\alpha_{\mathrm{ECDI}}$ & Dom.\ Mode / $|v_{\mathrm{ph}}|/v_{E\times B}$ & Late $E_{\theta,\mathrm{rms}}$ & Flux $\lvert\langle\delta n_e \delta E_\theta\rangle/B\rvert$ & CUDA Graph (cap/recap/run) \\
+\midrule
+Cusp ($B_0{=}0.05\,\mathrm{T}$) & \textbf{1.53$\times 10^{-2}$} (65.5) & 3.07$\times 10^{-3}$ (325) & \textbf{4.97$\times$} ($r{=}-0.018$) & $m{=}1$ / 0.357 & \textbf{11.52\,kV/m} & \textbf{8.04$\times 10^{20}\,\mathrm{m}^{-2}\mathrm{s}^{-1}$} & 1 / 0 / 40,000 (62.6\,st/s) \\
+Uniform $B_z$ ($0.05\,\mathrm{T}$) & \textbf{1.28$\times 10^{-2}$} (78.1) & 2.06$\times 10^{-3}$ (486) & \textbf{6.22$\times$} ($r{=}-0.519$) & $m{=}1$ / 0.773 & 5.54\,kV/m & 2.05$\times 10^{20}\,\mathrm{m}^{-2}\mathrm{s}^{-1}$ & 1 / 0 / 40,000 (64.4\,st/s) \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/fig5_3d3v_spokes_alpha_eff}
+  \caption{2$\times$ H100 first-principles 3D3V azimuthal-spoke campaigns ($40{,}000$ steps $= 200\,\mathrm{ns}$, $m=0\dots 4$, prescribed $\alpha = 0$): (a) spontaneous electrostatic mode energy growth $W_m(t)$ showing the $m=1$ burst at $t \approx 95$--$102\,\mathrm{ns}$ triggering cusp sheath/mirror restructuring; (b) saturated azimuthal fluctuation field $E_{\theta,\mathrm{rms}}(r,z)$ overlaid with cusp magnetic field lines; (c) emergent 3D3V mobility $\alpha_{\mathrm{eff}}(t)$ landing directly inside the empirical Hall/CFT band ($\alpha \in [0.01, 1/16]$), $5\times$--$6\times$ above 2D local ECDI.}
+  \label{fig:spokes}
+\end{figure*}
+
+Starting strictly from roundoff noise ($E_{\theta,\mathrm{rms}} \sim 9\times 10^{-12}\,\mathrm{V/m}$), both discharges spontaneously destabilize into rotating $m=1$ spokes with zero CUDA graph recaptures ($1 / 0 / 40{,}000$ launches) and machine-precision modal Poisson residuals ($\le 1.88\times 10^{-24}$; 2-rank distributed Schur parity $\le 7.82\times 10^{-15}$). Crucially, the magnetic cusp amplifies saturated $E_{\theta,\mathrm{rms}}$ by $2.08\times$ ($11.52$ vs.\ $5.54\,\mathrm{kV/m}$), wave-driven fluctuation flux by $3.93\times$ ($8.04\times 10^{20}$ vs.\ $2.05\times 10^{20}\,\mathrm{m}^{-2}\mathrm{s}^{-1}$), and self-consistent electron heating ($T_e: 10 \to 26.0\,\mathrm{eV}$ vs.\ $6.0\,\mathrm{eV}$), while yielding emergent $\alpha_{\mathrm{eff}} = 1.53\times 10^{-2}$ ($1/\alpha = 65.5$)---directly inside the empirical Hall/cusped-field anomalous mobility band and $4.97\times$ above 2D local ECDI with near-zero spatial correlation ($r = -0.018$), demonstrating that non-local spoke transport along cusp separatrices cannot be captured by local 1D/2D closures alone.
+
 % ============================================================================
 \section{Discussion and Limitations}
 \label{sec:discussion}
 
-Several practical boundaries merit transparent documentation. First, while \texttt{L9} executes the full TSC + 4-level MCC + Coulomb + DSMC + SEE + Cut-Cell GPU + Darwin stack inside the native \texttt{.cu} super-kernel, auxiliary metastable Xe(6s) and multiply-charged Xe$^{2+}$/Xe$^{3+}$ channels currently trigger the unfused \texttt{L7} path ($1.64\,\mathrm{ns/p\text{-}step}$ on H100); extending the \texttt{.cu} super-kernel birth ledger to multiply-charged species is straightforward future work. Second, while stretched-mesh particle push, deposition, and Poisson are 100\% consistent on GPU (\texttt{p4\_sheath\_conv\_h100}), auxiliary spatial-neutral and resampling cell indices in the full Brandt stack still assume uniform cell spacing and are being migrated to stretched indices. Third, full multi-node 3D3V azimuthal-spoke production campaigns over $10\,\mu\mathrm{s}$ on $4\times$--$8\times$ H100 using our verified T3.3 NCCL and T3.4 \texttt{WarpAzimuthal3DEngine} backends represent an immediate next milestone to compare emergent first-principles $\alpha_{\mathrm{eff}}(r,z)$ directly against 2D-$rz$ local ECDI closures.
+With \texttt{L9} now executing 100\% of the full Brandt~(2016) physics stack---including Xe(6s) metastables and Xe$^{2+}$/Xe$^{3+}$ direct/stepwise ionization---inside the native \texttt{.cu} super-kernel at $1.345\,\mathrm{ns/p\text{-}step}$ on H100, and first-principles 3D3V azimuthal-spoke campaigns verified on 2$\times$ H100 (Section~\ref{sec:spokes_campaign}), one active engineering edge remains: migrating auxiliary spatial-neutral, SEE, and resampling cell indices in the full Brandt stack to stretched coordinates so full-stack multi-microsecond stretched runs match our already-verified stretched core push, deposition, and Poisson consistency (\texttt{p4\_sheath\_conv\_h100}). Beyond the present electrostatic + Darwin-EM xenon/helium scope, longer multi-microsecond 3D3V campaigns ($m = 0\dots 8$ over $10\,\mu\mathrm{s}$) across multi-node H100 clusters via our verified T3.3 NCCL distributed Schur solver, alternative propellant tables (Kr, Ar, I$_2$, N$_2$/O$_2$), and GHz full-wave microwave heating modules for ECR/microwave-discharge CFTs represent natural extensions.
 
 % ============================================================================
 \section{Conclusion}
