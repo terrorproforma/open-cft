@@ -405,61 +405,59 @@ def make_fig6_3d_cartesian_spoke() -> None:
     fig = plt.figure(figsize=(12.4, 4.15))
 
     # Explicit non-overlapping axes layout for crisp alignment between 3D and 2D panels
-    ax3d = fig.add_axes([0.00, 0.20, 0.37, 0.72], projection="3d")
+    ax3d = fig.add_axes([0.00, 0.20, 0.37, 0.72], projection="3d", computed_zorder=False)
     ax3d.set_facecolor("none")
 
-    # 1) Outer shell (r = 3.7 mm) with front-facing 95-deg cutaway aimed directly at camera (azim=-52)
-    # Camera looks from (-x, +y) toward origin along +z; cutaway opens theta in [-0.82*pi, -0.30*pi]
-    th_open_lo, th_open_hi = -0.82 * np.pi, -0.28 * np.pi
-    th_shell = np.linspace(th_open_hi, th_open_lo + 2.0 * np.pi, 108)
-    z_shell = np.linspace(0.25, zmax - 0.25, 72)
-    TH_s, Z_s = np.meshgrid(th_shell, z_shell)
-    R_s = np.full_like(TH_s, 3.72)
-    V_s = eval_dphi(R_s, TH_s, Z_s)
+    # Draw in strict back-to-front order (computed_zorder=False eliminates matplotlib painter artifacts!)
+    # Camera is at elev=22, azim=-52 -> viewing direction looks from (+z, -x, +y) toward origin.
+    # For cylinder along z (x_plot=z, y_plot=x, z_plot=y), front-facing theta is near [-0.78*pi, +0.22*pi].
+    r_surf = rmax  # exact physical bore radius r = 4.0 mm (zero gap to wireframe rings)
+    z_cyl = np.linspace(0.25, zmax - 0.25, 80)
+
+    # Exact camera-facing hemisphere for elev=22 deg, azim=-52 deg:
+    # Camera vector in (x_plot=z, y_plot=x, z_plot=y) is (cos22*cos(-52), cos22*sin(-52), sin22) = (+0.57, -0.73, +0.37)
+    # -> center of visible cylinder face in (x, y) is theta_cam = atan2(+0.37, -0.73) = +0.85*pi!
+    # -> exact visible front silhouette is [theta_cam - pi/2, theta_cam + pi/2] = [0.35*pi, 1.35*pi]
+    th_lo, th_hi = 0.35 * np.pi, 1.35 * np.pi
+    th_back = np.linspace(th_hi, th_lo + 2.0 * np.pi, 72)
+    TH_b, Z_b = np.meshgrid(th_back, z_cyl)
+    R_b = np.full_like(TH_b, r_surf)
     ax3d.plot_surface(
-        Z_s, R_s * np.cos(TH_s), R_s * np.sin(TH_s),
-        facecolors=cmap(norm(V_s)),
-        rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.96,
+        Z_b, R_b * np.cos(TH_b), R_b * np.sin(TH_b),
+        facecolors=cmap(norm(eval_dphi(R_b, TH_b, Z_b))),
+        rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False, zorder=1,
     )
 
-    # 2) Two internal cutaway meridional wedges exposed to the viewer
-    r_cut = np.linspace(0.0, 3.72, 36)
-    z_cut = np.linspace(0.25, zmax - 0.25, 64)
-    R_c, Z_c = np.meshgrid(r_cut, z_cut)
-    for th0 in (th_open_lo, th_open_hi):
-        TH_c = np.full_like(R_c, th0)
-        V_c = eval_dphi(R_c, TH_c, Z_c)
-        ax3d.plot_surface(
-            Z_c, R_c * np.cos(TH_c), R_c * np.sin(TH_c),
-            facecolors=cmap(norm(V_c)),
-            rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.99,
-        )
+    # 2) Front half of cylindrical shell (drawn second, zorder=2)
+    th_front = np.linspace(th_lo, th_hi, 72)
+    TH_f, Z_f = np.meshgrid(th_front, z_cyl)
+    R_f = np.full_like(TH_f, r_surf)
+    ax3d.plot_surface(
+        Z_f, R_f * np.cos(TH_f), R_f * np.sin(TH_f),
+        facecolors=cmap(norm(eval_dphi(R_f, TH_f, Z_f))),
+        rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False, zorder=2,
+    )
 
-    # 3) Exit-end circular disk slice at z = 7.75 mm
-    r_cap = np.linspace(0.0, 3.72, 36)
-    th_cap = np.linspace(0.0, 2.0 * np.pi, 96)
+    # 3) Exit-end circular disk slice at z = 7.75 mm (exact match at r = rmax, drawn cleanly on top, zorder=4)
+    r_cap = np.linspace(0.0, r_surf, 44)
+    th_cap = np.linspace(0.0, 2.0 * np.pi, 128)
     R_e, TH_e = np.meshgrid(r_cap, th_cap)
     Z_e = np.full_like(R_e, zmax - 0.25)
-    V_e = eval_dphi(R_e, TH_e, Z_e)
     ax3d.plot_surface(
         Z_e, R_e * np.cos(TH_e), R_e * np.sin(TH_e),
-        facecolors=cmap(norm(V_e)),
-        rstride=1, cstride=1, linewidth=0, antialiased=True, shade=False, alpha=0.96,
+        facecolors=cmap(norm(eval_dphi(R_e, TH_e, Z_e))),
+        rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False, zorder=4,
     )
 
-    # 4) Outer bore wireframe rings (anode, cusp midplane z=4mm highlighted, exit)
-    th_ring = np.linspace(0.0, 2.0 * np.pi, 120)
-    for zr, col, lw, ls in [
-        (0.25, "#333333", 1.1, "-"),
-        (4.0, "#111111", 1.9, "--"),
-        (zmax - 0.25, "#333333", 1.1, "-"),
-    ]:
-        ax3d.plot(
-            np.full_like(th_ring, zr),
-            rmax * np.cos(th_ring),
-            rmax * np.sin(th_ring),
-            color=col, lw=lw, ls=ls, zorder=10,
-        )
+    # 4) Exact bore-radius rings (front arcs matching exact cylinder silhouette + full exit rim)
+    th_full = np.linspace(0.0, 2.0 * np.pi, 160)
+    th_vis = np.linspace(th_lo, th_hi, 100)
+    ax3d.plot(np.full_like(th_vis, 0.25), r_surf * np.cos(th_vis), r_surf * np.sin(th_vis),
+              color="#222222", lw=1.3, ls="-", zorder=6)
+    ax3d.plot(np.full_like(th_vis, 4.0), r_surf * np.cos(th_vis), r_surf * np.sin(th_vis),
+              color="#111111", lw=2.2, ls="--", zorder=6)
+    ax3d.plot(np.full_like(th_full, zmax - 0.25), r_surf * np.cos(th_full), r_surf * np.sin(th_full),
+              color="#111111", lw=1.6, ls="-", zorder=6)
     ax3d.text2D(0.49, 0.90, "Cusp ($z=4$ mm)", transform=ax3d.transAxes,
                 fontsize=7.8, fontweight="bold", color="#111111", ha="center")
 
@@ -477,7 +475,7 @@ def make_fig6_3d_cartesian_spoke() -> None:
     ax3d.xaxis.pane.fill = False
     ax3d.yaxis.pane.fill = False
     ax3d.zaxis.pane.fill = False
-    fig.text(0.185, 0.915, r"(a) 3D Cartesian Cutaway $\delta\phi(x,y,z)$ ($t=200\,$ns)",
+    fig.text(0.185, 0.915, r"(a) 3D Cartesian Volume $\delta\phi(x,y,z)$ ($t=200\,$ns)",
              ha="center", va="bottom", fontsize=9.8, fontweight="bold")
 
     # Panels (b)-(d): End-on Cartesian (x, y) slices at z = 2.0, 4.0, 6.0 mm
@@ -525,6 +523,100 @@ def make_fig6_3d_cartesian_spoke() -> None:
     _save(fig, "fig6_3d_cartesian_spoke")
 
 
+def make_fig7_2d_thruster_fields() -> None:
+    """2D full-cross-section (mirrored r in [-5.1, +5.1] mm) thruster field maps from 10 us H100 runs."""
+    straight_p = REPO_ROOT / "scratch/gcp_sota_10us_results/sota_straight_10us/latest_snapshot.json"
+    diverg_p = REPO_ROOT / "scratch/gcp_sota_10us_results/sota_diverging_10us/latest_snapshot.json"
+    if not (straight_p.exists() and diverg_p.exists()):
+        print("[fig] skipping fig7_2d_thruster_fields (missing 10 us H100 snapshots)")
+        return
+
+    snaps = [
+        ("Straight $0^\\circ$ Al$_2$O$_3$", json.loads(straight_p.read_text(encoding="utf-8"))),
+        ("Diverging $+8.1^\\circ$ Al$_2$O$_3$", json.loads(diverg_p.read_text(encoding="utf-8"))),
+    ]
+
+    fig, axes = plt.subplots(2, 3, figsize=(12.2, 5.2), sharex=True, sharey=True)
+
+    def mirror(arr: np.ndarray) -> np.ndarray:
+        # arr shape (nr, nz) with r[0] == 0 -> mirrored (-r[-1..1], 0, r[1..])
+        return np.vstack([arr[:0:-1, :], arr])
+
+    col_specs = [
+        ("phi_v", r"Plasma Potential $\phi(r,z)$ (V)", "turbo", 0.0, 420.0, False),
+        ("n_e_m3", r"Electron Density $\log_{10} n_e$ ($\mathrm{m}^{-3}$)", "inferno", 15.0, 18.2, True),
+        ("ion_speed_kms", r"Ion Exhaust Speed $|v_i|$ (km/s)", "viridis", 0.0, 26.0, False),
+    ]
+
+    for row_idx, (row_title, snap) in enumerate(snaps):
+        geom = snap["geometry"]
+        r_pos = np.asarray(geom["r_mm"], dtype=float)
+        z_mm = np.asarray(geom["z_mm"], dtype=float)
+        r_full = np.concatenate([-r_pos[:0:-1], r_pos])
+        Z, R = np.meshgrid(z_mm, r_full)
+
+        pmask = np.asarray(geom["plasma_mask"], dtype=float) > 0.5
+        pmask_full = mirror(pmask.astype(float)) > 0.5
+        psi_full = mirror(np.asarray(snap["fields"]["psi"], dtype=float))
+
+        # Ceramic wall polygon (upper + mirrored lower)
+        z_exit = float(geom["z_exit_mm"])
+        z_cone = float(geom["cone_start_z_mm"])
+        r_bore = float(geom["bore_r_mm"])
+        r_exit = float(geom["exit_r_mm"])
+        r_outer = float(r_pos[-1])
+
+        psi_pos = np.abs(psi_full)
+        psi_max = float(np.percentile(psi_pos[pmask_full], 96))
+        psi_levels = np.linspace(0.04 * psi_max, 0.95 * psi_max, 9)
+
+        for col_idx, (fkey, ctitle, cmap_name, vmin, vmax, is_log) in enumerate(col_specs):
+            ax = axes[row_idx, col_idx]
+            raw = np.asarray(snap["fields"][fkey], dtype=float)
+            val = mirror(raw)
+            if is_log:
+                val = np.log10(np.maximum(val, 1.0e13))
+            # Mask ceramic/body solid region for density and ion speed; keep potential visible across ceramic!
+            if fkey != "phi_v":
+                val = np.ma.masked_where(~pmask_full, val)
+                ax.set_facecolor("#2b2d30")
+
+            im = ax.pcolormesh(Z, R, val, shading="auto", cmap=cmap_name, vmin=vmin, vmax=vmax)
+
+            # Magnetic flux contours (cusp field lines)
+            ax.contour(Z, R, np.abs(psi_full), levels=psi_levels, colors="#ffffff", linewidths=0.55, alpha=0.55)
+
+            # Draw ceramic chamber wall silhouette cleanly on top and bottom
+            for sgn in (1.0, -1.0):
+                wall_z = [0.0, z_cone, z_exit, z_exit, 0.0, 0.0]
+                wall_r = [sgn * r_bore, sgn * r_bore, sgn * r_exit, sgn * r_outer, sgn * r_outer, sgn * r_bore]
+                if fkey == "phi_v":
+                    ax.plot(wall_z[:3], wall_r[:3], color="#111111", lw=1.6)
+                    ax.plot([z_exit, z_exit], [sgn * r_exit, sgn * r_outer], color="#111111", lw=1.4)
+                else:
+                    ax.fill(wall_z, wall_r, facecolor="#3f434a", edgecolor="#d4d7dd", lw=1.1, hatch="///", alpha=0.92, zorder=4)
+
+            # Mark cusp planes
+            for zc_mm in geom.get("cusp_planes_mm", []):
+                ax.axvline(zc_mm, color="#ffffff", lw=0.6, ls=":", alpha=0.45, zorder=5)
+
+            ax.set_xlim(0.0, float(z_mm[-1]))
+            ax.set_ylim(-r_outer, r_outer)
+            ax.grid(False)
+            if row_idx == 0:
+                ax.set_title(ctitle, fontsize=9.6, pad=6)
+            if row_idx == 1:
+                ax.set_xlabel("Axial position $z$ (mm)", fontsize=8.5)
+            if col_idx == 0:
+                ax.set_ylabel(f"{row_title}\n$r$ (mm)", fontsize=8.2)
+            # Per-column colorbar below bottom row
+            if row_idx == 1:
+                cbar = fig.colorbar(im, ax=axes[:, col_idx], orientation="horizontal", fraction=0.06, pad=0.14, aspect=26)
+                cbar.ax.tick_params(labelsize=7.6)
+
+    _save(fig, "fig7_2d_thruster_fields")
+
+
 def main() -> None:
     make_fig1_energy_conservation()
     make_fig2_turner2013()
@@ -532,7 +624,8 @@ def main() -> None:
     make_fig4_sheath_and_brandt()
     make_fig5_3d3v_spokes()
     make_fig6_3d_cartesian_spoke()
-    print("[done] all 6 publication figures generated.")
+    make_fig7_2d_thruster_fields()
+    print("[done] all 7 publication figures generated.")
 
 
 if __name__ == "__main__":

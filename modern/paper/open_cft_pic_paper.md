@@ -119,6 +119,8 @@ Compared against Marks & Gorodetsky (2025) (WarpX explicit electrostatic 2D Hall
 
 ![Figure 4: Stretched Sheath Convergence and 4x H100 10 us Brandt Micro-HEMPT Campaign](./figures/fig4_sheath_and_brandt10us.png)
 
+![Figure 7: 2D Thruster Field Visualizations (Potential, Electron Density, Ion Speed) from 10 us H100 Runs](./figures/fig7_2d_thruster_fields.png)
+
 | Configuration (`2.5M` steps = `10.0 µs`, H100) | Thrust `F` (µN) | `I_d` (mA) | `θ_90` | Peak Erosion (mm/khr) | Peak `z` (mm) | 1 mm Life (hr) | Breathing `f` (mod.) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Straight `0°`, Al₂O₃ (`ε_r=9.8`) | `8.96 ± 0.41` | `8.91` | `61.6°` | `0.075` | `2.75` (C1) | `13,355` | `121.3 kHz` (`31.8%`) |
