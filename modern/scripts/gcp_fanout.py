@@ -11,9 +11,10 @@ Strict isolation from Weldsim:
   * Enforces mandatory Windows ``gcloud.cmd`` env vars and bounded subprocess timeouts
 
 Usage:
-  python modern/scripts/gcp_fanout.py submit --gpu a100 --region us-central1 --cases all
-  python modern/scripts/gcp_fanout.py status --manifest <path>
-  python modern/scripts/gcp_fanout.py fetch  --manifest <path> --out-dir <dir>
+  python modern/scripts/gcp_fanout.py submit   --gpu a100 --region us-central1 --cases all --manifest <path> [--dry-run]
+  python modern/scripts/gcp_fanout.py test-gpu --gpu a100 --region us-central1 --shards 4 [--manifest <path>] [--dry-run]
+  python modern/scripts/gcp_fanout.py status   --manifest <path>
+  python modern/scripts/gcp_fanout.py fetch    --manifest <path> --out-dir <dir>
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -332,6 +334,174 @@ DEFAULT_ECSIM_SWEEP: list[dict[str, Any]] = [
             "--keeper-v", "15.0", "--keeper-r", "2.0",
         ],
     },
+    {
+        "id": "t1_speed_diverging_1us",
+        "label": "Tier 1 Speed Benchmark (1us, T1.1+T1.3): Diverging +8.1deg Al2O3 + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016-divergent",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
+    {
+        "id": "t1_speed_straight_1us",
+        "label": "Tier 1 Speed Benchmark (1us, T1.1+T1.3): Straight 0deg Al2O3 + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
+    {
+        "id": "t1_super_diverging_1us",
+        "label": "Tier 1 Full Speed Benchmark (1us, T1.1+T1.2+T1.3): Diverging +8.1deg Al2O3 + CudaSuperParticle + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016-divergent",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--cuda-super-particle", "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
+    {
+        "id": "t2_cutcell_diverging_1us",
+        "label": "Tier 2.1 Smooth Cut-Cell (1us): Diverging +8.1deg Al2O3 + Cut-Cell + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016-divergent",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--cut-cell", "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
+    {
+        "id": "t2_stretched_straight_1us",
+        "label": "Tier 2.2 Sheath-Stretched Mesh (1us): Straight 0deg Al2O3 + Stretch(beta=2.5) + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--stretched-mesh", "--stretch-r-beta", "2.5", "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
+    {
+        "id": "t2_darwin_em_straight_1us",
+        "label": "Tier 2.3 Darwin Magneto-Inductive EM (1us): Straight 0deg Al2O3 + Darwin-EM + AsyncSync(250) (dt=4ps)",
+        "design": "brandt2016",
+        "cathode_preset": "brandt-farfield",
+        "grid_scale": 2,
+        "dt_ps": 4.0,
+        "macro_weight": "4.5e4",
+        "neutral_weight_mult": "500",
+        "dielectric_epsr": 9.8,
+        "target_us": 1.0,
+        "batch_steps": 4000,
+        "frame_every": 100000,
+        "ckpt_every": 200000,
+        "extra_args": [
+            "--ecsim-c", "0.5", "--ecsim-solver", "mg",
+            "--shape-order", "2", "--pusher-mode", "exact_angle",
+            "--mixed-precision", "--fast-atomic-append",
+            "--particle-sort-interval", "200", "--cuda-smem-deposit",
+            "--resample-interval", "500",
+            "--enforce-scl-see", "--dsmc-nn",
+            "--local-ecdi", "--ecdi-c", "2.0", "--ecdi-alpha-min", "0.25", "--ecdi-interval", "10",
+            "--sputtering", "--sputter-material", "Al2O3", "--wall-thickness-mm", "1.0",
+            "--rlc-circuit", "--rlc-r", "10.0", "--rlc-l-uh", "100.0", "--rlc-c-uf", "0.1",
+            "--keeper-v", "15.0", "--keeper-r", "2.0",
+            "--darwin-em", "--async-sync", "--device-sync-steps", "250",
+        ],
+    },
 ]
 
 
@@ -367,7 +537,7 @@ def _git_short_sha() -> str:
     return res.stdout.strip()
 
 
-def package_and_upload_code() -> tuple[str, str]:
+def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
     """Pack minimal open-cft source + Brandt field data into a tarball and upload to GCS."""
 
     sha = _git_short_sha()
@@ -384,6 +554,8 @@ def package_and_upload_code() -> tuple[str, str]:
         "modern/experiments/pic2d_external_validation_v0",
         "modern/data",
     ]
+    if include_tests:
+        include_paths.append("modern/tests")
     exclude_parts = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "runs", "checkpoints"}
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -406,6 +578,78 @@ def package_and_upload_code() -> tuple[str, str]:
         print(f"[bundle] Packed {tar_path.name} ({size_mb:.2f} MiB) -> {gcs_uri}", flush=True)
         _run_gcloud(["storage", "cp", str(tar_path), gcs_uri, f"--project={GCP_PROJECT}"], timeout_s=180)
     return gcs_uri, bundle_name
+
+
+def discover_pic2d_test_files(
+    tests_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Discover and deterministically sort PIC2D pytest modules as POSIX paths relative to repo_root."""
+
+    root = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    tdir = (tests_dir if tests_dir is not None else (root / "modern" / "tests" / "pic2d")).resolve()
+    if not tdir.exists():
+        raise FileNotFoundError(f"Tests directory not found: {tdir}")
+    return sorted(
+        p.relative_to(root).as_posix()
+        for p in tdir.rglob("test_*.py")
+        if p.is_file()
+    )
+
+
+def shard_test_files(test_files: list[str], num_shards: int) -> list[list[str]]:
+    """Deterministically partition ``test_files`` into ``num_shards`` disjoint, balanced shards."""
+
+    if isinstance(num_shards, bool) or int(num_shards) < 1:
+        raise ValueError(f"num_shards must be a positive integer, got {num_shards!r}")
+    n = int(num_shards)
+    ordered = sorted(str(f) for f in test_files)
+    if len(set(ordered)) != len(ordered):
+        raise ValueError("Duplicate test file entries found in test_files")
+    shards: list[list[str]] = [[] for _ in range(n)]
+    for idx, rel_path in enumerate(ordered):
+        shards[idx % n].append(rel_path)
+    return shards
+
+
+def _build_vertex_job_spec(
+    *,
+    gpu_info: dict[str, Any],
+    image_uri: str,
+    cmd: list[str],
+    cmd_args: list[str],
+    timeout_s: int,
+) -> dict[str, Any]:
+    return {
+        "workerPoolSpecs": [
+            {
+                "machineSpec": {
+                    "machineType": gpu_info["machineType"],
+                    "acceleratorType": gpu_info["acceleratorType"],
+                    "acceleratorCount": gpu_info["acceleratorCount"],
+                },
+                "replicaCount": 1,
+                "diskSpec": {
+                    "bootDiskType": "pd-ssd",
+                    "bootDiskSizeGb": 200,
+                },
+                "containerSpec": {
+                    "imageUri": image_uri,
+                    "command": cmd,
+                    "args": cmd_args,
+                    "env": [
+                        {"name": "WARP_CACHE_PATH", "value": "/tmp/warp_cache"},
+                        {"name": "PYTHONUNBUFFERED", "value": "1"},
+                    ],
+                },
+            }
+        ],
+        "scheduling": {
+            "timeout": f"{int(timeout_s)}s",
+            "strategy": "SPOT",
+            "disableRetries": True,
+        },
+    }
 
 
 def _build_remote_bootstrap_cmd(
@@ -450,7 +694,84 @@ def _build_remote_bootstrap_cmd(
     return ["bash", "-lc"], [bash_script]
 
 
-def submit_sweep(args: argparse.Namespace) -> None:
+def _build_pytest_shard_cmd(
+    bundle_name: str,
+    shard_index: int,
+    num_shards: int,
+    shard_files: list[str],
+    run_prefix: str,
+    extra_pytest_args: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    shard_id = f"shard_{shard_index:02d}_of_{num_shards:02d}"
+    gcs_shard_dir = f"/gcs/{GCS_BUCKET}/{run_prefix}/{shard_id}"
+    gcs_bundle = f"/gcs/{GCS_BUCKET}/code/{bundle_name}"
+    pytest_args = [
+        "-c", "modern/pyproject.toml",
+        "--junitxml=/tmp/pytest_out/junit.xml",
+        "-o", "cache_dir=/tmp/pytest_cache",
+        "-v",
+        *(extra_pytest_args or []),
+        *shard_files,
+    ]
+    quoted_pytest = " ".join(json.dumps(a) for a in pytest_args)
+    summary_py = (
+        "import json, pathlib, sys, xml.etree.ElementTree as ET\n"
+        "p = pathlib.Path('/tmp/pytest_out/junit.xml')\n"
+        "rc = int(sys.argv[1])\n"
+        "wall_s = float(sys.argv[2])\n"
+        "tests = failures = errors = skipped = 0\n"
+        "time_s = 0.0\n"
+        "if p.exists():\n"
+        "    root = ET.parse(p).getroot()\n"
+        "    suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))\n"
+        "    for s in suites:\n"
+        "        tests += int(s.attrib.get('tests', 0))\n"
+        "        failures += int(s.attrib.get('failures', 0))\n"
+        "        errors += int(s.attrib.get('errors', 0))\n"
+        "        skipped += int(s.attrib.get('skipped', 0))\n"
+        "        time_s += float(s.attrib.get('time', 0.0))\n"
+        "out = {\n"
+        f"    'shard_index': {int(shard_index)},\n"
+        f"    'num_shards': {int(num_shards)},\n"
+        f"    'shard_id': {shard_id!r},\n"
+        f"    'test_files': {list(shard_files)!r},\n"
+        "    'returncode': rc,\n"
+        "    'tests': tests,\n"
+        "    'passed': max(0, tests - failures - errors - skipped),\n"
+        "    'failures': failures,\n"
+        "    'errors': errors,\n"
+        "    'skipped': skipped,\n"
+        "    'junit_time_s': round(time_s, 3),\n"
+        "    'wall_s': round(wall_s, 3),\n"
+        "}\n"
+        "pathlib.Path('/tmp/pytest_out/summary.json').write_text(json.dumps(out, indent=2), encoding='utf-8')\n"
+    )
+    bash_script = (
+        "set -euo pipefail; "
+        'export PATH="/usr/local/nvidia/bin:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"; '
+        'export LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH:-}"; '
+        'export PYTHONPATH="/tmp/opencft_work/modern/src:/tmp/opencft_work/modern:${PYTHONPATH:-}"; '
+        "mkdir -p /tmp/opencft_work /tmp/pytest_out /tmp/pytest_cache /tmp/warp_cache; "
+        f"tar -xzf {json.dumps(gcs_bundle)} -C /tmp/opencft_work; "
+        "cd /tmp/opencft_work; "
+        "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true; fi; "
+        "t0=$(date +%s); "
+        "set +e; "
+        f"python3 -m pytest {quoted_pytest} 2>&1 | tee /tmp/pytest_out/pytest.log; "
+        'rc=${PIPESTATUS[0]}; '
+        "set -e; "
+        "t1=$(date +%s); wall_s=$((t1 - t0)); "
+        f"python3 -c {shlex.quote(summary_py)} \"$rc\" \"$wall_s\"; "
+        f"mkdir -p {json.dumps(gcs_shard_dir)}; "
+        f"for f in junit.xml summary.json pytest.log; do "
+        f"  if [ -f \"/tmp/pytest_out/$f\" ]; then cp \"/tmp/pytest_out/$f\" {json.dumps(gcs_shard_dir)}/\"$f\"; fi; "
+        "done; "
+        'exit "$rc"'
+    )
+    return ["bash", "-lc"], [bash_script]
+
+
+def submit_sweep(args: argparse.Namespace) -> dict[str, Any]:
     gpu_info = GPU_SPECS[args.gpu]
     region = args.region
     if region not in gpu_info["regions"]:
@@ -462,13 +783,20 @@ def submit_sweep(args: argparse.Namespace) -> None:
     if not cases:
         raise SystemExit(f"No matching cases for --cases={args.cases!r}")
 
-    gcs_bundle_uri, bundle_name = package_and_upload_code()
+    dry_run = bool(getattr(args, "dry_run", False))
     stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    if dry_run:
+        bundle_name = f"opencft_dryrun_{stamp}.tar.gz"
+        gcs_bundle_uri = f"gs://{GCS_BUCKET}/code/{bundle_name}"
+    else:
+        gcs_bundle_uri, bundle_name = package_and_upload_code()
+
     run_prefix = f"runs/ecsim_{stamp}"
     timeout_s = int(args.timeout_s)
     max_est_usd = len(cases) * gpu_info["spot_rate_usd_hr"] * (timeout_s / 3600.0)
+    mode_tag = "[dry-run]" if dry_run else "[submit]"
     print(
-        f"[submit] Launching {len(cases)} parallel Vertex AI SPOT jobs on {args.gpu.upper()} ({region}) | "
+        f"{mode_tag} Launching {len(cases)} parallel Vertex AI SPOT jobs on {args.gpu.upper()} ({region}) | "
         f"timeout={timeout_s}s | worst-case cap=${max_est_usd:.2f} USD",
         flush=True,
     )
@@ -477,53 +805,34 @@ def submit_sweep(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         for case in cases:
             cmd, cmd_args = _build_remote_bootstrap_cmd(bundle_name, case, run_prefix)
-            spec = {
-                "workerPoolSpecs": [
-                    {
-                        "machineSpec": {
-                            "machineType": gpu_info["machineType"],
-                            "acceleratorType": gpu_info["acceleratorType"],
-                            "acceleratorCount": gpu_info["acceleratorCount"],
-                        },
-                        "replicaCount": 1,
-                        "diskSpec": {
-                            "bootDiskType": "pd-ssd",
-                            "bootDiskSizeGb": 200,
-                        },
-                        "containerSpec": {
-                            "imageUri": image_uri,
-                            "command": cmd,
-                            "args": cmd_args,
-                            "env": [
-                                {"name": "WARP_CACHE_PATH", "value": "/tmp/warp_cache"},
-                                {"name": "PYTHONUNBUFFERED", "value": "1"},
-                            ],
-                        },
-                    }
-                ],
-                "scheduling": {
-                    "timeout": f"{timeout_s}s",
-                    "strategy": "SPOT",
-                    "disableRetries": True,
-                },
-            }
-            spec_path = Path(tmpdir) / f"{case['id']}.spec.json"
-            spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-            display_name = f"opencft-{case['id'].replace('_', '-')}-{stamp}"[:63]
-            job_name = _run_gcloud(
-                [
-                    "ai", "custom-jobs", "create",
-                    f"--project={GCP_PROJECT}",
-                    f"--region={region}",
-                    f"--display-name={display_name}",
-                    "--labels=venue=opencft,project=opencft",
-                    f"--config={spec_path}",
-                    "--format=value(name)",
-                ],
-                timeout_s=180,
+            spec = _build_vertex_job_spec(
+                gpu_info=gpu_info,
+                image_uri=image_uri,
+                cmd=cmd,
+                cmd_args=cmd_args,
+                timeout_s=timeout_s,
             )
-            print(f"  [launched] {case['id']} -> {job_name}", flush=True)
-            jobs.append({
+            display_name = f"opencft-{case['id'].replace('_', '-')}-{stamp}"[:63]
+            if dry_run:
+                job_name = f"dryrun/{region}/{display_name}"
+                print(f"  [dry-run] {case['id']} -> {display_name} (gs://{GCS_BUCKET}/{run_prefix}/{case['id']})", flush=True)
+            else:
+                spec_path = Path(tmpdir) / f"{case['id']}.spec.json"
+                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                job_name = _run_gcloud(
+                    [
+                        "ai", "custom-jobs", "create",
+                        f"--project={GCP_PROJECT}",
+                        f"--region={region}",
+                        f"--display-name={display_name}",
+                        "--labels=venue=opencft,project=opencft",
+                        f"--config={spec_path}",
+                        "--format=value(name)",
+                    ],
+                    timeout_s=180,
+                )
+                print(f"  [launched] {case['id']} -> {job_name}", flush=True)
+            job_entry: dict[str, Any] = {
                 "id": case["id"],
                 "label": case["label"],
                 "job_name": job_name,
@@ -532,11 +841,14 @@ def submit_sweep(args: argparse.Namespace) -> None:
                 "spot_rate_usd_hr": gpu_info["spot_rate_usd_hr"],
                 "gcs_dir": f"gs://{GCS_BUCKET}/{run_prefix}/{case['id']}",
                 "submitted_at": time.time(),
-            })
+            }
+            if dry_run:
+                job_entry["spec"] = spec
+            jobs.append(job_entry)
 
-    manifest_path = Path(args.manifest)
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest = {
+    manifest: dict[str, Any] = {
+        "mode": "sim",
+        "dry_run": dry_run,
         "project": GCP_PROJECT,
         "bucket": GCS_BUCKET,
         "bundle_uri": gcs_bundle_uri,
@@ -544,12 +856,138 @@ def submit_sweep(args: argparse.Namespace) -> None:
         "created_at": time.time(),
         "jobs": jobs,
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"\n[manifest] Wrote {manifest_path}", flush=True)
+    if getattr(args, "manifest", None):
+        manifest_path = Path(args.manifest)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"\n[manifest] Wrote {manifest_path}", flush=True)
+    return manifest
+
+
+def submit_test_gpu(args: argparse.Namespace) -> dict[str, Any]:
+    """Launch N parallel GPU Vertex AI jobs running disjoint deterministic pytest shards."""
+
+    gpu_info = GPU_SPECS[args.gpu]
+    region = args.region
+    if region not in gpu_info["regions"]:
+        raise SystemExit(f"GPU '{args.gpu}' is available in {gpu_info['regions']}, not '{region}'")
+    image_uri = f"{region}-docker.pkg.dev/{GCP_PROJECT}/gu/gu-base@{IMAGE_DIGEST}"
+
+    num_shards = int(args.shards)
+    if num_shards < 1:
+        raise SystemExit(f"--shards must be >= 1, got {num_shards}")
+
+    tests_dir = Path(args.tests_dir)
+    if not tests_dir.is_absolute():
+        tests_dir = REPO_ROOT / tests_dir
+    test_files = discover_pic2d_test_files(tests_dir=tests_dir, repo_root=REPO_ROOT)
+    if not test_files:
+        raise SystemExit(f"No test_*.py files found under {tests_dir}")
+
+    shards = [s for s in shard_test_files(test_files, num_shards) if s]
+    actual_shards = len(shards)
+    extra_pytest_args = shlex.split(args.pytest_args) if getattr(args, "pytest_args", "") else []
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    run_id = str(getattr(args, "run_id", "") or f"pytest_{stamp}")
+    run_prefix = f"pytest-runs/{run_id}"
+
+    if dry_run:
+        bundle_name = f"opencft_pytest_dryrun_{stamp}.tar.gz"
+        gcs_bundle_uri = f"gs://{GCS_BUCKET}/code/{bundle_name}"
+    else:
+        gcs_bundle_uri, bundle_name = package_and_upload_code(include_tests=True)
+
+    timeout_s = int(args.timeout_s)
+    max_est_usd = actual_shards * gpu_info["spot_rate_usd_hr"] * (timeout_s / 3600.0)
+    mode_tag = "[dry-run]" if dry_run else "[test-gpu]"
+    print(
+        f"{mode_tag} Launching {actual_shards} parallel GPU pytest shards ({len(test_files)} test files) "
+        f"on {args.gpu.upper()} ({region}) | timeout={timeout_s}s | worst-case cap=${max_est_usd:.2f} USD",
+        flush=True,
+    )
+
+    jobs: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for shard_idx, shard_files in enumerate(shards):
+            shard_id = f"shard_{shard_idx:02d}_of_{actual_shards:02d}"
+            cmd, cmd_args = _build_pytest_shard_cmd(
+                bundle_name=bundle_name,
+                shard_index=shard_idx,
+                num_shards=actual_shards,
+                shard_files=shard_files,
+                run_prefix=run_prefix,
+                extra_pytest_args=extra_pytest_args,
+            )
+            spec = _build_vertex_job_spec(
+                gpu_info=gpu_info,
+                image_uri=image_uri,
+                cmd=cmd,
+                cmd_args=cmd_args,
+                timeout_s=timeout_s,
+            )
+            display_name = f"opencft-pytest-{shard_idx:02d}of{actual_shards:02d}-{stamp}"[:63]
+            gcs_dir = f"gs://{GCS_BUCKET}/{run_prefix}/{shard_id}"
+            if dry_run:
+                job_name = f"dryrun/{region}/{display_name}"
+                print(f"  [dry-run] {shard_id} ({len(shard_files)} files) -> {gcs_dir}", flush=True)
+            else:
+                spec_path = Path(tmpdir) / f"{shard_id}.spec.json"
+                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                job_name = _run_gcloud(
+                    [
+                        "ai", "custom-jobs", "create",
+                        f"--project={GCP_PROJECT}",
+                        f"--region={region}",
+                        f"--display-name={display_name}",
+                        "--labels=venue=opencft,project=opencft,kind=pytest",
+                        f"--config={spec_path}",
+                        "--format=value(name)",
+                    ],
+                    timeout_s=180,
+                )
+                print(f"  [launched] {shard_id} ({len(shard_files)} files) -> {job_name}", flush=True)
+            job_entry: dict[str, Any] = {
+                "id": shard_id,
+                "label": f"GPU pytest shard {shard_idx + 1}/{actual_shards} ({len(shard_files)} files)",
+                "shard_index": shard_idx,
+                "num_shards": actual_shards,
+                "test_files": shard_files,
+                "job_name": job_name,
+                "region": region,
+                "gpu": args.gpu,
+                "spot_rate_usd_hr": gpu_info["spot_rate_usd_hr"],
+                "gcs_dir": gcs_dir,
+                "submitted_at": time.time(),
+            }
+            if dry_run:
+                job_entry["spec"] = spec
+            jobs.append(job_entry)
+
+    manifest: dict[str, Any] = {
+        "mode": "pytest",
+        "dry_run": dry_run,
+        "run_id": run_id,
+        "project": GCP_PROJECT,
+        "bucket": GCS_BUCKET,
+        "bundle_uri": gcs_bundle_uri,
+        "run_prefix": run_prefix,
+        "total_test_files": len(test_files),
+        "created_at": time.time(),
+        "jobs": jobs,
+    }
+    if getattr(args, "manifest", None):
+        manifest_path = Path(args.manifest)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"\n[manifest] Wrote {manifest_path}", flush=True)
+    return manifest
 
 
 def check_status(args: argparse.Namespace) -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    is_pytest = manifest.get("mode") == "pytest"
     total_est_usd = 0.0
     for job in manifest["jobs"]:
         raw = _run_gcloud(
@@ -567,23 +1005,40 @@ def check_status(args: argparse.Namespace) -> None:
         print(f"  {job['id']:30s} | {state:22s} | start={info.get('startTime', '-')} | end={info.get('endTime', '-')}", flush=True)
         if err:
             print(f"    error: {err}", flush=True)
-        # Try reading live status.json from GCS if present
-        try:
-            st_raw = _run_gcloud(
-                ["storage", "cat", f"{job['gcs_dir']}/status.json", f"--project={GCP_PROJECT}"],
-                timeout_s=60,
-            )
-            st = json.loads(st_raw)
-            print(
-                f"    progress: state={st.get('state')} step={st.get('step', 0):,} "
-                f"t={st.get('time_ns', 0.0):.1f}/{st.get('target_ns', 0.0):.0f} ns "
-                f"({st.get('progress_pct', 0.0):.1f}%) rate={st.get('steps_per_s', 0.0):.1f} st/s "
-                f"wall={st.get('wall_s', 0.0):.1f}s",
-                flush=True,
-            )
-            total_est_usd += float(job["spot_rate_usd_hr"]) * (float(st.get("wall_s", 0.0)) / 3600.0)
-        except Exception:
-            pass
+        if is_pytest:
+            try:
+                sm_raw = _run_gcloud(
+                    ["storage", "cat", f"{job['gcs_dir']}/summary.json", f"--project={GCP_PROJECT}"],
+                    timeout_s=60,
+                )
+                sm = json.loads(sm_raw)
+                print(
+                    f"    pytest: rc={sm.get('returncode')} passed={sm.get('passed', 0)}/{sm.get('tests', 0)} "
+                    f"failed={sm.get('failures', 0)} errors={sm.get('errors', 0)} "
+                    f"skipped={sm.get('skipped', 0)} wall={sm.get('wall_s', 0.0):.1f}s",
+                    flush=True,
+                )
+                total_est_usd += float(job["spot_rate_usd_hr"]) * (float(sm.get("wall_s", 0.0)) / 3600.0)
+            except Exception:
+                pass
+        else:
+            # Try reading live status.json from GCS if present
+            try:
+                st_raw = _run_gcloud(
+                    ["storage", "cat", f"{job['gcs_dir']}/status.json", f"--project={GCP_PROJECT}"],
+                    timeout_s=60,
+                )
+                st = json.loads(st_raw)
+                print(
+                    f"    progress: state={st.get('state')} step={st.get('step', 0):,} "
+                    f"t={st.get('time_ns', 0.0):.1f}/{st.get('target_ns', 0.0):.0f} ns "
+                    f"({st.get('progress_pct', 0.0):.1f}%) rate={st.get('steps_per_s', 0.0):.1f} st/s "
+                    f"wall={st.get('wall_s', 0.0):.1f}s",
+                    flush=True,
+                )
+                total_est_usd += float(job["spot_rate_usd_hr"]) * (float(st.get("wall_s", 0.0)) / 3600.0)
+            except Exception:
+                pass
     print(f"\n[spend] Estimated active/completed burn across sweep: ~${total_est_usd:.2f} USD", flush=True)
 
 
@@ -591,10 +1046,15 @@ def fetch_results(args: argparse.Namespace) -> None:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    fnames = (
+        ("junit.xml", "summary.json", "pytest.log")
+        if manifest.get("mode") == "pytest"
+        else ("status.json", "telemetry.jsonl", "latest_snapshot.json", "latest_frame.json")
+    )
     for job in manifest["jobs"]:
         dst = out_root / job["id"]
         dst.mkdir(parents=True, exist_ok=True)
-        for fname in ("status.json", "telemetry.jsonl", "latest_snapshot.json", "latest_frame.json"):
+        for fname in fnames:
             try:
                 _run_gcloud(
                     ["storage", "cp", f"{job['gcs_dir']}/{fname}", str(dst / fname), f"--project={GCP_PROJECT}"],
@@ -618,7 +1078,7 @@ def cancel_jobs(args: argparse.Namespace) -> None:
             print(f"  [skip] {job['id']}: {exc}", flush=True)
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Isolated Vertex AI parallel-GPU launcher for open-cft")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -627,21 +1087,44 @@ def main() -> None:
     p_sub.add_argument("--region", default="us-central1")
     p_sub.add_argument("--cases", default="all", help="'all' or comma-separated case IDs")
     p_sub.add_argument("--timeout-s", type=int, default=3600)
-    p_sub.add_argument("--manifest", required=True)
+    p_sub.add_argument("--manifest", default=None, help="Output manifest JSON path (required unless --dry-run)")
+    p_sub.add_argument("--dry-run", action="store_true", help="Build job specs offline without invoking gcloud")
+
+    p_tst = sub.add_parser("test-gpu", help="Launch N parallel GPU pytest shards and upload JUnit + summary JSON to GCS")
+    p_tst.add_argument("--gpu", choices=("a100", "h100"), default="a100")
+    p_tst.add_argument("--region", default="us-central1")
+    p_tst.add_argument("--shards", type=int, default=4, help="Number of parallel deterministic pytest shards")
+    p_tst.add_argument("--tests-dir", default="modern/tests/pic2d", help="Directory containing pytest modules to shard")
+    p_tst.add_argument("--pytest-args", default="", help="Optional extra arguments passed to pytest")
+    p_tst.add_argument("--run-id", default="", help="Optional run identifier under gs://<bucket>/pytest-runs/<run_id>/")
+    p_tst.add_argument("--timeout-s", type=int, default=1800)
+    p_tst.add_argument("--manifest", default=None, help="Output manifest JSON path (required unless --dry-run)")
+    p_tst.add_argument("--dry-run", action="store_true", help="Build shard specs offline without invoking gcloud")
 
     p_st = sub.add_parser("status", help="Inspect Vertex AI job states and live GCS progress")
     p_st.add_argument("--manifest", required=True)
 
-    p_ft = sub.add_parser("fetch", help="Download status/telemetry/latest_frame from GCS")
+    p_ft = sub.add_parser("fetch", help="Download status/telemetry/latest_frame (or junit/summary) from GCS")
     p_ft.add_argument("--manifest", required=True)
     p_ft.add_argument("--out-dir", required=True)
 
     p_cn = sub.add_parser("cancel", help="Cancel all jobs in a manifest")
     p_cn.add_argument("--manifest", required=True)
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     if args.cmd == "submit":
+        if not args.dry_run and not args.manifest:
+            parser.error("submit requires --manifest unless --dry-run is set")
         submit_sweep(args)
+    elif args.cmd == "test-gpu":
+        if not args.dry_run and not args.manifest:
+            parser.error("test-gpu requires --manifest unless --dry-run is set")
+        submit_test_gpu(args)
     elif args.cmd == "status":
         check_status(args)
     elif args.cmd == "fetch":
