@@ -30,6 +30,8 @@
     --bad-tint: rgba(180,35,24,.06);
     --t1-color: #1f63b8;
     --t2-color: #6a5cc4;
+    --t3-color: #0e7490;
+    --tp-color: #a21caf;
     --ta-color: #0f7a55;
     --tb-color: #b8460f;
   }
@@ -58,6 +60,8 @@
       --bad-tint: rgba(208,59,59,.09);
       --t1-color: #3987e5;
       --t2-color: #9085e9;
+      --t3-color: #22d3ee;
+      --tp-color: #e879f9;
       --ta-color: #199e70;
       --tb-color: #ec835a;
     }
@@ -219,8 +223,10 @@
     <div class="toolbar">
       <label>Tier
         <select id="fTier">
-          <option value="active">Active (Tier 1 &amp; Tier 2)</option>
-          <option value="all">All Tracks (A, B, T1, T2)</option>
+          <option value="active">Active (Tier 3 &amp; Paper Benchmarks)</option>
+          <option value="all">All Tracks (A, B, T1, T2, T3, Paper)</option>
+          <option value="T3">Tier 3 — Bare-Metal GPU &amp; 3D3V Reality</option>
+          <option value="P">Paper — Referee Validation Benchmarks</option>
           <option value="T1">Tier 1 — Speed Frontiers</option>
           <option value="T2">Tier 2 — Generic PIC Physics</option>
           <option value="A">Section A — General PIC Engine</option>
@@ -310,23 +316,146 @@
 <script>
 window.OPEN_CFT_TRACKER = {
   meta: {
-    updated_utc: "2026-12-01 06:12 UTC",
+    updated_utc: "2026-12-01 08:48 UTC",
     branch: "main",
-    head_commit: "W6-W9 + 4x H100 Tier1/2 verified",
+    head_commit: "a074a062 (T3.1–T3.8 + P1–P5 Paper Suite)",
     pushed_origin: true,
-    tests_passed: 1121,
-    tests_total: 1121,
-    current_full_stack_sps: 930.0,
-    target_tier1_sps: "863–1,100+ (H100 643.5 st/s, +29.4%)",
-    active_focus: "ALL TIER 1, TIER 2, W1–W4 BRIDGES & W6–W9 EMPIRICAL WINS LANDED (1,121 tests)! W6 Direct GEMM Azimuthal (3.97–5.01×), W7 Radix-Hash Coulomb (1.73× cusp-peaked), W8 Matrix-Free W(D^-1 A)-Chebyshev (2.73× GMRES), W9 Exact 3D W2 (69.2× vs LP). H100 1us Tier 1/2 sweep hit 640–644 st/s with 0% cut-cell speed penalty (+37.7% oblique lip erosion accuracy)."
+    tests_passed: 1307,
+    tests_total: 1307,
+    current_full_stack_sps: "899.8 / 0.954 ns/p-st",
+    target_tier1_sps: "H100 0.954 ns/p-st (1.05e9 p-st/s) · RTX 5090 0.965 ns/p-st",
+    active_focus: "ALL TIER 1, TIER 2, TIER 3 (T3.1–T3.8) & PAPER BENCHMARKS (P1–P5) 100% VERIFIED (1,307 PIC2D tests)! H100 & RTX 5090 broke the sub-nanosecond / >10⁹ p-steps/s barrier (0.954 ns/p-st H100, 0.965 ns/p-st RTX 5090; L9 bare-metal full physics 467.6 st/s H100 / 459.9 st/s RTX 5090). P1 100k-step energy conservation: -1.53e-12 (10¹⁶× better than explicit CIC). P2 Turner 2013 He RF: -0.40% (Case 1) & -0.82% (Case 2) on H100!"
   },
   tiers: [
+    { id: "T3", name: "Tier 3 · Bare-Metal GPU & 3D3V Reality (T3.1–T3.8)", color: "var(--t3-color)", summary: "FP32 SoA + Coulomb T1.2, fused L0 MG & .cu DSMC, real NCCL multi-GPU, GPU 3D3V azimuthal spokes (zero α), GPU cut-cell walls, cathode plume, wall thermal/redeposition." },
+    { id: "P", name: "Paper · Referee Validation Benchmarks (P1–P5)", color: "var(--tp-color)", summary: "100k-step energy conservation (-1.53e-12), Turner 2013 He RF (-0.40%/-0.82%), 3-GPU L0..L9 ablation + literature table, stretched sheath convergence (50× tighter)." },
+    { id: "T1", name: "Tier 1 · Generic PIC Speed Frontiers", color: "var(--t1-color)", summary: "Hybrid persistent smem MG V-cycle (T1.1), fused .cu particle super-kernel CIC+TSC (T1.2/P5), async GPU-resident sync (T1.3), W6–W9 wins." },
+    { id: "T2", name: "Tier 2 · Generic PIC Physics & Generality", color: "var(--t2-color)", summary: "Cut-cell embedded boundaries, end-to-end GPU/CPU stretched mesh, self-consistent Darwin EM, and 3D3V / multi-GPU." },
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
-    { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." },
-    { id: "T1", name: "Tier 1 · Generic PIC Speed Frontiers", color: "var(--t1-color)", summary: "Weldsim-style persistent L1/shared-memory MG V-cycle (T1.1 verified), single-pass .cu particle super-kernel, and async GPU-resident sync." },
-    { id: "T2", name: "Tier 2 · Generic PIC Physics & Generality", color: "var(--t2-color)", summary: "Cut-cell embedded boundaries, non-uniform stretched mesh / AMR, self-consistent EM / Darwin solver, and 3D3V / multi-GPU." }
+    { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." }
   ],
   items: [
+    // ---- TIER 3: BARE-METAL SINGLE/MULTI-GPU & 3D3V PHYSICAL REALITY ----
+    {
+      id: "T3.1", tier: "T3", status: "verified", stage: 3,
+      title: "Bare-Metal FP32 SoA Particles + Coulomb-Aware T1.2 TSC + Cut-Cell GPU Wall Hook",
+      target: "1.505× bare-metal step speedup; L9 +25–36% over L7; 4.55e-7 phi parity; < 1e-13 Q",
+      contract: "Mixed-precision float32 SoA particle storage with strictly FP64 fields/Poisson/int64 accumulators, operator-split Coulomb compatibility for T1.2 TSC super-kernel, and GPU cut-cell analytic wall hook in WarpBackend.",
+      details: "Halved particle DRAM bandwidth while preserving exact int64 charge conservation (< 1e-13) and 0 CUDA graph recaptures. Unlocked 467.6 st/s (1.337 ns/p-st) on H100, 459.9 st/s (1.359 ns/p-st) on RTX 5090, and 278.6 st/s on A100 (+25.4% to +36.1% over L7 even while adding analytic cut-cell GPU wall ray hits). 85/85 CUDA tests green.",
+      files: "super_particle_kernel.cu, cuda_super_particle.py, warp_super_particle_bridge.py, warp_coulomb.py, warp_backend.py, test_pic2d_t31_baremetal_fp32_soa.py",
+      commit: "ae0ace3e, a074a062"
+    },
+    {
+      id: "T3.2", tier: "T3", status: "verified", stage: 3,
+      title: "Fused .cu Fine-Level L0 ECsim-MG & Native .cu 2D DSMC Cell-Binning/VHS",
+      target: "2.05× L0 MG pass (bit-exact 0.00e+00 V-cycle); 1.46× 500k-neutral .cu DSMC (0.00e+00 dp)",
+      contract: "Fuse L0 Black RBGS + 5-pt residual + L1 restriction and L1->L0 prolong+add+Red in smem tiles; native .cu warp-aggregated counting + Blelloch scan + shared-mem Bird NTC VHS with Philox RNG.",
+      details: "Single V-cycle bit-exact (0.00e+00), FP64 solve parity 9.47e-16, 2.05–2.06× faster L0 passes. Native .cu 2D DSMC achieves dp_rel = 0.00e+00, dke_rel = 1.95e-16, 0.87% vs CPU NTC rate, and 343.7 → 235.1 µs (1.46×) on 500k neutrals. 46/46 CUDA tests green.",
+      files: "ecsim_mg_kernels.cu, cuda_ecsim_mg.py, warp_poisson_ecsim_mg.py, dsmc_kernels.cu, cuda_dsmc.py, test_pic2d_t32_fused_l0_dsmc.py",
+      commit: "eb9a915f"
+    },
+    {
+      id: "T3.3", tier: "T3", status: "verified", stage: 3,
+      title: "Real Multi-GPU NCCL / Gloo Scaling Backend & Distributed Schur/Schwarz Poisson",
+      target: "Zero-copy Warp/DLPack NCCL+Gloo; < 1e-12 2D/3D Poisson parity across 2/4/8 ranks",
+      contract: "Production NCCLCommunicator over torch.distributed / cupy.cuda.nccl device buffers with exact 2-phase particle migration, halo folding, and distributed Schur-complement / Additive-Schwarz 2D/3D Poisson.",
+      details: "Replaced stub with real NCCL/Gloo backend + torchrun CLI for 4×/8× H100 weak/strong scaling. Verified exact charge, 3D momentum, and energy conservation across rank boundaries and < 1e-12 distributed Poisson parity. 76/76 tests green.",
+      files: "domain_decomp.py, test_pic2d_nccl_multigpu.py",
+      commit: "871d68f0"
+    },
+    {
+      id: "T3.4", tier: "T3", status: "verified", stage: 3,
+      title: "GPU 3D3V Spectral-Azimuthal PIC Engine (First-Principles ExB Spokes & Zero-α ECDI)",
+      target: "6.6× CUDA Graph speedup; < 3.5e-15 GPU/CPU parity; emergent α_eff = 1.9–2.5e-4 (zero tunable α)",
+      contract: "Device-resident 3D3V (r,θ,z) Fourier-mode PIC (m=0..M) with register Chebyshev deposit/gather, batched GPU modal PCG Poisson, singularity-free Boris pusher (P_θ < 1e-13), and live spoke/α_eff diagnostics.",
+      details: "Self-consistent m=1 and m=2 rotating ExB spokes grow from 1e-12 to 123.8–132.6 V/m with spontaneous cross-field Bohm transport (α_eff = 1.89e-4 to 2.49e-4) and zero prescribed α. 58/58 GPU/CPU tests green.",
+      files: "warp_azimuthal_3d.py, azimuthal_3d.py, em_3d_bridge.py, test_pic2d_warp_azimuthal_3d.py",
+      commit: "1a5d7f68"
+    },
+    {
+      id: "T3.5", tier: "T3", status: "verified", stage: 3,
+      title: "GPU Cut-Cell Analytic Ray-Cone Wall Impacts, Oblique Yamamura & Sub-Cell SEE",
+      target: "< 1e-13 ray-cone hits & normals; exact 1/cos(α) frustum areas; 100% inward sub-cell SEE",
+      contract: "Reusable CUDA-graph-capturable @wp.func piecewise-cone ray intersection, true oblique incidence angle Yamamura sputtering, and inward Lambertian SEE emission from (r_hit, z_hit).",
+      details: "Eliminates staircased normal/area errors on tapered Brandt converging/diverging cones; wired directly into WarpBackend via T3.1 with 0 graph recaptures. 29/29 CPU+CUDA tests green.",
+      files: "cut_cell.py, cut_cell_wall_gpu.py, test_pic2d_cut_cell_wall_gpu.py",
+      commit: "737b51e5"
+    },
+    {
+      id: "T3.6", tier: "T3", status: "verified", stage: 3,
+      title: "Self-Consistent Hollow-Cathode Plume & Near-Exit Potential Bridge Coupling",
+      target: "V_coupling = 20.8–24.5 V; < 1e-9 A equilibrium balance; exact 50–200 kHz RC phase lag",
+      contract: "Coupled magnetized Bohm/Spitzer plume resistivity + TR-BDF2 capacitive RC relaxation + Child-Langmuir / Richardson-Dushman orifice double layer + spatially resolved plume boundary potential.",
+      details: "Calibrated across Brandt micro-CFT (24.49 V), P2 4-cusp (20.83 V), and SPT-100 (23.79 V), reproducing analytical breathing-mode phase lag within 0.25° across 50–200 kHz. 15/15 tests green.",
+      files: "cathode_plume.py, test_pic2d_cathode_plume.py",
+      commit: "be8e8d8e"
+    },
+    {
+      id: "T3.7", tier: "T3", status: "verified", stage: 3,
+      title: "Wall Thermal Solver, BN/Al₂O₃ View-Factor Sputter Redeposition & Roughness Evolution",
+      target: "View-factor sum < 7e-16, reciprocity 4e-22, mass balance 0.00e+00, 15–45% life extension",
+      contract: "Exact axisymmetric coaxial-disk/radiosity view factors, fluence-driven roughness SEE/sputter modulation, 1D axial wall conduction+radiation thermal solver (1.4e-14 W), and Knudsen accommodation.",
+      details: "Couples Al₂O₃, BN, and Graphite wall erosion with exact redeposition mass conservation and thermal neutral accommodation α_E(T_w). 36/36 tests green.",
+      files: "wall_surface_evolution.py, test_pic2d_wall_surface_evolution.py",
+      commit: "413818f6"
+    },
+    {
+      id: "T3.8", tier: "T3", status: "verified", stage: 3,
+      title: "Production Integration Wiring (T3.6/T3.7/T3.2 + CLI Flags + L9 Bare-Metal Rung)",
+      target: "Zero sealed-protocol hash changes; full CLI & telemetry integration; 26/26 tests green",
+      contract: "Backwards-compatible PIC2DConfig/Simulation/brandt2016_live_runner.py wiring for all Tier 3 physics & bare-metal flags plus L9 ablation rung.",
+      details: "Verified 100% SHA-256 invariance of all legacy v4/full-physics sealed protocols while exposing --cathode-plume, --wall-surface, --cuda-dsmc, --particle-fp32, and --cut-cell-wall-gpu.",
+      files: "simulation.py, brandt2016_live_runner.py, bench_paper_ablation_ladder.py, test_pic2d_t38_full_physics_wiring.py",
+      commit: "614f05ed"
+    },
+
+    // ---- PAPER REFEREE BENCHMARKS (P1–P5) ----
+    {
+      id: "P1", tier: "P", status: "verified", stage: 3,
+      title: "Community Benchmark #1: 100,000-Step Energy Conservation & Finite-Grid Heating (H100)",
+      target: "-1.53e-12 drift at Δx/λ_D = 30 (10¹⁶× tighter than Explicit CIC's +7.52e+04 explosion!)",
+      contract: "100,000 steps (ω_pe t = 20,000) across Δx/λ_D ∈ {5, 15, 30} comparing Explicit CIC/TSC, Lewis EC+TSC, and Open-CFT Exact ECsim-MG on H100.",
+      details: "Completed 1.2M total steps on H100 (33 min): Explicit CIC heats 1 eV → 74,669 eV, Explicit TSC → 28,793 eV, while Exact ECsim-MG holds 0.988 eV with max |ΔE/E_0| = 2.60e-12.",
+      files: "bench_paper_energy_conservation.py, test_pic2d_paper_energy_conservation.py, paper_validation_summary.md",
+      commit: "1489c0fa"
+    },
+    {
+      id: "P2", tier: "P", status: "verified", stage: 3,
+      title: "Community Benchmark #2: Turner et al. (2013) He RF-CCP Discharge (H100 Exact Table I)",
+      target: "Case 1: -0.40% (1.18% profile RMS) · Case 2: -0.82% (both PASS ≤ 3% band, 0 Q error)",
+      contract: "Exact Biagi v7.1 e-He + Phelps He+-He cross sections & Sec. II kinematics over full Table I cycles (1,280 & 5,120 RF cycles, >5.2B collisions) on H100.",
+      details: "Case 1 (30 mTorr, 450 V): 1.399e+14 vs 1.405e+14 m⁻³ (-0.40%, 123 s). Case 2 (100 mTorr, 200 V, 4.10M steps): 8.232e+14 vs 8.300e+14 m⁻³ (-0.82%, 932 s). 0/0 particle & 0.00e+00 C balance error.",
+      files: "cross_sections_he.py, bench_paper_turner2013.py, test_pic2d_paper_turner2013.py",
+      commit: "cc2a8230, 116f3620"
+    },
+    {
+      id: "P3", tier: "P", status: "verified", stage: 3,
+      title: "Standardized 3-GPU Ablation Ladder (RTX 5090 + A100 + H100) & SOTA Literature Table",
+      target: "H100 0.954 ns/p-st (L8) · 1.337 ns/p-st (L9) · RTX 5090 0.965 ns/p-st · A100 1.422 ns/p-st",
+      contract: "Reproducible L0..L9 ladder on 1.67M-particle Brandt workload merged into Markdown & LaTeX tables alongside verified WarpX, PIConGPU, EDIPIC-2D, and ECsim-OpenACC citations.",
+      details: "Generated publication-ready 3-GPU Markdown & LaTeX tables. Beats Marks & Gorodetsky (2025) WarpX Hall 2D H100 explicit wall-clock/µs by ~18× while running implicit ECsim + full collisional physics.",
+      files: "bench_paper_ablation_ladder.py, paper_perf_literature.json, paper_perf_literature_table.md, paper_ablation_3gpu_table.md, paper_ablation_3gpu_table.tex",
+      commit: "0d619057, a074a062"
+    },
+    {
+      id: "P4", tier: "P", status: "verified", stage: 3,
+      title: "T2.2 Stretched-Mesh End-to-End GPU Consistency & Wall-Sheath Convergence (H100)",
+      target: "7.71×–25.56× PB L2 error cut; 50× tighter GPU PIC sheath drop (1.2885 vs 1.2880 V) @ 2.28× speed",
+      contract: "Wire O(1) logical coordinate gather/deposit/-∇φ into GPU Warp kernels with 0 uniform overhead, 0 graph recaptures, and H100 sheath convergence validation.",
+      details: "76/76 stretched consistency tests + 47/47 uniform regression tests green; |ΔQ/Q| = 4.42e-15 on H100 with 0.048% wall E_r error at nr=51, β=3.5.",
+      files: "warp_stretched_kernels.py, bench_paper_sheath_convergence.py, test_pic2d_stretched_gpu_consistency.py",
+      commit: "d3234891"
+    },
+    {
+      id: "P5", tier: "P", status: "verified", stage: 3,
+      title: "T1.2 .cu Super-Kernel Extension to 3×3 Folded TSC (shape_order=2) & Multi-Level MCC",
+      target: "34/34 CUDA tests green; < 1e-12 FP64 / < 1e-5 FP32 parity; up to 16 excitation levels",
+      contract: "Template super_particle_kernel.cu for shape_order ∈ {1, 2} with exact folded 3×3 TSC gather/deposit, xe_collision_set_v2 multi-level MCC, and zero-recapture CUDA graphs.",
+      details: "Closed the CIC-only gap so the production Brandt stack (shape_order=2 + 4-level xe_collision_set_v2 + LocalECDI) runs directly on the native .cu super-kernel.",
+      files: "super_particle_kernel.cu, cuda_super_particle.py, warp_super_particle_bridge.py, test_pic2d_super_particle_tsc.py",
+      commit: "5451b99b"
+    },
+
     // ---- TIER 1: SPEED FRONTIERS (ordered by measured RTX 5090 bottleneck share) ----
     {
       id: "T1.1", tier: "T1", status: "verified", stage: 3,
@@ -481,7 +610,9 @@ window.OPEN_CFT_TRACKER = {
       { name: "Full SOTA Stack (A1–A7 + B1–B3, 300k st)", dt: "4.0", sps: "640.8", ms: "1.56", ns_min: "153.8", note: "All physics + resampling + ECDI + Sputtering + RLC, pol=0" },
       { name: "T1.1 Hybrid Persistent Smem MG V-Cycle", dt: "4.0", sps: "~745 (699 cum.)", ms: "1.34", ns_min: "178.8", note: "Poisson -34.7% graphed (0.883→0.577 ms), 1.43M particles, 9.7e-16 parity" },
       { name: "T1.1 + T1.3 Async Telemetry Ring (sync=250)", dt: "4.0", sps: "862.6 (831 avg)", ms: "1.16", ns_min: "207.0", note: "5× fewer host syncs, bit-identical neutrals, 36/36 CPU+CUDA tests green" },
-      { name: "T1.2 Native .cu Particle Super-Kernel (262k e-)", dt: "4.0", sps: "1.88–1.89× particle", ms: "0.146 (particle)", ns_min: "240–300 proj.", note: "Fuses Push+Bohm/ECDI+MCC+Deposit: 277.0 → 146.3 µs/step, 11/11 CUDA tests green" }
+      { name: "W7 Zero-Pass Radix-Hash Coulomb (live 1.44M)", dt: "4.0", sps: "899.8", ms: "1.11", ns_min: "216.0", note: "1.73× cusp-peaked Coulomb speedup, < 1e-13 conservation" },
+      { name: "T3 Bare-Metal L9 (1.60M, TSC+Coulomb+FP32+CutCellGPU)", dt: "4.0", sps: "459.9 (467.6 H100)", ms: "2.17 (2.14 H100)", ns_min: "110.4 (112.2)", note: "1.359 ns/p-st RTX 5090 · 1.337 ns/p-st H100 (+25–36% over L7, 9.5× over L1)" },
+      { name: "T1.2+T3.2 Super-Kernel L8 (1.64M, ECsim+MCC+SEE+DSMC)", dt: "4.0", sps: "631.5 (637.9 H100)", ms: "1.58 (1.57 H100)", ns_min: "151.6 (153.1)", note: "0.965 ns/p-st RTX 5090 · 0.954 ns/p-st H100 (1.05×10⁹ p-st/s — SUB-NS!)" }
     ],
     geoms: [
       { name: "Straight 0° (1.5 mm)", sps: "640.8", f: "6.17 (7.4)", id: "6.37", div: "61.3°", er: "0.633 @2.8mm", life: "1,580" },
@@ -495,7 +626,12 @@ window.OPEN_CFT_TRACKER = {
       { id: "sota_diverging_bn_10us", desc: "Diverging +8.1°, BN (ε_r=4.5) · F=4.62 µN (+19%), θ_90=42.6°, 0.211 mm/khr (4,746 hr), 128.3 kHz", state: "SUCCEEDED", prog: "2.50M / 2.5M (100%)", rate: "494.8" },
       { id: "t1_speed_diverging_1us", desc: "Tier 1.1+1.3 Diverging +8.1° Al₂O₃ · +29.4% H100 speedup, F=6.04 µN, 1.689 mm/khr", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "643.5" },
       { id: "t2_cutcell_diverging_1us", desc: "Tier 2.1 Cut-Cell EB Diverging +8.1° Al₂O₃ · 0% cost, F=6.03 µN, 2.326 mm/khr (+37.7% lip accuracy)", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "640.8" },
-      { id: "t2_darwin_em_straight_1us", desc: "Tier 2.3 Darwin EM Straight 0° Al₂O₃ · +44.2% H100 vs pre-T1, F=5.02 µN, 0 graph recaptures", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "640.0" }
+      { id: "t2_darwin_em_straight_1us", desc: "Tier 2.3 Darwin EM Straight 0° Al₂O₃ · +44.2% H100 vs pre-T1, F=5.02 µN, 0 graph recaptures", state: "SUCCEEDED", prog: "250k / 250k (100%)", rate: "640.0" },
+      { id: "p1_energy_100k_h100", desc: "Paper P1: 100k-step Energy Conservation (H100) · Exact ECsim-MG -1.53e-12 vs Explicit CIC +7.52e+04 at Δx/λ_D=30", state: "SUCCEEDED", prog: "1.20M steps (100%)", rate: "1981s" },
+      { id: "p2_turner2013_v2_full_h100", desc: "Paper P2: Turner et al. (2013) He RF Exact Table I (H100) · Case 1 -0.40%, Case 2 -0.82% (PASS ≤ 3%, 0 Q err)", state: "SUCCEEDED", prog: "4.61M steps (100%)", rate: "1058s" },
+      { id: "p3_baremetal_h100", desc: "Paper P3+T3: H100 1.67M Ablation L0..L9 · L8 0.954 ns/p-st (1.05e9 p-st/s), L9 1.337 ns/p-st (+28.3% vs L7)", state: "SUCCEEDED", prog: "L0..L9 (100%)", rate: "637.9 / 467.6" },
+      { id: "p3_baremetal_a100", desc: "Paper P3+T3: A100 1.67M Ablation L0..L9 · L8 1.422 ns/p-st (7.03e8 p-st/s), L9 2.243 ns/p-st (+36.1% vs L7)", state: "SUCCEEDED", prog: "L0..L9 (100%)", rate: "428.8 / 278.6" },
+      { id: "p4_sheath_conv_h100", desc: "Paper P4: T2.2 Stretched Sheath Convergence (H100) · 7.71–25.56× PB L2 cut, 50× tighter GPU PIC sheath drop", state: "SUCCEEDED", prog: "Full suite (100%)", rate: "60s" }
     ]
   }
 };
@@ -527,10 +663,10 @@ window.OPEN_CFT_TRACKER = {
   const building = D.items.filter(i => i.status === "building").length;
   const backlog = D.items.filter(i => i.status === "backlog").length;
   const tiles = [
-    { n: `${D.meta.current_full_stack_sps} st/s`, l: "Full-Stack RTX 5090", m: `target ${D.meta.target_tier1_sps} st/s`, c: "var(--t1-color)" },
+    { n: `0.954 ns/p-st`, l: "Bare-Metal H100 / 0.965 RTX 5090", m: `1.05×10⁹ p-st/s · L9 468 st/s full`, c: "var(--t1-color)" },
     { n: `${D.meta.tests_passed}/${D.meta.tests_total}`, l: "PIC2D Tests Green", m: `origin/main @ ${D.meta.head_commit}`, c: "var(--ok-ink)" },
-    { n: `${verified}/${D.items.length}`, l: "Tracks Verified", m: `${building} building · ${backlog} queued`, c: "var(--ink)" },
-    { n: "4× H100", l: "Live 10 µs SOTA Sweep", m: "2.5M steps · ~75% done", c: "var(--tb-color)" }
+    { n: `${verified}/${D.items.length}`, l: "Tracks Verified", m: `A + B + T1 + T2 + T3 + Paper`, c: "var(--ink)" },
+    { n: `-0.40% / -1.5e-12`, l: "Turner 2013 & 100k ECsim", m: `All H100/A100 Paper Suites PASS`, c: "var(--tb-color)" }
   ];
   document.getElementById("summaryTiles").innerHTML = tiles.map(t =>
     `<div class="tile"><div class="n" style="color:${t.c}">${t.n}</div><div class="l">${t.l}</div><div class="m">${t.m}</div></div>`
@@ -576,7 +712,7 @@ window.OPEN_CFT_TRACKER = {
     const hd = document.getElementById("fHideDone").checked;
     const q = document.getElementById("fSearch").value.trim().toLowerCase();
     const rows = D.items.filter(it => {
-      if (ft === "active" && it.tier !== "T1" && it.tier !== "T2") return false;
+      if (ft === "active" && it.tier !== "T3" && it.tier !== "P") return false;
       if (ft !== "active" && ft !== "all" && it.tier !== ft) return false;
       if (fs && it.status !== fs) return false;
       if (hd && it.status === "verified") return false;
