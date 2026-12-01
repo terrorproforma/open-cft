@@ -103,6 +103,8 @@ class ChannelGeometry:
     plume_radius_m: float | None = None
     plume_length_m: float | None = None
     body_dielectric_radius_m: float | None = None
+    inner_bore_radius_m: float = 0.0
+    inner_dielectric_radius_m: float = 0.0
 
     def __post_init__(self) -> None:
         bore = _positive("bore_radius_m", self.bore_radius_m)
@@ -110,15 +112,29 @@ class ChannelGeometry:
         z_max = _finite("z_max_m", self.z_max_m)
         cone = _finite("cone_start_z_m", self.cone_start_z_m)
         exit_radius = _positive("exit_radius_m", self.exit_radius_m)
+        inner_bore = _nonnegative("inner_bore_radius_m", self.inner_bore_radius_m)
+        inner_diel = _nonnegative("inner_dielectric_radius_m", self.inner_dielectric_radius_m)
         if not z_min < z_max:
             raise PIC2DValidationError("z_max_m must exceed z_min_m")
         if not z_min <= cone <= z_max:
             raise PIC2DValidationError("cone_start_z_m must lie within [z_min_m, z_max_m]")
         if cone == z_max and exit_radius != bore:
             raise PIC2DValidationError("a zero-length cone must keep exit_radius_m == bore_radius_m")
+        if inner_bore > 0.0:
+            if inner_bore >= min(bore, exit_radius):
+                raise PIC2DValidationError(
+                    "inner_bore_radius_m must be strictly less than min(bore_radius_m, exit_radius_m)"
+                )
+            if inner_diel > inner_bore:
+                raise PIC2DValidationError(
+                    "inner_dielectric_radius_m must not exceed inner_bore_radius_m"
+                )
+        elif inner_diel > 0.0:
+            raise PIC2DValidationError("inner_dielectric_radius_m requires inner_bore_radius_m > 0")
         for name, value in (
             ("bore_radius_m", bore), ("z_min_m", z_min), ("z_max_m", z_max),
             ("cone_start_z_m", cone), ("exit_radius_m", exit_radius),
+            ("inner_bore_radius_m", inner_bore), ("inner_dielectric_radius_m", inner_diel),
         ):
             object.__setattr__(self, name, value)
         if (self.plume_radius_m is None) != (self.plume_length_m is None):
@@ -140,6 +156,10 @@ class ChannelGeometry:
     @property
     def has_plume(self) -> bool:
         return self.plume_radius_m is not None
+
+    @property
+    def is_annular(self) -> bool:
+        return self.inner_bore_radius_m > 0.0
 
     @property
     def max_radius_m(self) -> float:
@@ -185,6 +205,11 @@ class ChannelGeometry:
             record["plume_radius_m"] = self.plume_radius_m
             record["plume_length_m"] = float(self.plume_length_m)
             record["body_dielectric_radius_m"] = float(self.body_dielectric_radius_m)
+        if self.inner_bore_radius_m > 0.0:
+            # (keys present only for annular channels, so cylindrical CFT identities are unchanged)
+            record["inner_bore_radius_m"] = self.inner_bore_radius_m
+            if self.inner_dielectric_radius_m > 0.0:
+                record["inner_dielectric_radius_m"] = self.inner_dielectric_radius_m
         return record
 
 
@@ -210,6 +235,26 @@ class Grid2D:
             raise PIC2DValidationError(
                 "bore_radius_m must be an integer number (>=1) of radial cells"
             )
+        if self.geometry.inner_bore_radius_m > 0.0:
+            inner_index = self.geometry.inner_bore_radius_m / self.dr_m
+            if (
+                abs(inner_index - round(inner_index)) > 1.0e-9
+                or round(inner_index) < 1
+                or round(inner_index) >= round(bore_index)
+            ):
+                raise PIC2DValidationError(
+                    "inner_bore_radius_m must be an integer number (>=1) of radial cells strictly below bore_radius_m"
+                )
+            if self.geometry.inner_dielectric_radius_m > 0.0:
+                inner_diel_index = self.geometry.inner_dielectric_radius_m / self.dr_m
+                if (
+                    abs(inner_diel_index - round(inner_diel_index)) > 1.0e-9
+                    or round(inner_diel_index) < 1
+                    or round(inner_diel_index) > round(inner_index)
+                ):
+                    raise PIC2DValidationError(
+                        "inner_dielectric_radius_m must be an integer number (>=1) of radial cells within inner_bore_radius_m"
+                    )
         if self.geometry.has_plume:
             # v2.0: the exit plane, the exit lip and the dielectric/conductor split of the
             # front face must lie on grid lines so the L-shaped domain is represented exactly.

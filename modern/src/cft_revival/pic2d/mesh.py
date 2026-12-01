@@ -119,6 +119,12 @@ class MeshMasks:
                 "relative_permittivity": self.dielectric_relative_permittivity,
                 "backing_potential_v": self.backing_potential_v,
             }
+        if self.grid.geometry.is_annular:
+            record["annular"] = {
+                "inner_bore_radius_m": self.grid.geometry.inner_bore_radius_m,
+                "inner_dielectric_radius_m": self.grid.geometry.inner_dielectric_radius_m,
+                "outer_bore_radius_m": self.grid.geometry.bore_radius_m,
+            }
         return record
 
 
@@ -144,13 +150,25 @@ def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = 
         wall_at_cell_low_z[j_exit:] = float(grid.geometry.plume_radius_m)
     else:
         wall_at_cell_low_z = np.minimum(wall_lo, wall_hi)
+    inner_radius = r[:-1]  # (nr,)
     outer_radius = r[1:]  # (nr,)
     tolerance = 1.0e-9 * dr
+    geometry = grid.geometry
     plasma_cell = outer_radius[:, None] <= wall_at_cell_low_z[None, :] + tolerance
-    if not plasma_cell.any():
-        raise PIC2DValidationError("no plasma cell: grid is coarser than the channel")
-    if not plasma_cell[0, :].all():
-        raise PIC2DValidationError("the axis cell column must be plasma everywhere")
+    if geometry.inner_bore_radius_m > 0.0:
+        j_ch_end = int(round(geometry.channel_length_m / dz)) if geometry.has_plume else nz
+        plasma_cell[:, :j_ch_end] &= inner_radius[:, None] >= geometry.inner_bore_radius_m - tolerance
+        if not plasma_cell.any():
+            raise PIC2DValidationError("no plasma cell: grid is coarser than the annular channel")
+        if not plasma_cell.any(axis=0).all():
+            raise PIC2DValidationError("every axial column must contain at least one plasma cell")
+        if geometry.has_plume and not plasma_cell[0, j_ch_end:].all():
+            raise PIC2DValidationError("the plume axis cell column must be plasma everywhere")
+    else:
+        if not plasma_cell.any():
+            raise PIC2DValidationError("no plasma cell: grid is coarser than the channel")
+        if not plasma_cell[0, :].all():
+            raise PIC2DValidationError("the axis cell column must be plasma everywhere")
 
     plasma_node = np.zeros((nr + 1, nz + 1), dtype=bool)
     for di in (0, 1):
@@ -165,7 +183,6 @@ def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = 
     body_face_node = np.zeros_like(plasma_node)
     body_conductor_node = np.zeros_like(plasma_node)
     plume_cell = np.zeros_like(plasma_cell)
-    geometry = grid.geometry
     if geometry.has_plume:
         # v2.0: the far field is the whole outer plume boundary; the front face nodes are the
         # exit-plane row outside the exit lip (dielectric ring, then grounded conductor).
@@ -177,6 +194,15 @@ def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = 
         far_field_node[nr, j_exit:] = plasma_node[nr, j_exit:]
         body_face_node[i_exit + 1:, j_exit] = plasma_node[i_exit + 1:, j_exit] & ~far_field_node[i_exit + 1:, j_exit]
         body_conductor_node[i_body + 1:, j_exit] = body_face_node[i_body + 1:, j_exit]
+        if geometry.inner_bore_radius_m > 0.0:
+            # Annular center-pole front face (0 <= r < R_in at z = z_exit): dielectric ring
+            # [inner_dielectric_radius_m, inner_bore_radius_m) and grounded center pole iron
+            # [0, inner_dielectric_radius_m).
+            i_inner = int(round(geometry.inner_bore_radius_m / dr))
+            body_face_node[:i_inner, j_exit] = plasma_node[:i_inner, j_exit]
+            if geometry.inner_dielectric_radius_m > 0.0:
+                i_inner_diel = int(round(geometry.inner_dielectric_radius_m / dr))
+                body_conductor_node[:i_inner_diel, j_exit] = body_face_node[:i_inner_diel, j_exit]
         exit_node = far_field_node | body_conductor_node
     dielectric_cell = np.zeros_like(plasma_cell)
     dielectric_node = np.zeros_like(plasma_node)
@@ -194,19 +220,46 @@ def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = 
         if r_outer_diel > float(geometry.max_radius_m) + tolerance:
             raise PIC2DValidationError("dielectric.outer_radius_m cannot exceed geometry.max_radius_m")
         j_diel_end = int(round(geometry.channel_length_m / dz)) if geometry.has_plume else nz
-        dielectric_cell[:, :j_diel_end] = (~plasma_cell[:, :j_diel_end]) & (outer_radius[:, None] <= r_outer_diel + tolerance)
+        if geometry.inner_bore_radius_m > 0.0:
+            outer_diel_cell = (
+                (~plasma_cell[:, :j_diel_end])
+                & (inner_radius[:, None] >= wall_at_cell_low_z[None, :j_diel_end] - tolerance)
+                & (outer_radius[:, None] <= r_outer_diel + tolerance)
+            )
+            inner_diel_cell = (
+                (~plasma_cell[:, :j_diel_end])
+                & (outer_radius[:, None] <= geometry.inner_bore_radius_m + tolerance)
+                & (inner_radius[:, None] >= geometry.inner_dielectric_radius_m - tolerance)
+            )
+            dielectric_cell[:, :j_diel_end] = outer_diel_cell | inner_diel_cell
+        else:
+            dielectric_cell[:, :j_diel_end] = (~plasma_cell[:, :j_diel_end]) & (outer_radius[:, None] <= r_outer_diel + tolerance)
         if not dielectric_cell.any():
             raise PIC2DValidationError("dielectric wall enabled but no solid dielectric cells lie inside outer_radius_m")
         for di in (0, 1):
             for dj in (0, 1):
                 dielectric_node[di:nr + di, dj:nz + dj] |= dielectric_cell
-        # Grounded outer backing along the outermost radial face of each axial dielectric column
-        for j in range(j_diel_end):
-            diel_col = np.flatnonzero(dielectric_cell[:, j])
-            if diel_col.size:
-                i_back = int(diel_col.max()) + 1
-                backing_node[i_back, j] = True
-                backing_node[i_back, j + 1] = True
+        # Grounded backing along the outer pole face (and inner center pole face for annular liners)
+        if geometry.inner_bore_radius_m > 0.0:
+            for j in range(j_diel_end):
+                outer_col = np.flatnonzero(outer_diel_cell[:, j])
+                if outer_col.size:
+                    i_back_out = int(outer_col.max()) + 1
+                    backing_node[i_back_out, j] = True
+                    backing_node[i_back_out, j + 1] = True
+                if geometry.inner_dielectric_radius_m > 0.0:
+                    inner_col = np.flatnonzero(inner_diel_cell[:, j])
+                    if inner_col.size:
+                        i_back_in = int(inner_col.min())
+                        backing_node[i_back_in, j] = True
+                        backing_node[i_back_in, j + 1] = True
+        else:
+            for j in range(j_diel_end):
+                diel_col = np.flatnonzero(dielectric_cell[:, j])
+                if diel_col.size:
+                    i_back = int(diel_col.max()) + 1
+                    backing_node[i_back, j] = True
+                    backing_node[i_back, j + 1] = True
         # Never override anode or exit Dirichlet nodes with backing potential
         backing_node &= ~(anode_node | exit_node)
 
@@ -286,7 +339,11 @@ def build_mesh_masks(grid: Grid2D, *, dielectric: DielectricWallConfig | None = 
     for j in range(nz):
         column = np.flatnonzero(plasma_cell[:, j])
         top_plasma_cell[j] = int(column.max())
-        if not plasma_cell[: top_plasma_cell[j] + 1, j].all():
+        if geometry.inner_bore_radius_m > 0.0:
+            i_bot = int(column.min())
+            if not plasma_cell[i_bot : top_plasma_cell[j] + 1, j].all():
+                raise PIC2DValidationError("plasma cells must be radially contiguous in each column")
+        elif not plasma_cell[: top_plasma_cell[j] + 1, j].all():
             raise PIC2DValidationError("plasma cells must be contiguous from the axis")
 
     cell_volume = pi * (r[1:] ** 2 - r[:-1] ** 2) * dz
