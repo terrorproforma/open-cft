@@ -328,6 +328,11 @@ class WarpProductionECsim:
         self.d_source = wp.zeros(self.node_count, dtype=wp.float64, device=device)
         self.d_ratio_one = wp.ones(self.node_count, dtype=wp.float64, device=device)
         self._has_warm_start = False
+        self._stretched_mesh: Any = None
+        if getattr(masks, "stretched_grid", None) is not None:
+            from .warp_stretched_kernels import StretchedDeviceMesh
+
+            self._stretched_mesh = StretchedDeviceMesh.from_stretched_grid(masks.stretched_grid, device)
 
     def reset_warm_start(self) -> None:
         self._has_warm_start = False
@@ -455,36 +460,81 @@ class WarpProductionECsim:
         wp.copy(self.mg.d_cond_r, self.d_base_cond_r)
         wp.copy(self.mg.d_cond_z, self.d_base_cond_z)
         if e_dim > 0:
-            wp.launch(
-                ecsim_prod_predict_and_cond_kernel,
-                dim=e_dim,
-                inputs=[
-                    electrons.r,
-                    electrons.z,
-                    electrons.vr,
-                    electrons.vt,
-                    electrons.vz,
-                    electrons.alive_flags,
-                    slots,
-                    0,
-                    b_r,
-                    b_z,
-                    grid.dr_m,
-                    grid.dz_m,
-                    grid.geometry.z_min_m,
-                    self.nr,
-                    self.nz,
-                    half_kick,
-                    qw_theta_dt,
-                    mass_coeff,
-                    electrons.weight_mult,
-                    1 if weighted else 0,
-                    self.d_jhat_div,
-                    self.mg.d_cond_r,
-                    self.mg.d_cond_z,
-                ],
-                device=dev,
-            )
+            if self._stretched_mesh is not None:
+                from .warp_stretched_kernels import ecsim_prod_predict_and_cond_stretched_kernel
+
+                sm = self._stretched_mesh
+                wp.launch(
+                    ecsim_prod_predict_and_cond_stretched_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.vr,
+                        electrons.vt,
+                        electrons.vz,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        sm.r_nodes,
+                        sm.z_nodes,
+                        sm.dr_cells,
+                        sm.dz_cells,
+                        sm.r_max,
+                        sm.z_min,
+                        sm.z_max,
+                        sm.r_kind,
+                        sm.r_strength,
+                        sm.r_anchor,
+                        sm.z_kind,
+                        sm.z_strength,
+                        sm.z_anchor,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        qw_theta_dt,
+                        mass_coeff,
+                        electrons.weight_mult,
+                        1 if weighted else 0,
+                        self.d_jhat_div,
+                        self.mg.d_cond_r,
+                        self.mg.d_cond_z,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    ecsim_prod_predict_and_cond_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.vr,
+                        electrons.vt,
+                        electrons.vz,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        grid.dr_m,
+                        grid.dz_m,
+                        grid.geometry.z_min_m,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        qw_theta_dt,
+                        mass_coeff,
+                        electrons.weight_mult,
+                        1 if weighted else 0,
+                        self.d_jhat_div,
+                        self.mg.d_cond_r,
+                        self.mg.d_cond_z,
+                    ],
+                    device=dev,
+                )
         if update_precond:
             self.mg._update_operator_device_sequence()
         wp.launch(
@@ -622,36 +672,81 @@ class WarpProductionECsim:
         wp.copy(self.d_cond_r_eff, self.d_base_cond_r)
         wp.copy(self.d_cond_z_eff, self.d_base_cond_z)
         if e_dim > 0:
-            wp.launch(
-                ecsim_prod_predict_and_cond_kernel,
-                dim=e_dim,
-                inputs=[
-                    electrons.r,
-                    electrons.z,
-                    electrons.vr,
-                    electrons.vt,
-                    electrons.vz,
-                    electrons.alive_flags,
-                    slots,
-                    0,
-                    b_r,
-                    b_z,
-                    grid.dr_m,
-                    grid.dz_m,
-                    grid.geometry.z_min_m,
-                    self.nr,
-                    self.nz,
-                    half_kick,
-                    qw_theta_dt,
-                    mass_coeff,
-                    electrons.weight_mult,
-                    1 if weighted else 0,
-                    self.d_jhat_div,
-                    self.d_cond_r_eff,
-                    self.d_cond_z_eff,
-                ],
-                device=dev,
-            )
+            if self._stretched_mesh is not None:
+                from .warp_stretched_kernels import ecsim_prod_predict_and_cond_stretched_kernel
+
+                sm = self._stretched_mesh
+                wp.launch(
+                    ecsim_prod_predict_and_cond_stretched_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.vr,
+                        electrons.vt,
+                        electrons.vz,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        sm.r_nodes,
+                        sm.z_nodes,
+                        sm.dr_cells,
+                        sm.dz_cells,
+                        sm.r_max,
+                        sm.z_min,
+                        sm.z_max,
+                        sm.r_kind,
+                        sm.r_strength,
+                        sm.r_anchor,
+                        sm.z_kind,
+                        sm.z_strength,
+                        sm.z_anchor,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        qw_theta_dt,
+                        mass_coeff,
+                        electrons.weight_mult,
+                        1 if weighted else 0,
+                        self.d_jhat_div,
+                        self.d_cond_r_eff,
+                        self.d_cond_z_eff,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    ecsim_prod_predict_and_cond_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.vr,
+                        electrons.vt,
+                        electrons.vz,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        grid.dr_m,
+                        grid.dz_m,
+                        grid.geometry.z_min_m,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        qw_theta_dt,
+                        mass_coeff,
+                        electrons.weight_mult,
+                        1 if weighted else 0,
+                        self.d_jhat_div,
+                        self.d_cond_r_eff,
+                        self.d_cond_z_eff,
+                    ],
+                    device=dev,
+                )
 
         self.mg.update_operator_device(self.d_cond_r_eff, self.d_cond_z_eff)
         wp.launch(
@@ -695,29 +790,67 @@ class WarpProductionECsim:
             device=dev,
         )
         if e_dim > 0:
-            wp.launch(
-                ecsim_prod_mass_matvec_kernel,
-                dim=e_dim,
-                inputs=[
-                    electrons.r,
-                    electrons.z,
-                    electrons.alive_flags,
-                    slots,
-                    0,
-                    b_r,
-                    b_z,
-                    grid.dr_m,
-                    grid.dz_m,
-                    grid.geometry.z_min_m,
-                    self.nr,
-                    self.nz,
-                    half_kick,
-                    mass_coeff,
-                    vec_in,
-                    vec_out,
-                ],
-                device=dev,
-            )
+            if self._stretched_mesh is not None:
+                from .warp_stretched_kernels import ecsim_prod_mass_matvec_stretched_kernel
+
+                sm = self._stretched_mesh
+                wp.launch(
+                    ecsim_prod_mass_matvec_stretched_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        sm.r_nodes,
+                        sm.z_nodes,
+                        sm.dr_cells,
+                        sm.dz_cells,
+                        sm.r_max,
+                        sm.z_min,
+                        sm.z_max,
+                        sm.r_kind,
+                        sm.r_strength,
+                        sm.r_anchor,
+                        sm.z_kind,
+                        sm.z_strength,
+                        sm.z_anchor,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        mass_coeff,
+                        vec_in,
+                        vec_out,
+                    ],
+                    device=dev,
+                )
+            else:
+                wp.launch(
+                    ecsim_prod_mass_matvec_kernel,
+                    dim=e_dim,
+                    inputs=[
+                        electrons.r,
+                        electrons.z,
+                        electrons.alive_flags,
+                        slots,
+                        0,
+                        b_r,
+                        b_z,
+                        grid.dr_m,
+                        grid.dz_m,
+                        grid.geometry.z_min_m,
+                        self.nr,
+                        self.nz,
+                        half_kick,
+                        mass_coeff,
+                        vec_in,
+                        vec_out,
+                    ],
+                    device=dev,
+                )
         if mask_unknown:
             wp.launch(
                 ecsim_prod_mask_unknown_kernel,

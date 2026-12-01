@@ -569,6 +569,10 @@ def stability_report(
     relax_omega_pe: bool = False,
     relax_debye: bool = False,
     relax_omega_ce: bool = False,
+    min_dr_m: float | None = None,
+    min_dz_m: float | None = None,
+    max_dr_m: float | None = None,
+    max_dz_m: float | None = None,
 ) -> StabilityReport2D:
     """Evaluate explicit-PIC gates for a configured or observed state.
 
@@ -589,11 +593,15 @@ def stability_report(
         debye = sqrt(EPSILON_0_F_PER_M * temperature * EV_J / (density * ELEMENTARY_CHARGE_C**2))
     else:
         debye = float("inf")
-    cell = max(grid.dr_m, grid.dz_m)
+    eff_max_dr = grid.dr_m if max_dr_m is None else _positive("max_dr_m", max_dr_m)
+    eff_max_dz = grid.dz_m if max_dz_m is None else _positive("max_dz_m", max_dz_m)
+    eff_min_dr = grid.dr_m if min_dr_m is None else _positive("min_dr_m", min_dr_m)
+    eff_min_dz = grid.dz_m if min_dz_m is None else _positive("min_dz_m", min_dz_m)
+    cell = max(eff_max_dr, eff_max_dz)
     cell_ratio = 0.0 if not isfinite(debye) else cell / debye
     gamma = 1.0 + energy * EV_J / (ELECTRON_MASS_KG * LIGHT_SPEED_M_PER_S**2)
     speed = LIGHT_SPEED_M_PER_S * sqrt(1.0 - gamma**-2)
-    courant = speed * dt / min(grid.dr_m, grid.dz_m)
+    courant = speed * dt / min(eff_min_dr, eff_min_dz)
     metrics = (omega_pe * dt, omega_ce * dt, cell_ratio, courant, probability)
     if any(not isfinite(value) for value in metrics):
         raise PIC2DValidationError("stability metrics are not finite")

@@ -198,6 +198,46 @@ def tsc_weights_1d(
     return idx_m1, idx_0, idx_p1, w_m1, w_0, w_p1, dw_m1, dw_0, dw_p1
 
 
+def _tsc_logical_coords(
+    masks: MeshMasks,
+    r_m: np.ndarray,
+    z_m: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return normalized TSC coordinates ``(u_r, u_z)`` in ``[0, nr] x [0, nz]``."""
+
+    grid = masks.grid
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is None:
+        return r_m / grid.dr_m, (z_m - grid.geometry.z_min_m) / grid.dz_m
+    from .stretched_mesh import map_inverse_1d
+
+    nr, nz = grid.cell_shape
+    r_max = float(grid.geometry.max_radius_m)
+    z_min = float(grid.geometry.z_min_m)
+    z_max = float(grid.geometry.domain_z_max_m)
+    xi_r = np.asarray(map_inverse_1d(r_m, 0.0, r_max, sgrid.stretch.effective_radial), dtype=np.float64)
+    xi_z = np.asarray(map_inverse_1d(z_m, z_min, z_max, sgrid.stretch.effective_axial), dtype=np.float64)
+    return xi_r * nr, xi_z * nz
+
+
+def _tsc_stretched_spacing_1d(
+    u: np.ndarray,
+    n_cells: int,
+    d_cells: np.ndarray,
+) -> np.ndarray:
+    """Exact C^0 discrete TSC coordinate derivative ``dx_tsc / du`` on a non-uniform mesh."""
+
+    u_clamped = np.clip(np.asarray(u, dtype=np.float64), 0.0, float(n_cells))
+    k = np.clip(np.floor(u_clamped + 0.5).astype(np.int64), 0, n_cells)
+    d = u_clamped - k
+    k_lo = np.clip(k - 1, 0, n_cells - 1)
+    k_hi = np.clip(k, 0, n_cells - 1)
+    spacing = (0.5 - d) * d_cells[k_lo] + (0.5 + d) * d_cells[k_hi]
+    spacing = np.where(k <= 0, d_cells[0], spacing)
+    spacing = np.where(k >= n_cells, d_cells[n_cells - 1], spacing)
+    return spacing
+
+
 def tsc_shape_volume_m3(
     masks: MeshMasks,
     *,
@@ -218,6 +258,45 @@ def tsc_shape_volume_m3(
     grid = masks.grid
     nr, nz = grid.cell_shape
     fmap = build_plasma_fold_map(masks) if fold_map is None else fold_map
+    sgrid = getattr(masks, "stretched_grid", None)
+
+    if sgrid is not None:
+        from .stretched_mesh import map_forward_1d, map_jacobian_1d
+
+        gl_x, gl_w = np.polynomial.legendre.leggauss(5)
+        sub_x = np.concatenate((0.25 * (gl_x + 1.0), 0.5 + 0.25 * (gl_x + 1.0)))
+        sub_w = np.concatenate((0.25 * gl_w, 0.25 * gl_w))
+        r_max = float(grid.geometry.max_radius_m)
+        z_min = float(grid.geometry.z_min_m)
+        z_max = float(grid.geometry.domain_z_max_m)
+        r_spec = sgrid.stretch.effective_radial
+        z_spec = sgrid.stretch.effective_axial
+
+        wr_mat = np.zeros((nr, nr + 1), dtype=np.float64)
+        for ic in range(nr):
+            u = ic + sub_x
+            xi = u / nr
+            r = np.asarray(map_forward_1d(xi, 0.0, r_max, r_spec), dtype=np.float64)
+            jac_r = np.asarray(map_jacobian_1d(xi, 0.0, r_max, r_spec), dtype=np.float64) / nr
+            ir_m1, ir_0, ir_p1, wm1, w0, wp1, _, _, _ = tsc_weights_1d(u, nr + 1, reflect_low=True)
+            measure = 2.0 * pi * r * jac_r * sub_w
+            for idx, wt in ((ir_m1, wm1), (ir_0, w0), (ir_p1, wp1)):
+                np.add.at(wr_mat[ic], idx, measure * wt)
+
+        wz_mat = np.zeros((nz, nz + 1), dtype=np.float64)
+        for jc in range(nz):
+            u = jc + sub_x
+            eta = u / nz
+            jac_z = np.asarray(map_jacobian_1d(eta, z_min, z_max, z_spec), dtype=np.float64) / nz
+            jz_m1, jz_0, jz_p1, wm1, w0, wp1, _, _, _ = tsc_weights_1d(u, nz + 1, reflect_low=False)
+            measure = jac_z * sub_w
+            for idx, wt in ((jz_m1, wm1), (jz_0, w0), (jz_p1, wp1)):
+                np.add.at(wz_mat[jc], idx, measure * wt)
+
+        vol_raw = wr_mat.T @ masks.plasma_cell.astype(np.float64) @ wz_mat
+        vol_flat = np.zeros((nr + 1) * (nz + 1), dtype=np.float64)
+        np.add.at(vol_flat, fmap.ravel(), vol_raw.ravel())
+        return vol_flat.reshape(grid.node_shape)
 
     gl_x, gl_w = np.polynomial.legendre.leggauss(3)
     sub_x = np.concatenate((0.25 * (gl_x + 1.0), 0.5 + 0.25 * (gl_x + 1.0)))
@@ -280,8 +359,7 @@ def deposit_node_charge_tsc(
 
     nr, nz = grid.cell_shape
     fmap = build_plasma_fold_map(masks) if fold_map is None else fold_map
-    u_r = particles.r_m / grid.dr_m
-    u_z = (particles.z_m - grid.geometry.z_min_m) / grid.dz_m
+    u_r, u_z = _tsc_logical_coords(masks, particles.r_m, particles.z_m)
     ir_m1, ir_0, ir_p1, wr_m1, wr_0, wr_p1, _, _, _ = tsc_weights_1d(u_r, nr + 1, reflect_low=True)
     jz_m1, jz_0, jz_p1, wz_m1, wz_0, wz_p1, _, _, _ = tsc_weights_1d(u_z, nz + 1, reflect_low=False)
 
@@ -340,8 +418,7 @@ def gather_nodes_tsc(
     fmap = build_plasma_fold_map(masks) if fold_map is None else fold_map
     vals_flat = np.ascontiguousarray(node_values, dtype=np.float64).ravel()
 
-    u_r = r_arr / grid.dr_m
-    u_z = (z_arr - grid.geometry.z_min_m) / grid.dz_m
+    u_r, u_z = _tsc_logical_coords(masks, r_arr, z_arr)
     ir_m1, ir_0, ir_p1, wr_m1, wr_0, wr_p1, _, _, _ = tsc_weights_1d(u_r, nr + 1, reflect_low=True)
     jz_m1, jz_0, jz_p1, wz_m1, wz_0, wz_p1, _, _, _ = tsc_weights_1d(u_z, nz + 1, reflect_low=False)
 
@@ -392,14 +469,30 @@ def gather_electric_field_tsc_ec(
     fmap = build_plasma_fold_map(masks) if fold_map is None else fold_map
     phi_flat = np.ascontiguousarray(phi_v, dtype=np.float64).ravel()
 
-    u_r = r_arr / grid.dr_m
-    u_z = (z_arr - grid.geometry.z_min_m) / grid.dz_m
-    ir_m1, ir_0, ir_p1, wr_m1, wr_0, wr_p1, dwr_m1, _, dwr_p1 = tsc_weights_1d(
-        u_r, nr + 1, reflect_low=True, dx=grid.dr_m
-    )
-    jz_m1, jz_0, jz_p1, wz_m1, wz_0, wz_p1, dwz_m1, _, dwz_p1 = tsc_weights_1d(
-        u_z, nz + 1, reflect_low=False, dx=grid.dz_m
-    )
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is not None:
+        u_r, u_z = _tsc_logical_coords(masks, r_arr, z_arr)
+        ir_m1, ir_0, ir_p1, wr_m1, wr_0, wr_p1, dwr_m1, _, dwr_p1 = tsc_weights_1d(
+            u_r, nr + 1, reflect_low=True, dx=1.0
+        )
+        jz_m1, jz_0, jz_p1, wz_m1, wz_0, wz_p1, dwz_m1, _, dwz_p1 = tsc_weights_1d(
+            u_z, nz + 1, reflect_low=False, dx=1.0
+        )
+        inv_dr_tsc = 1.0 / _tsc_stretched_spacing_1d(u_r, nr, sgrid.dr_cells)
+        inv_dz_tsc = 1.0 / _tsc_stretched_spacing_1d(u_z, nz, sgrid.dz_cells)
+        dwr_m1 = dwr_m1 * inv_dr_tsc
+        dwr_p1 = dwr_p1 * inv_dr_tsc
+        dwz_m1 = dwz_m1 * inv_dz_tsc
+        dwz_p1 = dwz_p1 * inv_dz_tsc
+    else:
+        u_r = r_arr / grid.dr_m
+        u_z = (z_arr - grid.geometry.z_min_m) / grid.dz_m
+        ir_m1, ir_0, ir_p1, wr_m1, wr_0, wr_p1, dwr_m1, _, dwr_p1 = tsc_weights_1d(
+            u_r, nr + 1, reflect_low=True, dx=grid.dr_m
+        )
+        jz_m1, jz_0, jz_p1, wz_m1, wz_0, wz_p1, dwz_m1, _, dwz_p1 = tsc_weights_1d(
+            u_z, nz + 1, reflect_low=False, dx=grid.dz_m
+        )
 
     # Because dW_{-1} + dW_0 + dW_{+1} == 0 identically, writing the derivative in
     # difference form dW_{-1}*(p_{-1} - p_0) + dW_{+1}*(p_{+1} - p_0) eliminates

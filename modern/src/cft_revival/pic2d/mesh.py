@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import pi
+from typing import Any
 
 import numpy as np
 
@@ -70,6 +71,8 @@ class MeshMasks:
     # semi-implicit ECsim so electron susceptibility scales only plasma cells, never solid ceramic)
     plasma_cond_r: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
     plasma_cond_z: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    # Tier 2.2: optional StretchedGrid2D coordinate map (None on standard uniform / cut-cell grids)
+    stretched_grid: Any = None
 
     @property
     def unknown_count(self) -> int:

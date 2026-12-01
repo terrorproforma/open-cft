@@ -899,7 +899,18 @@ def peak_node_debye(
     t_peak = float(t_e[i, j])
     particles = float(weight[i, j])
     grid = masks.grid
-    cell = max(grid.dr_m, grid.dz_m)
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is not None:
+        dr_local = float(sgrid.dr_dual[i])
+        dz_local = float(sgrid.dz_dual[j])
+        r_node_m = float(sgrid.r_nodes[i])
+        z_node_m = float(sgrid.z_nodes[j])
+    else:
+        dr_local = grid.dr_m
+        dz_local = grid.dz_m
+        r_node_m = float(i * grid.dr_m)
+        z_node_m = float(grid.geometry.z_min_m + j * grid.dz_m)
+    cell = max(dr_local, dz_local)
     debye: float | None
     if n_peak > 0.0 and t_peak > 0.0:
         debye = sqrt(EPSILON_0_F_PER_M * t_peak * EV_J / (n_peak * ELEMENTARY_CHARGE_C**2))
@@ -916,15 +927,15 @@ def peak_node_debye(
     dense_raw = n_e >= dense_fraction * n_peak if n_peak > 0.0 else np.zeros_like(plasma)
     return {
         "node": [int(i), int(j)],
-        "r_m": float(i * grid.dr_m),
-        "z_m": float(grid.geometry.z_min_m + j * grid.dz_m),
+        "r_m": r_node_m,
+        "z_m": z_node_m,
         "n_e_peak_per_m3": n_peak,
         "t_e_peak_ev": t_peak,
         "macro_particles_at_peak": particles,
         "debye_length_m": debye,
         "cells_per_debye": cells_per_debye,
-        "dz_per_debye": grid.dz_m / debye if debye is not None else 0.0,
-        "dr_per_debye": grid.dr_m / debye if debye is not None else 0.0,
+        "dz_per_debye": dz_local / debye if debye is not None else 0.0,
+        "dr_per_debye": dr_local / debye if debye is not None else 0.0,
         "t_e_dense_ev": _dense_t_e(dense),
         "dense_node_count": int(dense.sum()),
         "t_e_dense_resolved": bool(dense.any()),
@@ -1052,12 +1063,32 @@ class DiagnosticAccumulator:
         geometry = grid.geometry
         if r_m.size == 0:
             return
+        sgrid = getattr(self.masks, "stretched_grid", None)
         through_plane = z_m >= geometry.domain_z_max_m
-        i = np.clip((r_m[through_plane] / grid.dr_m).astype(np.int64), 0, grid.radial_cells - 1)
-        np.add.at(self.exit_electrons if is_electron else self.exit_ions, i, 1.0)
+        if np.any(through_plane):
+            if sgrid is not None:
+                from .stretched_mesh import stretched_cell_index
+
+                i, _, _, _ = stretched_cell_index(
+                    sgrid,
+                    np.clip(r_m[through_plane], 0.0, float(geometry.max_radius_m)),
+                    np.full(int(np.count_nonzero(through_plane)), float(geometry.z_min_m)),
+                )
+            else:
+                i = np.clip((r_m[through_plane] / grid.dr_m).astype(np.int64), 0, grid.radial_cells - 1)
+            np.add.at(self.exit_electrons if is_electron else self.exit_ions, i, 1.0)
         side = ~through_plane
         if np.any(side):
-            j = np.clip(((z_m[side] - geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
+            if sgrid is not None:
+                from .stretched_mesh import stretched_cell_index
+
+                _, j, _, _ = stretched_cell_index(
+                    sgrid,
+                    np.zeros(int(np.count_nonzero(side)), dtype=np.float64),
+                    np.clip(z_m[side], float(geometry.z_min_m), float(geometry.domain_z_max_m)),
+                )
+            else:
+                j = np.clip(((z_m[side] - geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
             np.add.at(self.side_electrons if is_electron else self.side_ions, j, 1.0)
         if not is_electron:
             theta = np.degrees(np.arctan2(r_m, np.maximum(z_m - geometry.z_max_m, 0.0)))
@@ -1077,9 +1108,16 @@ class DiagnosticAccumulator:
             mean_vz = np.where(self.e_weight > 0.0, self.e_vz / self.e_weight, 0.0)
         drift2 = mean_vr**2 + mean_vt**2 + mean_vz**2
         t_e_ev = ELECTRON_MASS_KG * np.maximum(mean_v2 - drift2, 0.0) / (3.0 * EV_J)
-        r = grid.r_m
-        dz = grid.dz_m
-        wall_radius = grid.geometry.wall_radius_m(grid.z_m[:-1] + 0.5 * dz)
+        sgrid = getattr(masks, "stretched_grid", None)
+        if sgrid is not None:
+            r = sgrid.r_nodes
+            dz = sgrid.dz_cells
+            z_mid = 0.5 * (sgrid.z_nodes[:-1] + sgrid.z_nodes[1:])
+        else:
+            r = grid.r_m
+            dz = grid.dz_m
+            z_mid = grid.z_m[:-1] + 0.5 * dz
+        wall_radius = grid.geometry.wall_radius_m(z_mid)
         wall_area = 2.0 * pi * wall_radius * dz
         exit_area = pi * (r[1:] ** 2 - r[:-1] ** 2)
         volume = np.where(masks.plasma_node, masks.shape_volume_m3, np.inf)
@@ -1409,6 +1447,7 @@ class CPUBackend:
         self._last_charge_maps = (q_e, q_i)
         volume_charge = q_e + q_i
         source = volume_charge * self._charge_to_source + state.surface_charge_c
+        sgrid = getattr(masks, "stretched_grid", None)
         if config.exact_ecsim_active:
             assert config.field_scheme is not None
             from .ecsim_exact import boris_rotation_components, gradient_stencils
@@ -1419,16 +1458,37 @@ class CPUBackend:
             cond_r_eff = masks.cond_r.copy()
             cond_z_eff = masks.cond_z.copy()
             if electrons.count > 0:
-                br_e = kernels.gather_nodes(grid, self.field.b_r_t, electrons.r_m, electrons.z_m)
-                bz_e = kernels.gather_nodes(grid, self.field.b_z_t, electrons.r_m, electrons.z_m)
+                if sgrid is not None:
+                    from .stretched_mesh import gather_field_stretched_cpu, stretched_cell_index
+
+                    br_e = gather_field_stretched_cpu(sgrid, self.field.b_r_t, electrons.r_m, electrons.z_m)
+                    bz_e = gather_field_stretched_cpu(sgrid, self.field.b_z_t, electrons.r_m, electrons.z_m)
+                else:
+                    br_e = kernels.gather_nodes(grid, self.field.b_r_t, electrons.r_m, electrons.z_m)
+                    bz_e = kernels.gather_nodes(grid, self.field.b_z_t, electrons.r_m, electrons.z_m)
                 a_rr, a_rt, a_rz, _a_tr, _a_tt, _a_tz, a_zt, a_zz = boris_rotation_components(
                     br_e, bz_e, self.electron.charge_c, self.electron.mass_kg, dt
                 )
                 vhat_r = a_rr * electrons.vr_m_per_s + a_rt * electrons.vt_m_per_s + a_rz * electrons.vz_m_per_s
                 vhat_z = a_rz * electrons.vr_m_per_s + a_zt * electrons.vt_m_per_s + a_zz * electrons.vz_m_per_s
-                ci, cj, cs, ct, gr00, gr10, gr01, gr11, gz00, gz10, gz01, gz11 = gradient_stencils(
-                    grid, electrons.r_m, electrons.z_m
-                )
+                if sgrid is not None:
+                    ci, cj, cs, ct = stretched_cell_index(sgrid, electrons.r_m, electrons.z_m)
+                    inv_dr = 1.0 / sgrid.dr_cells[ci]
+                    inv_dz = 1.0 / sgrid.dz_cells[cj]
+                    gr00 = -(1.0 - ct) * inv_dr
+                    gr10 = (1.0 - ct) * inv_dr
+                    gr01 = -ct * inv_dr
+                    gr11 = ct * inv_dr
+                    gz00 = -(1.0 - cs) * inv_dz
+                    gz10 = -cs * inv_dz
+                    gz01 = (1.0 - cs) * inv_dz
+                    gz11 = cs * inv_dz
+                else:
+                    ci, cj, cs, ct, gr00, gr10, gr01, gr11, gz00, gz10, gz01, gz11 = gradient_stencils(
+                        grid, electrons.r_m, electrons.z_m
+                    )
+                    inv_dr = 1.0 / grid.dr_m
+                    inv_dz = 1.0 / grid.dz_m
                 qw_tdt = self.electron.charge_c * self.electron.macro_weight * theta * dt
                 jr = qw_tdt * vhat_r
                 jz = qw_tdt * vhat_z
@@ -1439,8 +1499,8 @@ class CPUBackend:
                 mass_coeff = (0.5 * theta * dt * dt) * (
                     self.electron.charge_c**2 * self.electron.macro_weight / self.electron.mass_kg
                 )
-                wr = mass_coeff * a_rr / (grid.dr_m**2)
-                wz = mass_coeff * a_zz / (grid.dz_m**2)
+                wr = mass_coeff * a_rr * (inv_dr * inv_dr)
+                wz = mass_coeff * a_zz * (inv_dz * inv_dz)
                 np.add.at(cond_r_eff, (ci, cj), wr * (1.0 - ct))
                 np.add.at(cond_r_eff, (ci, cj + 1), wr * ct)
                 np.add.at(cond_z_eff, (ci, cj), wz * (1.0 - cs))
@@ -1490,13 +1550,30 @@ class CPUBackend:
 
                 er, ez = gather_electric_field_tsc_ec(masks, phi, particles.r_m, particles.z_m, fold_map=self._tsc_fold_map)
             elif config.ec_gather_active:
-                er, ez = kernels.gather_electric_field_ec(grid, phi, particles.r_m, particles.z_m)
+                if sgrid is not None:
+                    from .stretched_mesh import gather_electric_field_stretched_ec_cpu
+
+                    er, ez = gather_electric_field_stretched_ec_cpu(sgrid, phi, particles.r_m, particles.z_m)
+                else:
+                    er, ez = kernels.gather_electric_field_ec(grid, phi, particles.r_m, particles.z_m)
             else:
                 assert e_r is not None and e_z is not None
-                er = kernels.gather_nodes(grid, e_r, particles.r_m, particles.z_m)
-                ez = kernels.gather_nodes(grid, e_z, particles.r_m, particles.z_m)
-            br = kernels.gather_nodes(grid, self.field.b_r_t, particles.r_m, particles.z_m)
-            bz = kernels.gather_nodes(grid, self.field.b_z_t, particles.r_m, particles.z_m)
+                if sgrid is not None:
+                    from .stretched_mesh import gather_field_stretched_cpu
+
+                    er = gather_field_stretched_cpu(sgrid, e_r, particles.r_m, particles.z_m)
+                    ez = gather_field_stretched_cpu(sgrid, e_z, particles.r_m, particles.z_m)
+                else:
+                    er = kernels.gather_nodes(grid, e_r, particles.r_m, particles.z_m)
+                    ez = kernels.gather_nodes(grid, e_z, particles.r_m, particles.z_m)
+            if sgrid is not None:
+                from .stretched_mesh import gather_field_stretched_cpu
+
+                br = gather_field_stretched_cpu(sgrid, self.field.b_r_t, particles.r_m, particles.z_m)
+                bz = gather_field_stretched_cpu(sgrid, self.field.b_z_t, particles.r_m, particles.z_m)
+            else:
+                br = kernels.gather_nodes(grid, self.field.b_r_t, particles.r_m, particles.z_m)
+                bz = kernels.gather_nodes(grid, self.field.b_z_t, particles.r_m, particles.z_m)
             k_before = kernels.kinetic_energy_j(species, particles)
             if is_electron and config.exact_ecsim_active:
                 from .ecsim_exact import boris_rotation_components
@@ -1539,8 +1616,16 @@ class CPUBackend:
 
                 def _sample_e_sub(rs: np.ndarray, zs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                     if config.ec_gather_active or config.shape_order == 2:
+                        if sgrid is not None:
+                            from .stretched_mesh import gather_electric_field_stretched_ec_cpu
+
+                            return gather_electric_field_stretched_ec_cpu(sgrid, phi, rs, zs)
                         return kernels.gather_electric_field_ec(grid, phi, rs, zs)
                     assert e_r is not None and e_z is not None
+                    if sgrid is not None:
+                        from .stretched_mesh import gather_field_stretched_cpu
+
+                        return gather_field_stretched_cpu(sgrid, e_r, rs, zs), gather_field_stretched_cpu(sgrid, e_z, rs, zs)
                     return kernels.gather_nodes(grid, e_r, rs, zs), kernels.gather_nodes(grid, e_z, rs, zs)
 
                 def _inside_sub(rs: np.ndarray, zs: np.ndarray) -> np.ndarray:
@@ -1636,8 +1721,14 @@ class CPUBackend:
         if config.anomalous is not None and electrons.count:
             # v1.4 hook: Bohm-type scattering at nu_an = alpha omega_ce(x) (speed preserved); v2.1.0: the event model is
             # declared (isotropic redirect, or the perpendicular-velocity rotation of Brandt et al. 2016 that keeps v_parallel)
-            br = kernels.gather_nodes(grid, self.field.b_r_t, electrons.r_m, electrons.z_m)
-            bz = kernels.gather_nodes(grid, self.field.b_z_t, electrons.r_m, electrons.z_m)
+            if sgrid is not None:
+                from .stretched_mesh import gather_field_stretched_cpu
+
+                br = gather_field_stretched_cpu(sgrid, self.field.b_r_t, electrons.r_m, electrons.z_m)
+                bz = gather_field_stretched_cpu(sgrid, self.field.b_z_t, electrons.r_m, electrons.z_m)
+            else:
+                br = kernels.gather_nodes(grid, self.field.b_r_t, electrons.r_m, electrons.z_m)
+                bz = kernels.gather_nodes(grid, self.field.b_z_t, electrons.r_m, electrons.z_m)
             rng_an = np.random.default_rng([config.seed, state.step, 3])
             vr_s, vt_s, vz_s, hits = apply_anomalous_scattering(
                 config.anomalous, electrons.vr_m_per_s, electrons.vt_m_per_s, electrons.vz_m_per_s, br, bz, dt, rng_an,
@@ -1832,7 +1923,17 @@ class CPUBackend:
                     state.cumulative[face_key] = state.cumulative.get(face_key, 0.0) + int(
                         np.count_nonzero((before.z_m[mask] >= grid.geometry.z_max_m) & (moved.r_m[mask] >= grid.geometry.exit_radius_m)))
                 if accumulate:
-                    j = np.clip(((moved.z_m[mask] - grid.geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
+                    sgrid = getattr(self.masks, "stretched_grid", None)
+                    if sgrid is not None:
+                        from .stretched_mesh import stretched_cell_index
+
+                        _, j, _, _ = stretched_cell_index(
+                            sgrid,
+                            np.zeros(int(np.count_nonzero(mask)), dtype=np.float64),
+                            np.clip(moved.z_m[mask], float(grid.geometry.z_min_m), float(grid.geometry.domain_z_max_m)),
+                        )
+                    else:
+                        j = np.clip(((moved.z_m[mask] - grid.geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
                     target = self.diagnostics.wall_electrons if is_electron else self.diagnostics.wall_ions
                     energy_target = self.diagnostics.wall_electron_energy_j if is_electron else self.diagnostics.wall_ion_energy_j
                     np.add.at(target, j, 1.0)
@@ -2000,9 +2101,12 @@ def injection_sample(config: PIC2DConfig, masks: MeshMasks, u: np.ndarray) -> Pa
     assert config.injection is not None
     grid = masks.grid
     nz = grid.axial_cells
-    r_max = grid.r_m[masks.top_plasma_cell[nz - 1] + 1]
+    sgrid = getattr(masks, "stretched_grid", None)
+    r_nodes = sgrid.r_nodes if sgrid is not None else grid.r_m
+    dz_exit = float(sgrid.dz_cells[-1]) if sgrid is not None else grid.dz_m
+    r_max = r_nodes[masks.top_plasma_cell[nz - 1] + 1]
     r = r_max * np.sqrt(u[0]) * (1.0 - 1e-9)
-    z = grid.geometry.z_max_m - 0.5 * grid.dz_m * u[1] - 1e-9 * grid.dz_m
+    z = grid.geometry.z_max_m - 0.5 * dz_exit * u[1] - 1e-9 * dz_exit
     temperature_k = config.injection.electron_temperature_ev * EV_J / 1.380649e-23
     thermal = sqrt(EV_J * config.injection.electron_temperature_ev / ELECTRON_MASS_KG)
     vr, vt, _ = maxwellian_velocity(ELECTRON_MASS_KG, temperature_k, u[2:6])
@@ -2065,8 +2169,11 @@ def neutral_shape_cells(masks: MeshMasks) -> np.ndarray:
     """Cell-centred neutral density shape (``(nr, nz)``; zero on non-plasma cells)."""
 
     grid = masks.grid
-    r_mid = 0.5 * (grid.r_m[:-1] + grid.r_m[1:])
-    z_mid = 0.5 * (grid.z_m[:-1] + grid.z_m[1:])
+    sgrid = getattr(masks, "stretched_grid", None)
+    r_nodes = sgrid.r_nodes if sgrid is not None else grid.r_m
+    z_nodes = sgrid.z_nodes if sgrid is not None else grid.z_m
+    r_mid = 0.5 * (r_nodes[:-1] + r_nodes[1:])
+    z_mid = 0.5 * (z_nodes[:-1] + z_nodes[1:])
     shape = plume_neutral_shape(grid, r_mid[:, None], z_mid[None, :])
     return np.where(masks.plasma_cell, shape, 0.0)
 
@@ -2405,7 +2512,7 @@ def window_peak_debye(
     occupancy = w / moment_samples
     accumulated = occupancy * float(steps)              # macro-electron-steps over the window (K-sampling folded in)
     raw_flat = int(np.argmax(n_e))
-    cell = max(grid.dr_m, grid.dz_m)
+    sgrid = getattr(masks, "stretched_grid", None)
 
     def _peak(resolved_mask: np.ndarray) -> dict[str, Any]:
         resolved = bool(resolved_mask.any())
@@ -2413,6 +2520,9 @@ def window_peak_debye(
         i, j = np.unravel_index(flat, n_e.shape)
         n_peak = float(n_e[i, j])
         t_peak = float(t_e[i, j])
+        cell = max(float(sgrid.dr_dual[i]), float(sgrid.dz_dual[j])) if sgrid is not None else max(grid.dr_m, grid.dz_m)
+        r_node_m = float(sgrid.r_nodes[i]) if sgrid is not None else float(i * grid.dr_m)
+        z_node_m = float(sgrid.z_nodes[j]) if sgrid is not None else float(grid.geometry.z_min_m + j * grid.dz_m)
         debye: float | None
         if n_peak > 0.0 and t_peak > 0.0:
             debye = sqrt(EPSILON_0_F_PER_M * t_peak * EV_J / (n_peak * ELEMENTARY_CHARGE_C**2))
@@ -2423,8 +2533,8 @@ def window_peak_debye(
             "resolved": resolved,
             "resolved_nodes": int(resolved_mask.sum()),
             "node": [int(i), int(j)],
-            "r_m": float(i * grid.dr_m),
-            "z_m": float(grid.geometry.z_min_m + j * grid.dz_m),
+            "r_m": r_node_m,
+            "z_m": z_node_m,
             "n_e_peak_per_m3": n_peak,
             "t_e_peak_ev": t_peak,
             "debye_length_m": debye,
@@ -2659,6 +2769,7 @@ class Simulation:
         self.spatial_neutrals_on = config.spatial_neutrals_active
         self._last_neutral_sample: dict[str, Any] | None = None
         relax_gates = bool(config.field_scheme is not None and config.field_scheme.relax_explicit_stability_gates)
+        sgrid = getattr(self.masks, "stretched_grid", None)
         self.stability = require_stable(
             stability_report(
                 config.grid, config.dt_s,
@@ -2671,6 +2782,10 @@ class Simulation:
                 relax_omega_pe=relax_gates and config.ecsim_active,
                 relax_debye=relax_gates and (config.ec_gather_active or config.shape_order == 2),
                 relax_omega_ce=relax_gates and config.magnetized_pusher_active,
+                min_dr_m=(sgrid.min_dr_m if sgrid is not None else None),
+                min_dz_m=(sgrid.min_dz_m if sgrid is not None else None),
+                max_dr_m=(sgrid.max_dr_m if sgrid is not None else None),
+                max_dz_m=(sgrid.max_dz_m if sgrid is not None else None),
             )
         )
         self.backend_name = backend

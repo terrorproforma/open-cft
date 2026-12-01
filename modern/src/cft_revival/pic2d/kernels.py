@@ -42,6 +42,20 @@ def bilinear_weights(grid: Grid2D, r_m: np.ndarray, z_m: np.ndarray):
     return i, j, (w00, w10, w01, w11)
 
 
+def _bilinear_weights_for_masks(masks: MeshMasks, r_m: np.ndarray, z_m: np.ndarray):
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is None:
+        return bilinear_weights(masks.grid, r_m, z_m)
+    from .stretched_mesh import stretched_cell_index
+
+    i, j, s, t = stretched_cell_index(sgrid, r_m, z_m)
+    w00 = (1.0 - s) * (1.0 - t)
+    w10 = s * (1.0 - t)
+    w01 = (1.0 - s) * t
+    w11 = s * t
+    return i, j, (w00, w10, w01, w11)
+
+
 def deposit_node_charge(
     masks: MeshMasks,
     species: Species2D,
@@ -58,7 +72,7 @@ def deposit_node_charge(
     """
 
     grid = masks.grid
-    i, j, weights = bilinear_weights(grid, particles.r_m, particles.z_m)
+    i, j, weights = _bilinear_weights_for_masks(masks, particles.r_m, particles.z_m)
     per_particle = species.charge_c * species.macro_weight
     shape = grid.node_shape
     wm = particles.weight_mult
@@ -86,7 +100,7 @@ def deposit_node_charge(
 def deposit_node_moment(masks: MeshMasks, particles: ParticleArrays, values: np.ndarray) -> np.ndarray:
     """Float64 bilinear deposition of an arbitrary per-particle scalar (diagnostics)."""
 
-    i, j, weights = bilinear_weights(masks.grid, particles.r_m, particles.z_m)
+    i, j, weights = _bilinear_weights_for_masks(masks, particles.r_m, particles.z_m)
     out = np.zeros(masks.grid.node_shape, dtype=np.float64)
     for di, dj, weight in ((0, 0, weights[0]), (1, 0, weights[1]), (0, 1, weights[2]), (1, 1, weights[3])):
         np.add.at(out, (i + di, j + dj), weight * values)
@@ -204,6 +218,33 @@ def classify_boundary(masks: MeshMasks, r_m: np.ndarray, z_m: np.ndarray) -> np.
     codes[anode] = BOUNDARY_ANODE
     codes[exit_plane] = BOUNDARY_EXIT
     remaining = ~(anode | exit_plane)
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is not None:
+        from .stretched_mesh import stretched_cell_index
+
+        r_max = float(geometry.max_radius_m)
+        z_min = float(geometry.z_min_m)
+        z_max = float(geometry.domain_z_max_m)
+        beyond_box = r_m >= r_max
+        too_far = r_m >= (r_max + float(sgrid.dr_cells[-1]))
+        r_clamped = np.clip(r_m, 0.0, r_max)
+        z_clamped = np.clip(z_m, z_min, z_max)
+        i_clipped, j, _, _ = stretched_cell_index(sgrid, r_clamped, z_clamped)
+        in_plasma = masks.plasma_cell[i_clipped, j] & ~beyond_box
+        wall = remaining & ~in_plasma
+        codes[wall] = BOUNDARY_WALL
+        if np.any(wall):
+            idx = np.flatnonzero(wall)
+            ic = i_clipped[idx]
+            jj = j[idx]
+            touches = np.zeros(idx.shape, dtype=bool)
+            inside_box = ~too_far[idx]
+            for di in (0, 1):
+                for dj in (0, 1):
+                    touches |= masks.plasma_node[ic + di, jj + dj]
+            invalid = ~(touches & inside_box)
+            codes[idx[invalid]] = BOUNDARY_INVALID
+        return codes
     fr = r_m / grid.dr_m
     i = np.floor(fr).astype(np.int64)
     j = np.clip(np.floor((z_m - geometry.z_min_m) / grid.dz_m).astype(np.int64), 0, grid.axial_cells - 1)
@@ -247,12 +288,20 @@ def wall_surface_deposit(
     surface = np.zeros(grid.node_shape, dtype=np.float64)
     if r_m.size == 0:
         return surface
-    fr = np.clip(r_m / grid.dr_m, 0.0, grid.radial_cells - 1e-12)
-    fz = np.clip((z_m - grid.geometry.z_min_m) / grid.dz_m, 0.0, grid.axial_cells - 1e-12)
-    i = np.floor(fr).astype(np.int64)
-    j = np.floor(fz).astype(np.int64)
-    s = fr - i
-    t = fz - j
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is not None:
+        from .stretched_mesh import stretched_cell_index
+
+        r_c = np.clip(r_m, 0.0, float(grid.geometry.max_radius_m))
+        z_c = np.clip(z_m, float(grid.geometry.z_min_m), float(grid.geometry.domain_z_max_m))
+        i, j, s, t = stretched_cell_index(sgrid, r_c, z_c)
+    else:
+        fr = np.clip(r_m / grid.dr_m, 0.0, grid.radial_cells - 1e-12)
+        fz = np.clip((z_m - grid.geometry.z_min_m) / grid.dz_m, 0.0, grid.axial_cells - 1e-12)
+        i = np.floor(fr).astype(np.int64)
+        j = np.floor(fz).astype(np.int64)
+        s = fr - i
+        t = fz - j
     raw = [(0, 0, (1 - s) * (1 - t)), (1, 0, s * (1 - t)), (0, 1, (1 - s) * t), (1, 1, s * t)]
     plasma = masks.plasma_node
     total = np.zeros_like(s)

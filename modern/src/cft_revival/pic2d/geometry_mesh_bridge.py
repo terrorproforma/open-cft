@@ -351,6 +351,7 @@ def _mesh_masks_from_stretched(sm: StretchedMeshMasks) -> MeshMasks:
         backing_potential_v=sm.backing_potential_v,
         plasma_cond_r=sm.plasma_cond_r,
         plasma_cond_z=sm.plasma_cond_z,
+        stretched_grid=sm.stretched_grid,
     )
 
 

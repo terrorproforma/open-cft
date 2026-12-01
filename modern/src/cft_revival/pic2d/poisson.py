@@ -515,6 +515,67 @@ def electric_field_nodes(masks: MeshMasks, phi: np.ndarray) -> tuple[np.ndarray,
         out[dst_i, dst_j] = values[src_i, src_j]
         return out
 
+    sgrid = getattr(masks, "stretched_grid", None)
+    if sgrid is not None:
+        r_nodes = sgrid.r_nodes
+        z_nodes = sgrid.z_nodes
+        for axis, coords, target in ((0, r_nodes, e_r), (1, z_nodes, e_z)):
+            step = (1, 0) if axis == 0 else (0, 1)
+            plus1 = shifted(plasma, *step)
+            minus1 = shifted(plasma, -step[0], -step[1])
+            plus2 = shifted(plasma, 2 * step[0], 2 * step[1])
+            minus2 = shifted(plasma, -2 * step[0], -2 * step[1])
+            phi_p1 = shifted_values(phi, *step)
+            phi_m1 = shifted_values(phi, -step[0], -step[1])
+            phi_p2 = shifted_values(phi, 2 * step[0], 2 * step[1])
+            phi_m2 = shifted_values(phi, -2 * step[0], -2 * step[1])
+            coord_2d = np.broadcast_to(
+                coords[:, None] if axis == 0 else coords[None, :],
+                phi.shape,
+            )
+            c_p1 = shifted_values(coord_2d, *step)
+            c_m1 = shifted_values(coord_2d, -step[0], -step[1])
+            c_p2 = shifted_values(coord_2d, 2 * step[0], 2 * step[1])
+            c_m2 = shifted_values(coord_2d, -2 * step[0], -2 * step[1])
+            central = plasma & plus1 & minus1
+            forward2 = plasma & plus1 & ~minus1 & plus2
+            forward1 = plasma & plus1 & ~minus1 & ~plus2
+            backward2 = plasma & minus1 & ~plus1 & minus2
+            backward1 = plasma & minus1 & ~plus1 & ~minus2
+            if central.any():
+                hm = coord_2d[central] - c_m1[central]
+                hp = c_p1[central] - coord_2d[central]
+                hs = hm + hp
+                dphi = (
+                    (hp / (hm * hs)) * (phi[central] - phi_m1[central])
+                    + (hm / (hp * hs)) * (phi_p1[central] - phi[central])
+                )
+                target[central] = -dphi
+            if forward2.any():
+                h1 = c_p1[forward2] - coord_2d[forward2]
+                h2 = c_p2[forward2] - coord_2d[forward2]
+                dphi = (
+                    (h2 / (h1 * (h2 - h1))) * (phi_p1[forward2] - phi[forward2])
+                    - (h1 / (h2 * (h2 - h1))) * (phi_p2[forward2] - phi[forward2])
+                )
+                target[forward2] = -dphi
+            if forward1.any():
+                h1 = c_p1[forward1] - coord_2d[forward1]
+                target[forward1] = -(phi_p1[forward1] - phi[forward1]) / h1
+            if backward2.any():
+                h1 = coord_2d[backward2] - c_m1[backward2]
+                h2 = coord_2d[backward2] - c_m2[backward2]
+                dphi = (
+                    (h2 / (h1 * (h2 - h1))) * (phi[backward2] - phi_m1[backward2])
+                    - (h1 / (h2 * (h2 - h1))) * (phi[backward2] - phi_m2[backward2])
+                )
+                target[backward2] = -dphi
+            if backward1.any():
+                h1 = coord_2d[backward1] - c_m1[backward1]
+                target[backward1] = -(phi[backward1] - phi_m1[backward1]) / h1
+        e_r[masks.axis_node] = 0.0
+        return e_r, e_z
+
     for axis, spacing, target in ((0, dr, e_r), (1, dz, e_z)):
         step = (1, 0) if axis == 0 else (0, 1)
         plus1 = shifted(plasma, *step)
