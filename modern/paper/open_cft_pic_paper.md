@@ -158,8 +158,24 @@ Running the full-stack axisymmetric 2D-rz engine (`120 × 100` mesh, `0.50 mm`, 
 
 Starting strictly from roundoff noise (`E_θ,rms ~ 9e-12 V/m`), both discharges spontaneously destabilize into rotating `m = 1` spokes with zero CUDA graph recaptures and machine-precision modal Poisson residuals (`≤ 1.88e-24`; 2-rank distributed Schur parity `≤ 7.82e-15`), landing directly inside the empirical Hall/CFT anomalous mobility band (`0.01–1/16`) and `5–6×` above local 2D ECDI.
 
+![Figure 10: GPU-Ray-Marched 3D Volumetric Showcase of the Four Core H100 Thruster Regimes](./figures/fig10_3d_thruster_showcase.png)
+
+### 6.3 Universal Electric-Propulsion Benchmarks Across Five Additional Thruster Families (6× H100, `$2.85` Total)
+
+To demonstrate generality across the full electric-propulsion taxonomy, five additional gold-standard benchmarks were executed in parallel on NVIDIA H100 GPUs (backed by `75` new CPU/CUDA verification tests, bringing the repository total to **`1,436` automated tests**):
+
+| Thruster Family / Benchmark | GraPHIC (1× H100) | Literature Baseline & Speedup | Key Validated Physics Observables |
+| :--- | :--- | :--- | :--- |
+| **NSTAR GIT Ion Optics + CEX** (Polk 1999; Goebel & Katz 2008) | **`38.3 s`** (`48×322`, `4 µs`, `522 st/s`) | Hours CPU CEX2D / ffx (`~100×`) | `v_iz = 40.61 km/s` (`-0.25%`), `0.000%` direct imp., `-58.0 V` saddle, `0.0138 mm/khr` Mo barrel erosion |
+| **NSTAR Unscaled 30 cm Ring-Cusp Chamber** (Wirz & Katz 2005) | **`97.1 s`** (`60×64`, `10 µs`, `515 st/s`) | Hours–days scaled CPU PIC (`~100×`) | True `30 cm` (`R=15, L=16 cm`), `div(B) = 6.9e-17`, `I(Xe2+)/I(Xe+) = 0.156`, `F_r = 0.588`, `I_d = 12.39 A` |
+| **LANDMARK 2D Penning Spoke** (Villafana 2021; Powis 2025) | **`8.59 min`** (**`0.140 ns/p-step`**, `7.39M` p) | `82 h` on `4× V100` (**`~143×` wall / `~573×` GPU-h**) | Spontaneous `m = 1` spoke @ `42.5 kHz` (ref `15–45`), `v_s = 3.47 km/s`, `|φ_0| = 50.6 V`, `T_e = 5.92 eV` |
+| **Magnetic Nozzle Plume & Detachment** (Ahedo & Merino 2010; Takahashi 2019) | **`7.90 min`** (`64×128`, `20 µs`, Ar⁺) | Multi-day kinetic CPU PIC (`~10²–10³×`) | `div(B) = 9.2e-17`, `M_pk = 3.23`, `F_tot = 1.107 F_0`, `Δθ = +5.56°` inward detachment, `0.0` `Q` err |
+| **Electrospray ILIS Hybrid P3M + ToF** (Lozano 2005; Miller & Lozano 2020) | **`67.0 s`** P3M / **`17.8 s`** PM-only (`100 ns`) | Hours `O(N²)` CPU P3M (`~100×`) | `E_tip = 1.21e8 V/m`, `I_sp = 2,885 s`, `η_p = 0.865`, **`θ_95 = 20.24°` vs. `3.06°` PM-only (`6.61×` Coulomb proof)** |
+
+![Figure 11: GPU-Ray-Marched 3D Universal Electric-Propulsion Showcase Across Five Additional Thruster Families](./figures/fig11_universal_ep_3d_showcase.png)
+
 ---
 
 ## 7. Scope, Future Horizons & Conclusion
 
-Every algorithmic and physical capability presented in this paper—including 100%-physics-identical bare-metal `L9` execution with Xe(6s) metastables and Xe²⁺/Xe³⁺ ionization (`1.345 ns/p-step` on H100), full-stack stretched-mesh GPU production integration (`500,000` steps = `1.00 µs` on H100 at `730.5 st/s`), second-order cut-cell embedded boundaries with analytic GPU wall impacts, and 2× H100 first-principles 3D3V azimuthal-spoke campaigns—is complete, tested (**1,361 automated verification tests**), and cloud-verified end to end. Natural future horizons beyond the present electrostatic + Darwin-EM xenon/helium scope include multi-node multi-microsecond 3D3V scaling via our distributed NCCL Schur-complement solver, drop-in alternative propellant tables (Kr, Ar, I₂, N₂/O₂), and GHz full-wave microwave heating modules for ECR and microwave-discharge CFTs. All code, SHA-256 cross-section tables, tests, and cloud benchmark scripts are openly reproducible at `https://github.com/terrorproforma/GraPHIC`.
+Every algorithmic and physical capability presented in this paper—spanning 100%-physics-identical bare-metal `L9` execution (`1.345 ns/p-step` on H100), sub-nanosecond `L8` (`0.954 ns/p-step`, `9.1×–15.7×` vs. ungraphed ECsim), `39×` vs. WarpX H100 / `55×–458×` vs. 7-code CPU MPI on Charoy (`1.10 h`), `~143×` wall / `~573×` GPU-h vs. `4× V100` on LANDMARK Penning (`0.140 ns/p-step`, `8.59 min`), `28.3 min` unscaled 2D-rz SPT-100 LIF validation, `10¹⁶×` tighter energy conservation, full-stack stretched-mesh GPU production integration, second-order cut-cell embedded boundaries, 2× H100 first-principles 3D3V azimuthal spokes, and all five additional universal EP benchmarks (NSTAR optics, unscaled 30 cm NSTAR chamber, Penning spoke, magnetic nozzle detachment, and hybrid GPU P3M electrospray)—is complete, tested (**`1,436` automated verification tests**), and cloud-reproduced end to end. All code, SHA-256 cross-section tables, tests, 4K GPU 3D renders, interactive WebGL2 showcase, and cloud benchmark harnesses are openly reproducible at `https://github.com/terrorproforma/GraPHIC`.

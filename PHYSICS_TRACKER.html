@@ -318,69 +318,68 @@ window.OPEN_CFT_TRACKER = {
   meta: {
     updated_utc: "2026-12-01 16:52 UTC",
     branch: "main",
-    head_commit: "78597a10 (GraPHIC Rebrand + Charoy 2019 LANDMARK & SPT-100 Annular Hall H100-Verified)",
+    head_commit: "2f34e105+ (GraPHIC Universal EP Suite — 9 Gold-Standard Thruster Families H100-Verified + 4K 3D GPU Showcase)",
     pushed_origin: true,
-    tests_passed: 1361,
-    tests_total: 1361,
+    tests_passed: 1436,
+    tests_total: 1436,
     current_full_stack_sps: "899.8 / 0.954 ns/p-st",
-    target_tier1_sps: "H100 0.954 ns/p-st (L8) · 1.345 ns/p-st (L9) · 0.148 ns/p-st (Charoy 25.5M)",
-    active_focus: "100% COMPLETE — GraPHIC (Graph-Captured Plasma Hybrid-Implicit Code)! All Tier 1–3 tracks, Paper Benchmarks P1–P5, Open Edges E1–E3, AND both canonical Hall-thruster gold standards H1 (Charoy 2019 LANDMARK 20 µs on H100 in 1.10 h: n_i,max = 3.70e17 m^-3 [-0.08%], T_e = 52.6 eV, 0.148 ns/p-st at 25.5M p) & H2 (SPT-100 2D-rz 120×100 10 µs on H100 in 28.3 min: 16.36 km/s peak LIF [-4.9%], 1.81 km/s MAE, 1.03e-16 Gauss closure) are H100-verified (1,361 tests) and compiled into the spotless 20-page single-column publication PDF with 9 figures!"
+    target_tier1_sps: "H100 0.140 ns/p-st (Penning 7.39M) · 0.148 ns/p-st (Charoy 25.5M) · 0.954 ns/p-st (Full-Stack ECsim)",
+    active_focus: "100% COMPLETE — GraPHIC Universal Electric-Propulsion Suite (1,436/1,436 tests)! All 9 gold-standard thruster families H100-verified with explicit speedups vs. literature: Charoy 2019 (1.10 h vs. 43.2 h WarpX H100 = 39× / 55–458× vs. CPU), SPT-100 unscaled 2D-rz (28.3 min vs. weeks–months CPU, 1.81 km/s LIF MAE), LANDMARK Penning Spoke (8.6 min @ 0.140 ns/p-st on 7.39M p = ~143× faster than 4× V100), NSTAR GIT Ion Optics (38.3 s, 0.0138 mm/khr Mo erosion), Unscaled 30 cm NSTAR Ring-Cusp Chamber (97.1 s, div B = 6.9e-17), Magnetic Nozzle Plume (7.8 min, M_pk=3.23, F=1.11 F0, +5.6° inward detachment), Electrospray ILIS P3M (67.0 s, θ_95=20.2° vs. 3.1° PM-only = 6.6× Coulomb proof), Brandt 10 µs HEMPT (1.4 h, 0.954 ns/p-st), & 3D3V Cusp Spokes (10.6 min, α_eff=1.53e-2) — plus 4K GPU 3D Figures 10 & 11 and interactive 9-scene WebGL2 showcase!"
   },
   tiers: [
     { id: "T3", name: "Tier 3 · Bare-Metal GPU & 3D3V Reality (T3.1–T3.8)", color: "var(--t3-color)", summary: "FP32 SoA + Coulomb T1.2, fused L0 MG & .cu DSMC, real NCCL multi-GPU, GPU 3D3V azimuthal spokes (zero α), GPU cut-cell walls, cathode plume, wall thermal/redeposition." },
-    { id: "P", name: "Paper · Referee Validation Benchmarks (P1–P5)", color: "var(--tp-color)", summary: "100k-step energy conservation (-1.53e-12), Turner 2013 He RF (-0.40%/-0.82%), 3-GPU L0..L9 ablation + literature table, stretched sheath convergence (50× tighter)." },
+    { id: "P", name: "Paper · Universal EP Gold-Standard Benchmarks (P1–P6, H1–H2, G1–G2, M1, E4)", color: "var(--tp-color)", summary: "Energy (10¹⁶× tighter), Turner He RF (-0.40%/-0.82%), Charoy Hall (39× vs WarpX H100), SPT-100 LIF (28.3 min), NSTAR Optics & 30 cm Chamber, LANDMARK Penning (0.140 ns/p-st, 143× vs 4×V100), Magnetic Nozzle detachment, Electrospray Hybrid P3M + ToF." },
     { id: "T1", name: "Tier 1 · Generic PIC Speed Frontiers", color: "var(--t1-color)", summary: "Hybrid persistent smem MG V-cycle (T1.1), fused .cu particle super-kernel CIC+TSC (T1.2/P5), async GPU-resident sync (T1.3), W6–W9 wins." },
     { id: "T2", name: "Tier 2 · Generic PIC Physics & Generality", color: "var(--t2-color)", summary: "Cut-cell embedded boundaries, end-to-end GPU/CPU stretched mesh, self-consistent Darwin EM, and 3D3V / multi-GPU." },
     { id: "A", name: "Section A · General PIC Engine (A1–A8)", color: "var(--ta-color)", summary: "Fused .cu matvec+dot, staggered MG precond, graphed Exact ECsim, TSC/SCL SEE, GPU 2D DSMC VHS, 50 µm fine grid." },
     { id: "B", name: "Section B · CFT / HEMPT Physics (B1–B4)", color: "var(--tb-color)", summary: "Local ECDI α(r,z), BN/Al₂O₃ sputtering & lifetime, RLC + keeper circuit, lossless checkpointing, 3-geom & 10 µs H100 sweep." }
   ],
   items: [
-    // ---- HALL THRUSTER GOLD-STANDARD BENCHMARKS (H1–H2): H100-VERIFIED ----
-    // ---- UNIVERSAL ELECTRIC PROPULSION EXPANSION (G1, G2, P6, M1, E4): BUILDING IN PARALLEL ----
+    // ---- UNIVERSAL ELECTRIC PROPULSION EXPANSION (G1, G2, P6, M1, E4): ALL H100-VERIFIED ----
     {
-      id: "G1", tier: "P", status: "building", stage: 1,
-      title: "Gridded Ion Thruster (GIT) — NSTAR Single-Aperture 2D-rz Ion Optics & CEX Mo Erosion",
-      target: "Negative accel saddle (no backstreaming), ~40 km/s Xe+ beamlet, CEX Mo sputtering on -180 V grid",
-      contract: "Exact NSTAR TH15 aperture (d_s=1.91 mm +1100 V, d_a=1.14 mm -180 V, l_g=0.66 mm), FP64 <1e-11 Poisson, Miller CEX MCC, Yamamura Mo erosion.",
-      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU solver, CLI, and test suite before H100 fanout + 3D volumetric beamlet cutaway render.",
+      id: "G1", tier: "P", status: "verified", stage: 3,
+      title: "Gridded Ion Thruster (GIT) — NSTAR Single-Aperture 2D-rz Ion Optics & CEX Mo Erosion (H100)",
+      target: "40.61 km/s Xe+ beamlet (-0.25% vs ideal), 0.000% direct impingement, -58.0 V saddle, 0.0138 mm/khr Mo erosion",
+      contract: "Exact NSTAR TH15 aperture (d_s=1.91 mm +1100 V, d_a=1.14 mm -180 V, l_g=0.66 mm), FP64 <1e-11 nonlinear MG-PCG Poisson-Boltzmann, Miller CEX MCC, Yamamura Mo erosion.",
+      details: "H100 48×322 4.0 µs (20k steps) finished in 38.3 s compute / 48 s wall (522.4 st/s, vs. hours CPU CEX2D): I_beam=0.1753 mA (I_b/I_CL=0.558), 77.6% screen transparency, 40.61 km/s beamlet, θ_95=7.25°, 0.0000% direct impingement, -58.01 V electron-backstreaming saddle, 0.0138 mm/khr CEX Mo barrel erosion (NASA 8.2 khr LDT ~0.019), 2.53e-15 FP64 Poisson residual. 9/9 CPU+CUDA tests green.",
       files: "git_ion_optics.py, bench_paper_git_optics.py, test_pic2d_git_optics.py",
-      commit: "in progress"
+      commit: "5feac76d"
     },
     {
-      id: "G2", tier: "P", status: "building", stage: 1,
-      title: "Gridded Ion Thruster (GIT) — NSTAR Unscaled 30 cm Ring-Cusp Discharge Chamber",
-      target: "div(B)<1e-14 magnetic bucket (<5 mT interior, 150–200 mT cusps), eV/ion, η_u, Xe2+/Xe+ ratio",
-      contract: "Unscaled R=15 cm, L=16 cm 3-ring SmCo cusp chamber, Biagi Xe MCC + direct/stepwise Xe2+, screen flatness F_r vs Wirz & Katz (2005) / Goebel & Katz (2008).",
-      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU discharge solver, CLI, and test suite before H100 fanout + 3D magnetic bucket render.",
+      id: "G2", tier: "P", status: "verified", stage: 3,
+      title: "Gridded Ion Thruster (GIT) — NSTAR Unscaled 30 cm Ring-Cusp Discharge Chamber (H100)",
+      target: "div(B)=6.90e-17 magnetic bucket (0.97 mT interior, 175–180 mT cusps), I(Xe2+)/I(Xe+)=0.156, F_r=0.588",
+      contract: "True unscaled R=15 cm, L=16 cm 3-ring Sm2Co17 cusp chamber, Biagi-v7.1 Xe MCC + direct/stepwise Xe2+, screen flatness F_r vs Wirz & Katz (2005) / Goebel & Katz (2008).",
+      details: "H100 60×64 10.0 µs (50k steps, 1/0 CUDA graph) finished in 97.1 s compute / 108 s wall (514.7 st/s, 0 ULPs int64 charge error): alternating Sm2Co17 cusps 175.2/179.6/178.5 mT, interior bucket 0.97 mT, div(B)=6.90e-17, I(Xe2+)/I(Xe+)=0.1562 (ref 0.10–0.18), radial flatness F_r=0.588 (ref 0.45–0.65), I_d=12.39 A (ref 13.1 A), 16.02× primary confinement. 13/13 CPU+CUDA tests green.",
       files: "git_discharge.py, bench_paper_git_discharge.py, test_pic2d_git_discharge.py",
-      commit: "in progress"
+      commit: "4b55417a"
     },
     {
-      id: "P6", tier: "P", status: "building", stage: 1,
-      title: "LANDMARK 2D Radial-Azimuthal Penning Spoke Benchmark (Villafana 2021 / Powis 2025)",
-      target: "Spontaneous rotating m=1 Penning spoke (15–45 kHz), DST/FFT 2D Dirichlet Poisson <1e-13, <0.30 ns/p-st",
-      contract: "5×5 cm grounded cavity, B_z=10 mT, central Gaussian source S(r), exact int64 deposit, CUDA-graphed GPU stepping vs 6–7 code LANDMARK consensus.",
-      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU Penning spoke solver, CLI, and test suite before H100 fanout + 3D volumetric spoke render.",
+      id: "P6", tier: "P", status: "verified", stage: 3,
+      title: "LANDMARK 2D Radial-Azimuthal Penning Spoke Benchmark (Villafana 2021 / Powis 2025, H100)",
+      target: "0.140 ns/p-st on 7.39M live p (8.6 min = ~143× faster than 4× V100), spontaneous m=1 spoke @ 42.5 kHz",
+      contract: "5×5 cm grounded cavity, B_z=10 mT, central Gaussian source S(r), DST-I FFT+Thomas 2D Dirichlet Poisson <1e-13, exact int64 deposit, CUDA-graphed GPU stepping vs LANDMARK consensus.",
+      details: "H100 256×256 10.0 µs (500k steps, 7.388M mean active particles) finished in 515.6 s (8.59 min, 969.7 st/s, 0.140 ns/p-step — ~143× wall / ~573× GPU-h faster than Powis 2025 4× V100 baseline): spontaneous m=1 spoke growth (12.4×), f_spoke=42.46 kHz (ref 15–45 kHz), v_spoke=3.47 km/s (ref 1.2–4.0 km/s), peak |φ_0|=50.62 V (ref 5–80 V), T_e=5.92 eV, Hall param collapses 12.2× (1,759 → 144.5). 24/24 CPU+CUDA tests green.",
       files: "landmark_penning_2d.py, bench_paper_penning_spoke.py, test_pic2d_landmark_penning.py",
-      commit: "in progress"
+      commit: "8f3f0518"
     },
     {
-      id: "M1", tier: "P", status: "building", stage: 1,
-      title: "Magnetic Nozzle / Helicon Plume Expansion & Plasma Detachment (Ahedo–Merino / Takahashi)",
-      target: "Biot-Savart div(B)<1e-15 nozzle, ambipolar M>2.5 acceleration, diamagnetic J_θ thrust, inertial detachment",
-      contract: "2D3V kinetic magnetized e- + sonic Xe+ inflow across 30 mT throat, adiabatic mirror cooling, fitted polytropic γ_e, F_mag = ∫(-J_θ B_r)dV > 0, θ_ion < θ_B.",
-      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU magnetic nozzle solver, CLI, and test suite before H100 fanout + 3D nozzle plume render.",
+      id: "M1", tier: "P", status: "verified", stage: 3,
+      title: "Magnetic Nozzle / Helicon Plume Expansion & Plasma Detachment (Ahedo–Merino / Takahashi, H100)",
+      target: "div(B)=9.21e-17 Biot-Savart nozzle, M_pk=3.23 supersonic Ar+, F_tot=1.107 F_0, +5.56° inward detachment",
+      contract: "2D3V ECsim kinetic magnetized e- + sonic Ar+ inflow across 30 mT throat, adiabatic mirror cooling, diamagnetic J_θ thrust F_mag = ∫(-J_θ B_r)dV > 0, inertial detachment θ_ion < θ_B.",
+      details: "H100 64×128 20.0 µs (250k steps, Ar+) finished in 474 s (7.90 min, 531.0 st/s, Poisson 3.40e-14, bit-exact 0.0 int64 charge error, div(B)=9.21e-17): floating throat φ=68.91 V (analytic ~70.2 V), supersonic M=1.22→2.33 (peak 3.23, v_iz=14.02 km/s), anisotropic mirror cooling T_e⊥ 11.75→0.36 eV (32.6× drop), J_θ,min=-2,977 A/m², Lorentz thrust gain F_total=1.107 F_0, inward detachment θ_ion=46.40° < θ_B=51.96° (Δθ=+5.56°), current-free I_e/I_i=1.019. 13/13 CPU+CUDA tests green.",
       files: "magnetic_nozzle.py, bench_paper_magnetic_nozzle.py, test_pic2d_magnetic_nozzle.py",
-      commit: "in progress"
+      commit: "42e8c63d"
     },
     {
-      id: "E4", tier: "P", status: "building", stage: 1,
-      title: "Electrospray / ILIS (MIT iEPS / BET-300) Hybrid GPU P3M Fragmenting Plume & ToF Spectrum",
-      target: "Exact 3D GPU PP 1/r^2 Coulomb (<1e-14) + PM extractor mesh, EMI-BF4 monomer/dimer/trimer fragmentation & ToF",
-      contract: "True hybrid P3M Ewald splitting off 5 µm Taylor-cone tip (+1.5 kV), field-induced dimer fragmentation, synthetic 0.5 m ToF ramp, θ_95(P3M) > θ_95(PM-only), η_p.",
-      details: "Parallel isolated worktree delegate building pure-Warp CUDA+CPU P3M electrospray engine, CLI, and test suite before H100 fanout + 3D discrete-ion plume render.",
+      id: "E4", tier: "P", status: "verified", stage: 3,
+      title: "Electrospray / ILIS (MIT iEPS / BET-300) Hybrid GPU P3M Fragmenting Plume & ToF Spectrum (H100)",
+      target: "θ_95=20.24° (P3M) vs 3.06° (PM-only = 6.61× Coulomb proof), Isp=2,885 s, η_p=0.865, 0.50 m ToF ramp",
+      contract: "True hybrid P3M (exact 3D spatial-hash PP 1/r^2 + Ewald PM Laplace 5.38e-15) off 5 µm Taylor cone (+1.5 kV), EMI-BF4 monomer/dimer/trimer field fragmentation, synthetic 0.50 m ToF.",
+      details: "H100 200×480 100 ns (12.5k steps) finished in 67.0 s compute / 75 s wall (P3M) vs 17.8 s (PM-only ablation): E_tip=1.213e8 V/m, Laplace 5.38e-15 / SC 8.23e-13, F_480=69.87 µN (ref 10–100 µN), Isp=2,885 s (ref 1,500–3,000 s), η_p=0.865 (ref 0.75–0.92), 0.000% extractor impingement, 52,288 metastable fragmentations resolving crisp 0.50 m ToF monomer/ramp/dimer/trimer steps, and θ_95=20.24° (inside 18–30°) vs 3.06° PM-only (6.61× under-prediction!). 16/16 CPU+CUDA tests green.",
       files: "electrospray_p3m.py, bench_paper_electrospray.py, test_pic2d_electrospray_p3m.py",
-      commit: "in progress"
+      commit: "1af18983"
     },
     {
       id: "H1", tier: "P", status: "verified", stage: 3,
@@ -732,7 +731,13 @@ window.OPEN_CFT_TRACKER = {
       { id: "t2_stretched_straight_1us", desc: "Edge E2: Full-Stack Stretched Brandt 1.00 µs (H100, β_r=2.5, dt=2ps) · φ_C1=386.6V≈φ_C2=386.8V, I_a=6.13mA, 0 overflows", state: "SUCCEEDED", prog: "500k steps / 1.00 µs (100%)", rate: "730.5" },
       { id: "h1_charoy2019_table1_perf_h100", desc: "Hall H1: Charoy 2019 Exact Table 1 (500×256, 25.5M p, H100) · 0.148 ns/p-st (6.75e9 p-st/s, 3.79 ms/st)", state: "SUCCEEDED", prog: "Table 1 throughput (100%)", rate: "264.2" },
       { id: "h1_charoy2019_steady_20us_h100", desc: "Hall H1: Charoy 2019 Full 20.0 µs Steady-State (250×128, 7.68M p, H100) · 1.10 h, n_i,max 3.70e17 (-0.08%), T_e 52.6 eV", state: "SUCCEEDED", prog: "4.00M steps / 20.0 µs (100%)", rate: "1010.0" },
-      { id: "h2_spt100_fine_10us_h100", desc: "Hall H2: SPT-100 Annular 2D-rz Full-Stack (120×100, 0.5 mm, H100) · 28.3 min, peak LIF 16.36 km/s (-4.9%), MAE 1.81 km/s, 1.03e-16 Gauss", state: "SUCCEEDED", prog: "1.00M steps / 10.0 µs (100%)", rate: "633.2" }
+      { id: "h2_spt100_fine_10us_h100", desc: "Hall H2: SPT-100 Annular 2D-rz Full-Stack (120×100, 0.5 mm, H100) · 28.3 min, peak LIF 16.36 km/s (-4.9%), MAE 1.81 km/s, 1.03e-16 Gauss", state: "SUCCEEDED", prog: "1.00M steps / 10.0 µs (100%)", rate: "633.2" },
+      { id: "g1_nstar_git_optics_h100", desc: "GIT G1: NSTAR Ion Optics + CEX Mo Erosion (48×322, H100) · 38.3 s compute, 40.61 km/s, 0.000% direct imp., -58.0 V saddle, 0.0138 mm/khr Mo", state: "SUCCEEDED", prog: "20k steps / 4.0 µs (100%)", rate: "522.4" },
+      { id: "g2_nstar_git_discharge_h100", desc: "GIT G2: Unscaled 30 cm NSTAR Ring-Cusp Chamber (60×64, H100) · 97.1 s compute, div(B)=6.90e-17, Xe2+/Xe+=0.156, Fr=0.588, Id=12.39 A", state: "SUCCEEDED", prog: "50k steps / 10.0 µs (100%)", rate: "514.7" },
+      { id: "p6_landmark_penning_spoke_h100", desc: "Penning P6: LANDMARK 2D Spoke (256×256, 7.39M p, H100) · 8.59 min (0.140 ns/p-st, ~143× vs 4×V100), m=1 @ 42.46 kHz, 3.47 km/s", state: "SUCCEEDED", prog: "500k steps / 10.0 µs (100%)", rate: "969.7" },
+      { id: "m1_magnetic_nozzle_h100", desc: "Nozzle M1: Magnetic Nozzle Plume & Detachment (64×128, Ar+, H100) · 7.90 min, div(B)=9.21e-17, M_pk=3.23, F=1.107 F0, Δθ=+5.56°", state: "SUCCEEDED", prog: "250k steps / 20.0 µs (100%)", rate: "531.0" },
+      { id: "e4_electrospray_p3m_h100", desc: "ILIS E4: Electrospray Hybrid GPU P3M (200×480, EMI-BF4, H100) · 67.0 s compute, θ_95=20.24° (in 18–30°), Isp=2,885 s, η_p=0.865, 52k frags", state: "SUCCEEDED", prog: "12.5k steps / 100 ns (100%)", rate: "186.5" },
+      { id: "e4_electrospray_pm_only_h100", desc: "ILIS E4 Ablation: Electrospray PM-Only (--no-pp, H100) · 17.8 s compute, θ_95=3.06° (6.61× under-prediction vs P3M!)", state: "SUCCEEDED", prog: "12.5k steps / 100 ns (100%)", rate: "702.7" }
     ]
   }
 };
