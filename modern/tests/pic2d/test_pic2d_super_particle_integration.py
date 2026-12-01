@@ -466,7 +466,7 @@ def test_can_accelerate_supported_and_fallback_reasons() -> None:
     assert ok_ec is True
     assert reason_ec == "ok"
 
-    # Unsupported: TSC shape_order == 2
+    # Supported: TSC shape_order == 2
     tsc_scheme = FieldSchemeConfig(
         gather="ec",
         semi_implicit_c=0.5,
@@ -477,8 +477,8 @@ def test_can_accelerate_supported_and_fallback_reasons() -> None:
     )
     sim_tsc = _make_simulation(field_scheme=tsc_scheme)
     ok_tsc, reason_tsc = WarpSuperParticleBridge.can_accelerate(sim_tsc.backend)
-    assert ok_tsc is False
-    assert "shape_order=2" in reason_tsc
+    assert ok_tsc is True
+    assert reason_tsc == "ok"
 
     # Unsupported: magnetized exact_angle pusher without ECsim midpoint
     mag_scheme = FieldSchemeConfig(shape_order=1, pusher_mode="exact_angle")

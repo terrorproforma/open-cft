@@ -75,7 +75,9 @@ SUPER_STAT_WALL_OVERFLOW = 17
 SUPER_STAT_SURVIVING = 18
 SUPER_STAT_PZ_IMPULSE = 19
 SUPER_STAT_PZ_COLLISIONS = 20
-SUPER_STAT_COUNT = 24
+SUPER_MAX_EXC_LEVELS = 16
+SUPER_STAT_EXC_LEVELS = 24  # slots 24..39: per-level excitation tallies (up to 16 levels)
+SUPER_STAT_COUNT = 40
 
 _INSTANCE_CACHE: dict[int, CudaSuperParticleKernels | None] = {}
 
@@ -167,7 +169,7 @@ class CSuperParticleParams(ctypes.Structure):
         ("weighted", ctypes.c_int32),
         ("rng_seed", ctypes.c_int32),
         ("step_index", ctypes.c_int32),
-        ("_pad0", ctypes.c_int32),
+        ("shape_order", ctypes.c_int32),
     ]
 
 
@@ -231,6 +233,7 @@ class SuperParticleConfig:
     ecsim_mass_coeff: float = 0.0
     weighted: bool = False
     rng_seed: int = 1
+    shape_order: int = 1  # 1 = CIC bilinear, 2 = TSC 2nd-order quadratic B-spline (3x3)
 
     def __post_init__(self) -> None:
         if self.nr < 1 or self.nz < 1:
@@ -245,6 +248,10 @@ class SuperParticleConfig:
             raise PIC2DValidationError("ec_gather must be 0 (bilinear), 1 (Lewis EC), or 2 (ECsim midpoint)")
         if self.neutral_layout not in (0, 1, 2):
             raise PIC2DValidationError("neutral_layout must be 0 (scalar), 1 (cell), or 2 (nodal)")
+        if self.shape_order not in (1, 2):
+            raise PIC2DValidationError(f"shape_order must be 1 (CIC) or 2 (TSC), got {self.shape_order}")
+        if self.n_exc < 1 or self.n_exc > SUPER_MAX_EXC_LEVELS:
+            raise PIC2DValidationError(f"n_exc must be in 1..{SUPER_MAX_EXC_LEVELS}, got {self.n_exc}")
 
     @property
     def node_count(self) -> int:
@@ -351,7 +358,7 @@ class SuperParticleConfig:
             weighted=1 if (self.weighted and weight_mult is not None) else 0,
             rng_seed=int(self.rng_seed),
             step_index=int(step_index),
-            _pad0=0,
+            shape_order=int(self.shape_order),
         )
 
 
@@ -541,6 +548,9 @@ class CudaSuperParticleKernels:
             self._fn_step = ctypes.c_void_p()
             self._fn_step_smem = ctypes.c_void_p()
             self._fn_step_fp32_soa = ctypes.c_void_p()
+            self._fn_step_tsc = ctypes.c_void_p()
+            self._fn_step_tsc_smem = ctypes.c_void_p()
+            self._fn_step_tsc_fp32_soa = ctypes.c_void_p()
             self._fn_commit_births = ctypes.c_void_p()
             self._fn_advance_slots = ctypes.c_void_p()
 
@@ -548,6 +558,9 @@ class CudaSuperParticleKernels:
                 ("_fn_step", b"super_electron_step_kernel"),
                 ("_fn_step_smem", b"super_electron_step_smem_kernel"),
                 ("_fn_step_fp32_soa", b"super_electron_step_fp32_soa_kernel"),
+                ("_fn_step_tsc", b"super_electron_step_tsc_kernel"),
+                ("_fn_step_tsc_smem", b"super_electron_step_tsc_smem_kernel"),
+                ("_fn_step_tsc_fp32_soa", b"super_electron_step_tsc_fp32_soa_kernel"),
                 ("_fn_commit_births", b"super_commit_births_kernel"),
                 ("_fn_advance_slots", b"super_advance_slots_kernel"),
             ):
@@ -571,11 +584,12 @@ class CudaSuperParticleKernels:
             )
             self.max_optin_smem_bytes = int(max_optin.value) if max_optin.value > 0 else 49152
             self.sm_count = max(int(sm_count.value), 1)
-            drv.cuFuncSetAttribute(
-                self._fn_step_smem,
-                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                ctypes.c_int(self.max_optin_smem_bytes),
-            )
+            for fn_smem in (self._fn_step_smem, self._fn_step_tsc_smem):
+                drv.cuFuncSetAttribute(
+                    fn_smem,
+                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    ctypes.c_int(self.max_optin_smem_bytes),
+                )
         self.arch = arch
 
     @staticmethod
@@ -632,6 +646,7 @@ class CudaSuperParticleKernels:
         b_z: Any,
         dim: int,
         phi: Any | None = None,
+        tsc_fold_map: Any | None = None,
         slots: Any | None = None,
         slot_index: int = 0,
         step_index: int = 0,
@@ -729,8 +744,9 @@ class CudaSuperParticleKernels:
         c_b_ivz = _c_ptr(buffers.birth_i_vz if buffers is not None else None)
         c_b_w = _c_ptr(buffers.birth_weight if buffers is not None else None)
         c_stats = _c_ptr(stats_arr)
+        c_fold_map = _c_ptr(tsc_fold_map)
 
-        args = (ctypes.c_void_p * 37)(
+        args = (ctypes.c_void_p * 38)(
             ctypes.addressof(c_params),
             ctypes.addressof(c_r),
             ctypes.addressof(c_z),
@@ -768,16 +784,19 @@ class CudaSuperParticleKernels:
             ctypes.addressof(c_b_ivz),
             ctypes.addressof(c_b_w),
             ctypes.addressof(c_stats),
+            ctypes.addressof(c_fold_map),
         )
 
         block = max(32, ((int(block_size) + 31) // 32) * 32)
         stream = self._stream()
+        is_tsc = int(config.shape_order) == 2
 
         if is_fp32_soa:
             grid_x = max((int(dim) + block - 1) // block, 1)
+            fn_fp32 = self._fn_step_tsc_fp32_soa if is_tsc else self._fn_step_fp32_soa
             _cu_check(
                 self._drv.cuLaunchKernel(
-                    self._fn_step_fp32_soa,
+                    fn_fp32,
                     ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
                     ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
                     ctypes.c_uint(0),
@@ -785,9 +804,9 @@ class CudaSuperParticleKernels:
                     args,
                     ctypes.c_void_p(0),
                 ),
-                "cuLaunchKernel(super_electron_step_fp32_soa)",
+                "cuLaunchKernel(super_electron_step_tsc_fp32_soa)" if is_tsc else "cuLaunchKernel(super_electron_step_fp32_soa)",
             )
-            return "fp32_soa"
+            return "fp32_soa_tsc" if is_tsc else "fp32_soa"
 
         smem_bytes = config.node_count * 8
         use_smem = (
@@ -799,9 +818,10 @@ class CudaSuperParticleKernels:
 
         if use_smem:
             grid_x = min(max(self.sm_count, 1), max((int(dim) + block - 1) // block, 1))
+            fn_smem = self._fn_step_tsc_smem if is_tsc else self._fn_step_smem
             _cu_check(
                 self._drv.cuLaunchKernel(
-                    self._fn_step_smem,
+                    fn_smem,
                     ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
                     ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
                     ctypes.c_uint(smem_bytes),
@@ -809,14 +829,15 @@ class CudaSuperParticleKernels:
                     args,
                     ctypes.c_void_p(0),
                 ),
-                "cuLaunchKernel(super_electron_step_smem)",
+                "cuLaunchKernel(super_electron_step_tsc_smem)" if is_tsc else "cuLaunchKernel(super_electron_step_smem)",
             )
-            return "fp64_smem_tile"
+            return "fp64_smem_tile_tsc" if is_tsc else "fp64_smem_tile"
 
         grid_x = max((int(dim) + block - 1) // block, 1)
+        fn_warp = self._fn_step_tsc if is_tsc else self._fn_step
         _cu_check(
             self._drv.cuLaunchKernel(
-                self._fn_step,
+                fn_warp,
                 ctypes.c_uint(grid_x), ctypes.c_uint(1), ctypes.c_uint(1),
                 ctypes.c_uint(block), ctypes.c_uint(1), ctypes.c_uint(1),
                 ctypes.c_uint(0),
@@ -824,9 +845,9 @@ class CudaSuperParticleKernels:
                 args,
                 ctypes.c_void_p(0),
             ),
-            "cuLaunchKernel(super_electron_step)",
+            "cuLaunchKernel(super_electron_step_tsc)" if is_tsc else "cuLaunchKernel(super_electron_step)",
         )
-        return "fp64_warp_agg"
+        return "fp64_warp_agg_tsc" if is_tsc else "fp64_warp_agg"
 
     def launch_commit_births(
         self,
@@ -1048,6 +1069,7 @@ class CudaSuperParticleKernels:
             deposit_ecsim_sigma=deposit_ecsim_sigma,
             weighted=weighted,
             rng_seed=int(cfg.seed),
+            shape_order=int(getattr(backend, "shape_order", 1)),
         )
 
     def step_warp_backend_electrons(
@@ -1085,6 +1107,7 @@ class CudaSuperParticleKernels:
             b_r=backend.b_r,
             b_z=backend.b_z,
             phi=getattr(backend, "phi", None),
+            tsc_fold_map=getattr(backend, "tsc_fold_map", None) if sp_cfg.shape_order == 2 else None,
             dim=int(e.bound),
             slots=backend.slots,
             slot_index=0,
@@ -1109,11 +1132,13 @@ __all__ = [
     "CSuperParticleParams",
     "CU_SUPER_SRC_PATH",
     "CudaSuperParticleKernels",
+    "SUPER_MAX_EXC_LEVELS",
     "SUPER_STAT_ANODE_COUNT",
     "SUPER_STAT_ANODE_ENERGY",
     "SUPER_STAT_BIRTH_OVERFLOW",
     "SUPER_STAT_BOHM_HITS",
     "SUPER_STAT_COUNT",
+    "SUPER_STAT_EXC_LEVELS",
     "SUPER_STAT_EXIT_COUNT",
     "SUPER_STAT_EXIT_ENERGY",
     "SUPER_STAT_INVALID",

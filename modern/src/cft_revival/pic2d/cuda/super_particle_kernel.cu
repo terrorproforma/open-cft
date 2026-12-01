@@ -1,7 +1,8 @@
 // Native CUDA C++ Fused Particle Super-Kernel (Tier 1.2) for Open-CFT PIC2D.
 //
 // Fuses for every live electron in registers (1 global SoA read + 1 global SoA write):
-//   (a) Bilinear E & B gather from nodal (e_r, e_z, b_r, b_z) (or Lewis EC / ECsim from phi)
+//   (a) CIC (shape_order=1) bilinear / Lewis EC or TSC (shape_order=2) 3x3 quadratic B-spline
+//       analytical-gradient E gather & bilinear B gather
 //   (b) Relativistic / non-relativistic Boris or ECsim midpoint push in cylindrical (r, z)
 //       with exact meridional coordinate rotation and r = 0 axis reflection
 //   (c) Wall / anode / exit boundary classification, absorption (alive = 0), exact int64
@@ -9,10 +10,10 @@
 //   (d) In-register anomalous cross-field Bohm / local 2D ECDI scattering (alpha_2d bilinear
 //       sample when enabled, stateless deterministic Philox4x32-10 RNG per (seed, step, pid))
 //   (e) In-register MCC null-collision check against spatially varying n_neutral(r, z)
-//       (elastic, excitation, ionization; appends newborn ion/electron pairs to device birth
-//       queue via atomic counter, fail-closed on capacity overflow)
-//   (f) Warp-aggregated / shared-memory-tiled exact int64 bilinear charge deposit and optional
-//       FP64 rho_e / ECsim susceptibility sigma_e deposition before a single SoA writeback.
+//       (elastic, arbitrary multi-level excitation 1..16 with per-level tallies, ionization;
+//       appends newborn ion/electron pairs to device birth queue via atomic counter, fail-closed)
+//   (f) Warp-aggregated / shared-memory-tiled exact int64 CIC or 3x3 TSC charge deposit and
+//       optional FP64 rho_e / ECsim susceptibility sigma_e deposition before a single SoA writeback.
 //
 // Compiled on demand via NVRTC (or nvcc fallback) and launched on Warp's active CUDA stream
 // so every launch captures natively inside wp.ScopedCapture CUDA graphs.
@@ -58,7 +59,9 @@ static constexpr int SUPER_STAT_WALL_OVERFLOW = 17;
 static constexpr int SUPER_STAT_SURVIVING = 18;
 static constexpr int SUPER_STAT_PZ_IMPULSE = 19;
 static constexpr int SUPER_STAT_PZ_COLLISIONS = 20;
-static constexpr int SUPER_STAT_COUNT = 24;
+static constexpr int SUPER_MAX_EXC_LEVELS = 16;
+static constexpr int SUPER_STAT_EXC_LEVELS = 24;  // slots 24..39: per-level excitation tallies (up to 16 levels)
+static constexpr int SUPER_STAT_COUNT = 40;
 
 // Strictly 8-byte aligned POD parameter struct (exact byte layout matched by Python ctypes.Structure).
 struct alignas(8) SuperParticleParams {
@@ -134,7 +137,7 @@ struct alignas(8) SuperParticleParams {
     int32_t weighted;
     int32_t rng_seed;
     int32_t step_index;
-    int32_t _pad0;
+    int32_t shape_order;  // 1 = CIC bilinear (default), 2 = TSC 2nd-order quadratic B-spline (3x3)
 };
 
 static_assert(sizeof(SuperParticleParams) == 440, "SuperParticleParams ABI size mismatch");
@@ -498,7 +501,45 @@ __device__ __forceinline__ double sigma_lookup_f64(
     return lo + frac * (hi - lo);
 }
 
+__device__ __forceinline__ int fold_node(const int32_t* __restrict__ fold_map, int raw_idx) {
+    return (fold_map != nullptr) ? fold_map[raw_idx] : raw_idx;
+}
+
+__device__ __forceinline__ void tsc_1d_f64(
+    double u_raw,
+    int n_cells,
+    int reflect_low,
+    int& idx0, int& idx1, int& idx2,
+    double& w0, double& w1, double& w2,
+    double& d_out,
+    int& k_out
+) {
+    double u = clamp_d(u_raw, 0.0, static_cast<double>(n_cells));
+    int k = clamp_i(static_cast<int>(floor(u + 0.5)), 0, n_cells);
+    double d = u - static_cast<double>(k);
+    double hm = 0.5 - d;
+    double hp = 0.5 + d;
+    w0 = 0.5 * (hm * hm);
+    w1 = 0.75 - d * d;
+    w2 = 0.5 * (hp * hp);
+    int im1 = k - 1;
+    if (im1 < 0) {
+        im1 = (reflect_low != 0) ? 1 : 0;
+    }
+    int ip1 = k + 1;
+    if (ip1 > n_cells) {
+        ip1 = n_cells;
+    }
+    idx0 = im1;
+    idx1 = k;
+    idx2 = ip1;
+    d_out = d;
+    k_out = k;
+}
+
 // Core per-particle fused step operating in registers (FP64 state; optional FP32 push ALU).
+// Templated on SHAPE_ORDER (1 = CIC bilinear, 2 = TSC 3x3 quadratic B-spline) so CIC has zero
+// register/branch overhead and TSC runs fully unrolled in registers.
 // Returns true iff particle survived (code == 0), populating (r_new, z_new, vr_new, vt_new, vz_new)
 // and cell/bilinear weights for immediate fused deposition.
 struct ParticleStepStats {
@@ -518,6 +559,7 @@ struct ParticleStepStats {
     double survived;
 };
 
+template <int SHAPE_ORDER>
 __device__ __forceinline__ bool super_step_single_electron(
     int p,
     const SuperParticleParams& params,
@@ -530,6 +572,7 @@ __device__ __forceinline__ bool super_step_single_electron(
     const double* __restrict__ b_r,
     const double* __restrict__ b_z,
     const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
     int64_t* __restrict__ wall_acc,
     int32_t* __restrict__ wall_hit_flags,
     int32_t* __restrict__ wall_queue_count,
@@ -564,7 +607,10 @@ __device__ __forceinline__ bool super_step_single_electron(
     const int stride = nz + 1;
 
     // -----------------------------------------------------------------------
-    // (a) Bilinear E & B gather at pre-push (rp, zp)
+    // (a) E & B gather at pre-push (rp, zp)
+    //     B_r, B_z are always bilinear (matching WarpBackend push_kernel).
+    //     E_r, E_z use 3x3 TSC analytical gradient of phi when SHAPE_ORDER == 2
+    //     (or 3x3 TSC nodal gather when phi == nullptr), else CIC / Lewis EC.
     // -----------------------------------------------------------------------
     double fr = rp / params.dr;
     double fz = (zp - params.z_min) / params.dz;
@@ -584,7 +630,64 @@ __device__ __forceinline__ bool super_step_single_electron(
     int n11 = n10 + 1;
 
     double ex, ez;
-    if (params.ec_gather != 0 && phi != nullptr) {
+    if (SHAPE_ORDER == 2) {
+        int ir0, ir1, ir2, jz0, jz1, jz2, kr_g, kz_g;
+        double wr0, wr1, wr2, wz0, wz1, wz2, dr_off, dz_off;
+        tsc_1d_f64(rp / params.dr, nr, 1, ir0, ir1, ir2, wr0, wr1, wr2, dr_off, kr_g);
+        tsc_1d_f64((zp - params.z_min) / params.dz, nz, 0, jz0, jz1, jz2, wz0, wz1, wz2, dz_off, kz_g);
+
+        int r0 = ir0 * stride;
+        int r1 = ir1 * stride;
+        int r2 = ir2 * stride;
+
+        int m00 = fold_node(tsc_fold_map, r0 + jz0);
+        int m10 = fold_node(tsc_fold_map, r1 + jz0);
+        int m20 = fold_node(tsc_fold_map, r2 + jz0);
+        int m01 = fold_node(tsc_fold_map, r0 + jz1);
+        int m11 = fold_node(tsc_fold_map, r1 + jz1);
+        int m21 = fold_node(tsc_fold_map, r2 + jz1);
+        int m02 = fold_node(tsc_fold_map, r0 + jz2);
+        int m12 = fold_node(tsc_fold_map, r1 + jz2);
+        int m22 = fold_node(tsc_fold_map, r2 + jz2);
+
+        if (phi != nullptr) {
+            double dwr0 = -(0.5 - dr_off) * params.inv_dr;
+            double dwr2 = (0.5 + dr_off) * params.inv_dr;
+            double dwz0 = -(0.5 - dz_off) * params.inv_dz;
+            double dwz2 = (0.5 + dz_off) * params.inv_dz;
+
+            double tp00 = phi[m00];
+            double tp10 = phi[m10];
+            double tp20 = phi[m20];
+            double tp01 = phi[m01];
+            double tp11 = phi[m11];
+            double tp21 = phi[m21];
+            double tp02 = phi[m02];
+            double tp12 = phi[m12];
+            double tp22 = phi[m22];
+
+            double grad_r =
+                wz0 * (dwr0 * (tp00 - tp10) + dwr2 * (tp20 - tp10))
+                + wz1 * (dwr0 * (tp01 - tp11) + dwr2 * (tp21 - tp11))
+                + wz2 * (dwr0 * (tp02 - tp12) + dwr2 * (tp22 - tp12));
+            if (rp <= 0.0) {
+                grad_r = 0.0;
+            }
+            double tq0 = wr0 * tp00 + wr1 * tp10 + wr2 * tp20;
+            double tq1 = wr0 * tp01 + wr1 * tp11 + wr2 * tp21;
+            double tq2 = wr0 * tp02 + wr1 * tp12 + wr2 * tp22;
+            double grad_z = dwz0 * (tq0 - tq1) + dwz2 * (tq2 - tq1);
+            ex = -grad_r;
+            ez = -grad_z;
+        } else {
+            ex = wz0 * (wr0 * e_r[m00] + wr1 * e_r[m10] + wr2 * e_r[m20])
+               + wz1 * (wr0 * e_r[m01] + wr1 * e_r[m11] + wr2 * e_r[m21])
+               + wz2 * (wr0 * e_r[m02] + wr1 * e_r[m12] + wr2 * e_r[m22]);
+            ez = wz0 * (wr0 * e_z[m00] + wr1 * e_z[m10] + wr2 * e_z[m20])
+               + wz1 * (wr0 * e_z[m01] + wr1 * e_z[m11] + wr2 * e_z[m21])
+               + wz2 * (wr0 * e_z[m02] + wr1 * e_z[m12] + wr2 * e_z[m22]);
+        }
+    } else if (params.ec_gather != 0 && phi != nullptr) {
         double p00 = phi[n00];
         double p10 = phi[n10];
         double p01 = phi[n01];
@@ -911,11 +1014,12 @@ __device__ __forceinline__ bool super_step_single_electron(
                 st.mcc_el = 1.0;
                 st.dpz_coll += mass_weight * (vz_new - vz_pre);
             } else if (selector < c2) {
-                // Excitation (pick level if n_exc > 1)
+                // Excitation (pick level across 1..n_exc levels and record per-level tally)
                 int level = 0;
                 if (n_exc > 1) {
                     double acc = c1;
                     int chosen = -1;
+                    int last_active = 0;
                     for (int k = 0; k < n_exc; ++k) {
                         double thr_k = (params.exc_thresholds_ptr != nullptr)
                             ? params.exc_thresholds_ptr[k]
@@ -926,12 +1030,18 @@ __device__ __forceinline__ bool super_step_single_electron(
                                 params.sigma_tables, n_bins, params.e_min, params.dlog_e, params.e_max, params.mcc_log_grid, energy_ev, 1 + k
                             ) * speed;
                         }
+                        if (nuk > 0.0) {
+                            last_active = k;
+                        }
                         acc += nuk;
                         if (chosen < 0 && selector < acc) {
                             chosen = k;
                         }
                     }
-                    level = (chosen < 0) ? (n_exc - 1) : chosen;
+                    level = (chosen < 0) ? last_active : chosen;
+                }
+                if (stats != nullptr && level >= 0 && level < SUPER_MAX_EXC_LEVELS) {
+                    atomicAdd(&stats[SUPER_STAT_EXC_LEVELS + level], 1.0);
                 }
                 double thr = (params.exc_thresholds_ptr != nullptr)
                     ? params.exc_thresholds_ptr[level]
@@ -1057,32 +1167,29 @@ __device__ __forceinline__ void flush_warp_stats(const ParticleStepStats& st, do
     }
 }
 
-extern "C" {
+// ---------------------------------------------------------------------------
+// Templated CIC (shape_order=1) and TSC (shape_order=2) step implementations
+// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Kernel 1: Primary FP64-SoA Fused Particle Super-Kernel (warp-aggregated deposit)
-// ---------------------------------------------------------------------------
-__global__ void super_electron_step_kernel(
-    SuperParticleParams params,
-    // Particle SoA (read once, written once)
-    double* __restrict__ r,
-    double* __restrict__ z,
-    double* __restrict__ vr,
-    double* __restrict__ vt,
-    double* __restrict__ vz,
+template <typename SoaT>
+__device__ __forceinline__ void super_electron_step_cic_impl(
+    const SuperParticleParams& params,
+    SoaT* __restrict__ r,
+    SoaT* __restrict__ z,
+    SoaT* __restrict__ vr,
+    SoaT* __restrict__ vt,
+    SoaT* __restrict__ vz,
     int32_t* __restrict__ alive,
-    // Read-only fields
     const double* __restrict__ e_r,
     const double* __restrict__ e_z,
     const double* __restrict__ b_r,
     const double* __restrict__ b_z,
     const double* __restrict__ phi,
-    // Deposition outputs (any may be nullptr)
+    const int32_t* __restrict__ tsc_fold_map,
     int64_t* __restrict__ next_charge_acc,
     double* __restrict__ rho_e,
     double* __restrict__ sigma_e,
     int64_t* __restrict__ wall_acc,
-    // Wall-hit / SEE telemetry queue (any may be nullptr)
     int32_t* __restrict__ wall_hit_flags,
     int32_t* __restrict__ wall_queue_count,
     int32_t* __restrict__ wall_queue_overflow,
@@ -1092,7 +1199,6 @@ __global__ void super_electron_step_kernel(
     double* __restrict__ wall_queue_vr,
     double* __restrict__ wall_queue_vt,
     double* __restrict__ wall_queue_vz,
-    // MCC birth queue (any may be nullptr)
     int32_t* __restrict__ birth_count,
     int32_t* __restrict__ birth_overflow,
     double* __restrict__ birth_r,
@@ -1104,7 +1210,6 @@ __global__ void super_electron_step_kernel(
     double* __restrict__ birth_i_vt,
     double* __restrict__ birth_i_vz,
     double* __restrict__ birth_weight,
-    // Telemetry stats buffer (double[SUPER_STAT_COUNT], may be nullptr)
     double* __restrict__ stats
 ) {
     const int p = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -1120,22 +1225,21 @@ __global__ void super_electron_step_kernel(
     int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
 
     if (p < n_active && alive[p] != 0) {
-        // Single global SoA read
-        double rp = r[p];
-        double zp = z[p];
-        double vx0 = vr[p];
-        double vy0 = vt[p];
-        double vz0 = vz[p];
+        double rp = static_cast<double>(r[p]);
+        double zp = static_cast<double>(z[p]);
+        double vx0 = static_cast<double>(vr[p]);
+        double vy0 = static_cast<double>(vt[p]);
+        double vz0 = static_cast<double>(vz[p]);
         double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
 
         double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
         double bx_new = 0.0, bz_new = 0.0;
         double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
 
-        survived = super_step_single_electron(
+        survived = super_step_single_electron<1>(
             p, params, step_u32,
             rp, zp, vx0, vy0, vz0, w_p,
-            e_r, e_z, b_r, b_z, phi,
+            e_r, e_z, b_r, b_z, phi, tsc_fold_map,
             wall_acc, wall_hit_flags,
             wall_queue_count, wall_queue_overflow, wall_queue_pid,
             wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
@@ -1150,12 +1254,11 @@ __global__ void super_electron_step_kernel(
         );
 
         if (survived) {
-            // Single global SoA writeback
-            r[p] = r_new;
-            z[p] = z_new;
-            vr[p] = vr_new;
-            vt[p] = vt_new;
-            vz[p] = vz_new;
+            r[p] = static_cast<SoaT>(r_new);
+            z[p] = static_cast<SoaT>(z_new);
+            vr[p] = static_cast<SoaT>(vr_new);
+            vt[p] = static_cast<SoaT>(vt_new);
+            vz[p] = static_cast<SoaT>(vz_new);
 
             if (params.fuse_deposit != 0) {
                 int stride = params.nz + 1;
@@ -1190,7 +1293,7 @@ __global__ void super_electron_step_kernel(
         }
     }
 
-    // (f) Warp-aggregated exact int64 charge deposit (lockstep across full warp)
+    // (f) Warp-aggregated exact int64 bilinear charge deposit (lockstep across full warp)
     bool do_i64_dep = survived && (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
     unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_i64_dep);
     if (do_i64_dep) {
@@ -1215,11 +1318,304 @@ __global__ void super_electron_step_kernel(
     flush_warp_stats(st, stats);
 }
 
+template <typename SoaT>
+__device__ __forceinline__ void super_electron_step_tsc_impl(
+    const SuperParticleParams& params,
+    SoaT* __restrict__ r,
+    SoaT* __restrict__ z,
+    SoaT* __restrict__ vr,
+    SoaT* __restrict__ vt,
+    SoaT* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    const int32_t* __restrict__ tsc_fold_map,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats
+) {
+    const int p = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+
+    ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    bool survived = false;
+    int cell_key = -1;
+    int ir[3] = {0, 0, 0};
+    int jz[3] = {0, 0, 0};
+    int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    if (p < n_active && alive[p] != 0) {
+        double rp = static_cast<double>(r[p]);
+        double zp = static_cast<double>(z[p]);
+        double vx0 = static_cast<double>(vr[p]);
+        double vy0 = static_cast<double>(vt[p]);
+        double vz0 = static_cast<double>(vz[p]);
+        double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
+
+        double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+        double bx_new = 0.0, bz_new = 0.0;
+        int dep_base = -1;
+        double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
+
+        survived = super_step_single_electron<2>(
+            p, params, step_u32,
+            rp, zp, vx0, vy0, vz0, w_p,
+            e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+            wall_acc, wall_hit_flags,
+            wall_queue_count, wall_queue_overflow, wall_queue_pid,
+            wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+            birth_count, birth_overflow,
+            birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+            birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+            stats,
+            r_new, z_new, vr_new, vt_new, vz_new,
+            bx_new, bz_new,
+            dep_base, dw00, dw10, dw01, dw11,
+            st
+        );
+
+        if (survived) {
+            r[p] = static_cast<SoaT>(r_new);
+            z[p] = static_cast<SoaT>(z_new);
+            vr[p] = static_cast<SoaT>(vr_new);
+            vt[p] = static_cast<SoaT>(vt_new);
+            vz[p] = static_cast<SoaT>(vz_new);
+
+            if (params.fuse_deposit != 0) {
+                const int nr = params.nr;
+                const int nz = params.nz;
+                const int stride = nz + 1;
+                int kr = 0, kz = 0;
+                double dr_off = 0.0, dz_off = 0.0;
+                double wr[3], wz[3];
+                tsc_1d_f64(r_new / params.dr, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
+                tsc_1d_f64((z_new - params.z_min) / params.dz, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
+                cell_key = kr * stride + kz;
+
+                if (next_charge_acc != nullptr) {
+                    double wp_scale = w_p * params.fixed_point_scale;
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            c[a * 3 + b] = rint_i64((wr[a] * wz[b]) * wp_scale);
+                        }
+                    }
+                }
+                if (rho_e != nullptr) {
+                    double q_macro = params.charge * params.weight * w_p;
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        int row = ir[a] * stride;
+                        double wra = wr[a] * q_macro;
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomicAdd(&rho_e[dst], wra * wz[b]);
+                        }
+                    }
+                }
+                if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                    double hk = 0.5 * params.q_over_m * params.dt;
+                    double br_b = hk * bx_new;
+                    double bz_b = hk * bz_new;
+                    double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                    double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
+                    #pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        int row = ir[a] * stride;
+                        double wra = wr[a] * sig_p;
+                        #pragma unroll
+                        for (int b = 0; b < 3; ++b) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomicAdd(&sigma_e[dst], wra * wz[b]);
+                        }
+                    }
+                }
+            }
+        } else {
+            alive[p] = 0;
+        }
+    }
+
+    // (f) Warp-aggregated exact int64 3x3 TSC charge deposit (lockstep across full warp)
+    bool do_i64_dep = survived && (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+    unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_i64_dep);
+    if (do_i64_dep) {
+        int lane = static_cast<int>(threadIdx.x & 31);
+        int stride = params.nz + 1;
+        unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
+        int leader = __ffs(peer_mask) - 1;
+
+        int64_t sc[9];
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
+        }
+
+        if (lane == leader) {
+            #pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                int row = ir[a] * stride;
+                #pragma unroll
+                for (int b = 0; b < 3; ++b) {
+                    int64_t val = sc[a * 3 + b];
+                    if (val != 0) {
+                        int dst = fold_node(tsc_fold_map, row + jz[b]);
+                        atomic_add_i64(&next_charge_acc[dst], val);
+                    }
+                }
+            }
+        }
+    }
+
+    flush_warp_stats(st, stats);
+}
+
+extern "C" {
+
 // ---------------------------------------------------------------------------
-// Kernel 2: Shared-Memory-Tiled Persistent Grid-Stride Super-Kernel
+// Kernel 1 (CIC): Primary FP64-SoA Fused Particle Super-Kernel (warp-aggregated)
 // ---------------------------------------------------------------------------
-// Accumulates exact int64 next-step charges into per-block dynamic shared memory
-// s_acc[node_count] with warp aggregation, then flushes once to global memory.
+__global__ void super_electron_step_kernel(
+    SuperParticleParams params,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ vr,
+    double* __restrict__ vt,
+    double* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    super_electron_step_cic_impl<double>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 1B (TSC): Primary FP64-SoA Fused Particle Super-Kernel (3x3 TSC warp-agg)
+// ---------------------------------------------------------------------------
+__global__ void super_electron_step_tsc_kernel(
+    SuperParticleParams params,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ vr,
+    double* __restrict__ vt,
+    double* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    super_electron_step_tsc_impl<double>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2 (CIC): Shared-Memory-Tiled Persistent Grid-Stride Super-Kernel
+// ---------------------------------------------------------------------------
 __global__ void super_electron_step_smem_kernel(
     SuperParticleParams params,
     double* __restrict__ r,
@@ -1257,7 +1653,8 @@ __global__ void super_electron_step_smem_kernel(
     double* __restrict__ birth_i_vt,
     double* __restrict__ birth_i_vz,
     double* __restrict__ birth_weight,
-    double* __restrict__ stats
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
 ) {
     extern __shared__ int64_t s_acc[];
     const int node_count = params.node_count;
@@ -1300,10 +1697,10 @@ __global__ void super_electron_step_smem_kernel(
             double bx_new = 0.0, bz_new = 0.0;
             double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
 
-            survived = super_step_single_electron(
+            survived = super_step_single_electron<1>(
                 p, params, step_u32,
                 rp, zp, vx0, vy0, vz0, w_p,
-                e_r, e_z, b_r, b_z, phi,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
                 wall_acc, wall_hit_flags,
                 wall_queue_count, wall_queue_overflow, wall_queue_pid,
                 wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
@@ -1403,7 +1800,229 @@ __global__ void super_electron_step_smem_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 3: Native FP32-SoA Fused Particle Super-Kernel (halves SoA bandwidth)
+// Kernel 2B (TSC): Shared-Memory-Tiled Persistent Grid-Stride 3x3 TSC Super-Kernel
+// ---------------------------------------------------------------------------
+__global__ void super_electron_step_tsc_smem_kernel(
+    SuperParticleParams params,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ vr,
+    double* __restrict__ vt,
+    double* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    extern __shared__ int64_t s_acc[];
+    const int node_count = params.node_count;
+    const bool use_smem = (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
+
+    if (use_smem) {
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            s_acc[idx] = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
+    const uint32_t step_u32 = static_cast<uint32_t>(
+        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    );
+    const int nr = params.nr;
+    const int nz = params.nz;
+    const int stride = nz + 1;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int total_threads = static_cast<int>(gridDim.x * blockDim.x);
+    const int tid0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_padded = ((n_active + 31) / 32) * 32;
+
+    ParticleStepStats acc_st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    for (int p = tid0; p < n_padded; p += total_threads) {
+        ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        bool survived = false;
+        int cell_key = -1;
+        int ir[3] = {0, 0, 0};
+        int jz[3] = {0, 0, 0};
+        int64_t c[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+        if (p < n_active && alive[p] != 0) {
+            double rp = r[p];
+            double zp = z[p];
+            double vx0 = vr[p];
+            double vy0 = vt[p];
+            double vz0 = vz[p];
+            double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
+
+            double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
+            double bx_new = 0.0, bz_new = 0.0;
+            int dep_base = -1;
+            double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
+
+            survived = super_step_single_electron<2>(
+                p, params, step_u32,
+                rp, zp, vx0, vy0, vz0, w_p,
+                e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+                wall_acc, wall_hit_flags,
+                wall_queue_count, wall_queue_overflow, wall_queue_pid,
+                wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+                birth_count, birth_overflow,
+                birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
+                birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
+                stats,
+                r_new, z_new, vr_new, vt_new, vz_new,
+                bx_new, bz_new,
+                dep_base, dw00, dw10, dw01, dw11,
+                st
+            );
+
+            if (survived) {
+                r[p] = r_new;
+                z[p] = z_new;
+                vr[p] = vr_new;
+                vt[p] = vt_new;
+                vz[p] = vz_new;
+
+                if (params.fuse_deposit != 0) {
+                    int kr = 0, kz = 0;
+                    double dr_off = 0.0, dz_off = 0.0;
+                    double wr[3], wz[3];
+                    tsc_1d_f64(r_new / params.dr, nr, 1, ir[0], ir[1], ir[2], wr[0], wr[1], wr[2], dr_off, kr);
+                    tsc_1d_f64((z_new - params.z_min) / params.dz, nz, 0, jz[0], jz[1], jz[2], wz[0], wz[1], wz[2], dz_off, kz);
+                    cell_key = kr * stride + kz;
+
+                    if (use_smem) {
+                        double wp_scale = w_p * params.fixed_point_scale;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                c[a * 3 + b] = rint_i64((wr[a] * wz[b]) * wp_scale);
+                            }
+                        }
+                    }
+                    if (rho_e != nullptr) {
+                        double q_macro = params.charge * params.weight * w_p;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = wr[a] * q_macro;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&rho_e[dst], wra * wz[b]);
+                            }
+                        }
+                    }
+                    if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
+                        double hk = 0.5 * params.q_over_m * params.dt;
+                        double br_b = hk * bx_new;
+                        double bz_b = hk * bz_new;
+                        double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
+                        double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
+                        #pragma unroll
+                        for (int a = 0; a < 3; ++a) {
+                            int row = ir[a] * stride;
+                            double wra = wr[a] * sig_p;
+                            #pragma unroll
+                            for (int b = 0; b < 3; ++b) {
+                                int dst = fold_node(tsc_fold_map, row + jz[b]);
+                                atomicAdd(&sigma_e[dst], wra * wz[b]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                alive[p] = 0;
+            }
+        }
+
+        acc_st.work += st.work;
+        if (st.speed2 > acc_st.speed2) acc_st.speed2 = st.speed2;
+        acc_st.dpz_push += st.dpz_push;
+        acc_st.dpz_coll += st.dpz_coll;
+        acc_st.bohm_hit += st.bohm_hit;
+        acc_st.mcc_cand += st.mcc_cand;
+        acc_st.mcc_el += st.mcc_el;
+        acc_st.mcc_exc += st.mcc_exc;
+        acc_st.mcc_ion += st.mcc_ion;
+        acc_st.mcc_null += st.mcc_null;
+        acc_st.mcc_inel_j += st.mcc_inel_j;
+        acc_st.birth_ovf += st.birth_ovf;
+        acc_st.wall_ovf += st.wall_ovf;
+        acc_st.survived += st.survived;
+
+        bool do_dep = survived && use_smem;
+        unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_dep);
+        if (do_dep) {
+            unsigned int peer_mask = __match_any_sync(active_mask, cell_key);
+            int leader = __ffs(peer_mask) - 1;
+            int64_t sc[9];
+            #pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                sc[k] = warp_subgroup_sum_i64(peer_mask, lane, c[k]);
+            }
+            if (lane == leader) {
+                #pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    int row = ir[a] * stride;
+                    #pragma unroll
+                    for (int b = 0; b < 3; ++b) {
+                        int64_t val = sc[a * 3 + b];
+                        if (val != 0) {
+                            int dst = fold_node(tsc_fold_map, row + jz[b]);
+                            atomic_add_i64(&s_acc[dst], val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (use_smem) {
+        __syncthreads();
+        for (int idx = static_cast<int>(threadIdx.x); idx < node_count; idx += static_cast<int>(blockDim.x)) {
+            int64_t v = s_acc[idx];
+            if (v != 0) {
+                atomic_add_i64(&next_charge_acc[idx], v);
+            }
+        }
+    }
+
+    flush_warp_stats(acc_st, stats);
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3 (CIC): Native FP32-SoA Fused Particle Super-Kernel (halves bandwidth)
 // ---------------------------------------------------------------------------
 __global__ void super_electron_step_fp32_soa_kernel(
     SuperParticleParams params,
@@ -1442,108 +2061,74 @@ __global__ void super_electron_step_fp32_soa_kernel(
     double* __restrict__ birth_i_vt,
     double* __restrict__ birth_i_vz,
     double* __restrict__ birth_weight,
-    double* __restrict__ stats
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
 ) {
-    const int p = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int n_active = (params.slots_ptr != nullptr) ? params.slots_ptr[params.slot_index] : params.n_particles;
-    const uint32_t step_u32 = static_cast<uint32_t>(
-        (params.step_counter_ptr != nullptr) ? params.step_counter_ptr[0] : params.step_index
+    super_electron_step_cic_impl<float>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
     );
+}
 
-    ParticleStepStats st = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    bool survived = false;
-    int dep_base = -1;
-    int64_t c00 = 0, c10 = 0, c01 = 0, c11 = 0;
-
-    if (p < n_active && alive[p] != 0) {
-        double rp = static_cast<double>(r[p]);
-        double zp = static_cast<double>(z[p]);
-        double vx0 = static_cast<double>(vr[p]);
-        double vy0 = static_cast<double>(vt[p]);
-        double vz0 = static_cast<double>(vz[p]);
-        double w_p = (params.weighted != 0 && params.weight_mult_ptr != nullptr) ? params.weight_mult_ptr[p] : 1.0;
-
-        double r_new = rp, z_new = zp, vr_new = vx0, vt_new = vy0, vz_new = vz0;
-        double bx_new = 0.0, bz_new = 0.0;
-        double dw00 = 0.0, dw10 = 0.0, dw01 = 0.0, dw11 = 0.0;
-
-        survived = super_step_single_electron(
-            p, params, step_u32,
-            rp, zp, vx0, vy0, vz0, w_p,
-            e_r, e_z, b_r, b_z, phi,
-            wall_acc, wall_hit_flags,
-            wall_queue_count, wall_queue_overflow, wall_queue_pid,
-            wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
-            birth_count, birth_overflow,
-            birth_r, birth_z, birth_e_vr, birth_e_vt, birth_e_vz,
-            birth_i_vr, birth_i_vt, birth_i_vz, birth_weight,
-            stats,
-            r_new, z_new, vr_new, vt_new, vz_new,
-            bx_new, bz_new,
-            dep_base, dw00, dw10, dw01, dw11,
-            st
-        );
-
-        if (survived) {
-            r[p] = static_cast<float>(r_new);
-            z[p] = static_cast<float>(z_new);
-            vr[p] = static_cast<float>(vr_new);
-            vt[p] = static_cast<float>(vt_new);
-            vz[p] = static_cast<float>(vz_new);
-
-            if (params.fuse_deposit != 0) {
-                int stride = params.nz + 1;
-                if (next_charge_acc != nullptr) {
-                    double wp_scale = w_p * params.fixed_point_scale;
-                    c00 = rint_i64(dw00 * wp_scale);
-                    c10 = rint_i64(dw10 * wp_scale);
-                    c01 = rint_i64(dw01 * wp_scale);
-                    c11 = rint_i64(dw11 * wp_scale);
-                }
-                if (rho_e != nullptr) {
-                    double q_macro = params.charge * params.weight * w_p;
-                    atomicAdd(&rho_e[dep_base], dw00 * q_macro);
-                    atomicAdd(&rho_e[dep_base + stride], dw10 * q_macro);
-                    atomicAdd(&rho_e[dep_base + 1], dw01 * q_macro);
-                    atomicAdd(&rho_e[dep_base + stride + 1], dw11 * q_macro);
-                }
-                if (params.deposit_ecsim_sigma != 0 && sigma_e != nullptr) {
-                    double hk = 0.5 * params.q_over_m * params.dt;
-                    double br_b = hk * bx_new;
-                    double bz_b = hk * bz_new;
-                    double inv_d = 1.0 / (1.0 + br_b * br_b + bz_b * bz_b);
-                    double sig_p = params.ecsim_mass_coeff * w_p * inv_d;
-                    atomicAdd(&sigma_e[dep_base], dw00 * sig_p);
-                    atomicAdd(&sigma_e[dep_base + stride], dw10 * sig_p);
-                    atomicAdd(&sigma_e[dep_base + 1], dw01 * sig_p);
-                    atomicAdd(&sigma_e[dep_base + stride + 1], dw11 * sig_p);
-                }
-            }
-        } else {
-            alive[p] = 0;
-        }
-    }
-
-    bool do_i64_dep = survived && (params.fuse_deposit != 0) && (next_charge_acc != nullptr);
-    unsigned int active_mask = __ballot_sync(0xFFFFFFFFu, do_i64_dep);
-    if (do_i64_dep) {
-        int lane = static_cast<int>(threadIdx.x & 31);
-        int stride = params.nz + 1;
-        unsigned int peer_mask = __match_any_sync(active_mask, dep_base);
-        int leader = __ffs(peer_mask) - 1;
-        int64_t s00 = warp_subgroup_sum_i64(peer_mask, lane, c00);
-        int64_t s10 = warp_subgroup_sum_i64(peer_mask, lane, c10);
-        int64_t s01 = warp_subgroup_sum_i64(peer_mask, lane, c01);
-        int64_t s11 = warp_subgroup_sum_i64(peer_mask, lane, c11);
-        if (lane == leader) {
-            atomic_add_i64(&next_charge_acc[dep_base], s00);
-            atomic_add_i64(&next_charge_acc[dep_base + stride], s10);
-            atomic_add_i64(&next_charge_acc[dep_base + 1], s01);
-            atomic_add_i64(&next_charge_acc[dep_base + stride + 1], s11);
-        }
-    }
-
-    flush_warp_stats(st, stats);
+// ---------------------------------------------------------------------------
+// Kernel 3B (TSC): Native FP32-SoA Fused Particle Super-Kernel (3x3 TSC)
+// ---------------------------------------------------------------------------
+__global__ void super_electron_step_tsc_fp32_soa_kernel(
+    SuperParticleParams params,
+    float* __restrict__ r,
+    float* __restrict__ z,
+    float* __restrict__ vr,
+    float* __restrict__ vt,
+    float* __restrict__ vz,
+    int32_t* __restrict__ alive,
+    const double* __restrict__ e_r,
+    const double* __restrict__ e_z,
+    const double* __restrict__ b_r,
+    const double* __restrict__ b_z,
+    const double* __restrict__ phi,
+    int64_t* __restrict__ next_charge_acc,
+    double* __restrict__ rho_e,
+    double* __restrict__ sigma_e,
+    int64_t* __restrict__ wall_acc,
+    int32_t* __restrict__ wall_hit_flags,
+    int32_t* __restrict__ wall_queue_count,
+    int32_t* __restrict__ wall_queue_overflow,
+    int32_t* __restrict__ wall_queue_pid,
+    double* __restrict__ wall_queue_r,
+    double* __restrict__ wall_queue_z,
+    double* __restrict__ wall_queue_vr,
+    double* __restrict__ wall_queue_vt,
+    double* __restrict__ wall_queue_vz,
+    int32_t* __restrict__ birth_count,
+    int32_t* __restrict__ birth_overflow,
+    double* __restrict__ birth_r,
+    double* __restrict__ birth_z,
+    double* __restrict__ birth_e_vr,
+    double* __restrict__ birth_e_vt,
+    double* __restrict__ birth_e_vz,
+    double* __restrict__ birth_i_vr,
+    double* __restrict__ birth_i_vt,
+    double* __restrict__ birth_i_vz,
+    double* __restrict__ birth_weight,
+    double* __restrict__ stats,
+    const int32_t* __restrict__ tsc_fold_map
+) {
+    super_electron_step_tsc_impl<float>(
+        params, r, z, vr, vt, vz, alive,
+        e_r, e_z, b_r, b_z, phi, tsc_fold_map,
+        next_charge_acc, rho_e, sigma_e, wall_acc,
+        wall_hit_flags, wall_queue_count, wall_queue_overflow, wall_queue_pid,
+        wall_queue_r, wall_queue_z, wall_queue_vr, wall_queue_vt, wall_queue_vz,
+        birth_count, birth_overflow, birth_r, birth_z,
+        birth_e_vr, birth_e_vt, birth_e_vz,
+        birth_i_vr, birth_i_vt, birth_i_vz, birth_weight, stats
+    );
 }
 
 // ---------------------------------------------------------------------------
