@@ -611,6 +611,245 @@ def merge_cluster_n_to_2(particles: WeightedParticleArrays) -> WeightedParticleA
     )
 
 
+# --------------------------------------------------------------------------- exact 2-atom W2 diagnostics
+
+
+def _exact_2atom_w2_core(
+    points: np.ndarray,
+    weights: np.ndarray,
+    target_points: np.ndarray,
+    target_weights: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Compute ``(W_2^2, transport_fraction_split)`` between ``mu_N`` and a 2-atom ``mu_2``.
+
+    By Kantorovich duality, for any two-atom target measure
+    ``mu_2 = alpha * delta_{y_0} + (1 - alpha) * delta_{y_1}`` in ``R^d`` (``d >= 1``),
+    every feasible transport plan assigning mass ``q_i in [0, p_i]`` from ``x_i`` to ``y_0``
+    and ``p_i - q_i`` to ``y_1`` (with ``sum_i q_i = alpha``) has quadratic cost
+
+    .. math::
+        J(q) = \\sum_{i=1}^N p_i \\|x_i - y_1\\|^2
+             + \\alpha (\\|y_0\\|^2 - \\|y_1\\|^2)
+             + 2 \\sum_{i=1}^N q_i (x_i - m) \\cdot (y_1 - y_0),
+
+    where ``m = (y_0 + y_1) / 2``.  Minimizing ``J(q)`` therefore reduces identically to
+    sorting ``x_i`` ascending by the 1D projection ``s_i = (x_i - m) . (y_1 - y_0)`` and
+    filling the ``alpha`` mass quota from the left, splitting at most one atom fractionally
+    in ``O(N log N)`` time.  Summing the resulting non-negative squared distances directly
+    avoids catastrophic cancellation for arbitrary drift offsets.
+    """
+
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts[:, None]
+    if pts.ndim != 2 or pts.shape[0] < 1 or pts.shape[1] < 1:
+        raise PIC2DValidationError(
+            f"points must be a non-empty 1-D or 2-D array, got shape {pts.shape}"
+        )
+
+    tpts = np.asarray(target_points, dtype=np.float64)
+    if tpts.ndim == 1 and tpts.shape[0] == 2 and pts.shape[1] == 1:
+        tpts = tpts[:, None]
+    if tpts.ndim != 2 or tpts.shape[0] != 2 or tpts.shape[1] != pts.shape[1]:
+        raise PIC2DValidationError(
+            f"target_points must have shape (2, {pts.shape[1]}), got {tpts.shape}"
+        )
+
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim != 1 or w.shape[0] != pts.shape[0]:
+        raise PIC2DValidationError(
+            f"weights must be a 1-D array of length {pts.shape[0]}, got shape {w.shape}"
+        )
+
+    if not (np.isfinite(pts).all() and np.isfinite(tpts).all() and np.isfinite(w).all()):
+        raise PIC2DValidationError("points, target_points, and weights must contain only finite values")
+    if np.any(w < 0.0):
+        raise PIC2DValidationError("weights must be non-negative")
+    w_sum = float(np.sum(w))
+    if w_sum <= 0.0:
+        raise PIC2DValidationError("weights must have strictly positive total mass")
+
+    if target_weights is None:
+        alpha = 0.5
+    else:
+        tw = np.asarray(target_weights, dtype=np.float64)
+        if tw.ndim != 1 or tw.shape[0] != 2:
+            raise PIC2DValidationError(
+                f"target_weights must be a 1-D array of length 2, got shape {tw.shape}"
+            )
+        if not np.isfinite(tw).all():
+            raise PIC2DValidationError("target_weights must contain only finite values")
+        if np.any(tw < 0.0):
+            raise PIC2DValidationError("target_weights must be non-negative")
+        tw_sum = float(np.sum(tw))
+        if tw_sum <= 0.0:
+            raise PIC2DValidationError("target_weights must have strictly positive total mass")
+        alpha = float(tw[0] / tw_sum)
+
+    p = w / w_sum
+    y0 = tpts[0]
+    y1 = tpts[1]
+    u = y1 - y0
+
+    # Boundary target splits or degenerate y_0 == y_1 require no 1D sorting or mass splitting
+    if alpha <= 0.0:
+        diff1 = pts - y1
+        w2_sq = float(np.einsum("i,ij,ij->", p, diff1, diff1))
+        return max(w2_sq, 0.0), 0.0
+    if alpha >= 1.0 or float(np.dot(u, u)) == 0.0:
+        diff0 = pts - y0
+        w2_sq = float(np.einsum("i,ij,ij->", p, diff0, diff0))
+        return max(w2_sq, 0.0), 0.0
+
+    # Shift-invariant 1D projection along hyperplane normal u = y_1 - y_0
+    mid = 0.5 * (y0 + y1)
+    s = (pts - mid) @ u
+
+    order = np.argsort(s, kind="quicksort")
+    p_sorted = p[order]
+    cdf = np.cumsum(p_sorted)
+    k = int(np.searchsorted(cdf, alpha, side="left"))
+    n = pts.shape[0]
+    if k >= n:
+        diff0 = pts - y0
+        w2_sq = float(np.einsum("i,ij,ij->", p, diff0, diff0))
+        return max(w2_sq, 0.0), 0.0
+
+    c_prev = float(cdf[k - 1]) if k > 0 else 0.0
+    pk = float(p_sorted[k])
+    q_to_0 = min(max(alpha - c_prev, 0.0), pk)
+    q_to_1 = pk - q_to_0
+
+    w2_sq = 0.0
+    if k > 0:
+        diff0 = pts[order[:k]] - y0
+        w2_sq += float(np.einsum("i,ij,ij->", p_sorted[:k], diff0, diff0))
+
+    xk = pts[order[k]]
+    if q_to_0 > 0.0:
+        dk0 = xk - y0
+        w2_sq += q_to_0 * float(np.dot(dk0, dk0))
+    if q_to_1 > 0.0:
+        dk1 = xk - y1
+        w2_sq += q_to_1 * float(np.dot(dk1, dk1))
+
+    if k + 1 < n:
+        diff1 = pts[order[k + 1 :]] - y1
+        w2_sq += float(np.einsum("i,ij,ij->", p_sorted[k + 1 :], diff1, diff1))
+
+    split_tol = 1.0e-15 * pk
+    split_frac = pk if (q_to_0 > split_tol and q_to_1 > split_tol) else 0.0
+    return max(w2_sq, 0.0), split_frac
+
+
+def exact_2atom_w2_squared(
+    points: np.ndarray,
+    weights: np.ndarray,
+    target_points: np.ndarray,
+    target_weights: np.ndarray | None = None,
+) -> float:
+    """Exact squared Wasserstein-2 distance ``W_2^2(mu_N, mu_2)`` in ``O(N log N)``.
+
+    Computes the mathematically exact squared Euclidean Wasserstein-2 distance between
+    an arbitrary ``N``-atom empirical measure ``mu_N`` in ``R^d`` (``d >= 1``) with
+    non-negative ``weights`` and any two-atom target measure ``mu_2`` supported at
+    ``target_points`` (shape ``(2, d)``) with ``target_weights`` (default ``[0.5, 0.5]``).
+    Both ``weights`` and ``target_weights`` are normalized internally to unit probability mass.
+    """
+
+    w2_sq, _ = _exact_2atom_w2_core(points, weights, target_points, target_weights)
+    return w2_sq
+
+
+def exact_2atom_w2_distance(
+    points: np.ndarray,
+    weights: np.ndarray,
+    target_points: np.ndarray,
+    target_weights: np.ndarray | None = None,
+) -> float:
+    """Exact Wasserstein-2 distance ``W_2(mu_N, mu_2) = sqrt(W_2^2)`` in ``O(N log N)``."""
+
+    w2_sq, _ = _exact_2atom_w2_core(points, weights, target_points, target_weights)
+    return sqrt(w2_sq)
+
+
+def merge_cluster_n_to_2_w2_metric(
+    vr: np.ndarray,
+    vt: np.ndarray,
+    vz: np.ndarray,
+    w: np.ndarray,
+    out_vr: np.ndarray,
+    out_vt: np.ndarray,
+    out_vz: np.ndarray,
+    out_w: np.ndarray,
+) -> dict[str, float]:
+    """Exact 3D velocity-space ``W_2`` distortion diagnostic for an N-to-2 cluster merge.
+
+    Parameters
+    ----------
+    vr, vt, vz, w:
+        1-D arrays of length ``N >= 1`` giving the pre-merge 3D velocities ``(m/s)``
+        and non-negative particle weights.
+    out_vr, out_vt, out_vz, out_w:
+        1-D arrays of length ``2`` giving the post-merge representative particle
+        velocities ``(m/s)`` and weights.
+
+    Returns
+    -------
+    dict[str, float]
+        ``w2_m_per_s``
+            Exact 3D Wasserstein-2 distance ``W_2`` in ``m/s``.
+        ``w2_normalized``
+            Dimensionless distortion ``W_2 / v_th``, where
+            ``v_th = sqrt(sum_i w_i ||v_i - v_cm||^2 / sum_i w_i)`` is the cluster's
+            3D RMS thermal speed (``0.0`` if both ``W_2 == 0`` and ``v_th == 0``).
+        ``transport_fraction_split``
+            Normalized probability mass of the unique Kantorovich-split atom in
+            ``[0.0, 1.0]`` (``0.0`` when the optimal coupling is a pure Monge map).
+    """
+
+    vr_a = np.asarray(vr, dtype=np.float64)
+    vt_a = np.asarray(vt, dtype=np.float64)
+    vz_a = np.asarray(vz, dtype=np.float64)
+    w_a = np.asarray(w, dtype=np.float64)
+    if any(arr.ndim != 1 for arr in (vr_a, vt_a, vz_a, w_a)):
+        raise PIC2DValidationError("input velocity and weight arrays must be one-dimensional")
+    if len({vr_a.shape[0], vt_a.shape[0], vz_a.shape[0], w_a.shape[0]}) != 1:
+        raise PIC2DValidationError("input velocity and weight arrays must have equal length")
+
+    ovr_a = np.asarray(out_vr, dtype=np.float64)
+    ovt_a = np.asarray(out_vt, dtype=np.float64)
+    ovz_a = np.asarray(out_vz, dtype=np.float64)
+    ow_a = np.asarray(out_w, dtype=np.float64)
+    if any(arr.ndim != 1 or arr.shape[0] != 2 for arr in (ovr_a, ovt_a, ovz_a, ow_a)):
+        raise PIC2DValidationError("output velocity and weight arrays must be 1-D arrays of length 2")
+
+    points = np.column_stack((vr_a, vt_a, vz_a))
+    target_points = np.column_stack((ovr_a, ovt_a, ovz_a))
+    w2_sq, split_frac = _exact_2atom_w2_core(points, w_a, target_points, ow_a)
+    w2 = sqrt(w2_sq)
+
+    p = w_a / float(np.sum(w_a))
+    vr_cm = float(np.dot(p, vr_a))
+    vt_cm = float(np.dot(p, vt_a))
+    vz_cm = float(np.dot(p, vz_a))
+    dvr = vr_a - vr_cm
+    dvt = vt_a - vt_cm
+    dvz = vz_a - vz_cm
+    dv2 = max(float(np.dot(p, dvr * dvr + dvt * dvt + dvz * dvz)), 0.0)
+    v_th = sqrt(dv2)
+    if v_th > 0.0:
+        w2_norm = w2 / v_th
+    else:
+        w2_norm = 0.0 if w2 == 0.0 else float("inf")
+
+    return {
+        "w2_m_per_s": w2,
+        "w2_normalized": w2_norm,
+        "transport_fraction_split": split_frac,
+    }
+
+
 def _split_offset_cpu(
     r_val: float,
     z_val: float,
@@ -2618,7 +2857,10 @@ __all__ = [
     "ResamplingConfig",
     "ResamplingResult",
     "WeightedParticleArrays",
+    "exact_2atom_w2_distance",
+    "exact_2atom_w2_squared",
     "merge_cluster_n_to_2",
+    "merge_cluster_n_to_2_w2_metric",
     "resample_device_arrays_warp",
     "resample_particles_cpu",
     "resample_particles_warp",
