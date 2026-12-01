@@ -83,6 +83,7 @@ def test_turner2013_published_case_table_specifications() -> None:
     assert c1.paper_rf_cycles == 1280
     assert c1.init_density_m3 == pytest.approx(2.56e14)
     assert c1.init_ppc == 512
+    assert c1.ref_midplane_density_m3 == pytest.approx(1.405e14, rel=1e-3)
     assert c1.ref_band_low_m3 < c1.ref_midplane_density_m3 < c1.ref_band_high_m3
 
     c2 = TURNER_2013_CASES[2]
@@ -91,9 +92,20 @@ def test_turner2013_published_case_table_specifications() -> None:
     assert c2.v_rf_v == pytest.approx(200.0)
     assert c2.nx == 256
     assert c2.steps_per_cycle == 800
+    assert c2.paper_rf_cycles == 5120
     assert c2.init_density_m3 == pytest.approx(5.12e14)
     assert c2.init_ppc == 256
+    assert c2.ref_midplane_density_m3 == pytest.approx(8.30e14, rel=1e-3)
     assert c2.ref_band_low_m3 < c2.ref_midplane_density_m3 < c2.ref_band_high_m3
+
+    # Default --rf-cycles 0 resolves to each case's Table I paper_rf_cycles in full mode, 12 in --quick
+    assert bench.resolve_case_rf_cycles(c1, 0, False) == 1280
+    assert bench.resolve_case_rf_cycles(c2, 0, False) == 5120
+    assert bench.resolve_case_rf_cycles(TURNER_2013_CASES[3], 0, False) == 5120
+    assert bench.resolve_case_rf_cycles(TURNER_2013_CASES[4], 0, False) == 15360
+    assert bench.resolve_case_rf_cycles(c2, 0, True) == 12
+    assert bench.resolve_case_rf_cycles(c2, 4, True) == 4
+    assert bench.resolve_case_rf_cycles(c2, 600, False) == 600
 
     # Reference midplane density increases monotonically from Case 1 to Case 4
     refs = [TURNER_2013_CASES[k].ref_midplane_density_m3 for k in (1, 2, 3, 4)]
@@ -118,16 +130,17 @@ def test_helium_electron_cross_sections_thresholds_and_rates() -> None:
 
     p_el, p_ex1, p_ex2, p_iz = xs.processes
 
-    # Strictly zero below threshold, positive above threshold
+    # Strictly zero below threshold, positive above threshold (exact Biagi v7.1 / Turner 2013 anchors)
     assert float(p_ex1.at(np.array([19.81]))[0]) == 0.0
-    assert float(p_ex1.at(np.array([25.0]))[0]) > 5.0e-22
+    assert float(p_ex1.at(np.array([25.0]))[0]) == pytest.approx(7.456e-22, rel=0.02)
     assert float(p_ex2.at(np.array([20.60]))[0]) == 0.0
-    assert float(p_ex2.at(np.array([75.0]))[0]) > 1.4e-21
+    assert float(p_ex2.at(np.array([80.56]))[0]) == pytest.approx(1.780e-21, rel=0.02)
     assert float(p_iz.at(np.array([24.58]))[0]) == 0.0
-    assert float(p_iz.at(np.array([100.0]))[0]) == pytest.approx(3.66e-21, rel=0.05)
+    assert float(p_iz.at(np.array([100.0]))[0]) == pytest.approx(3.605e-21, rel=0.02)
 
-    # Elastic momentum transfer near 1-2 eV (~6.8e-20 m^2)
-    assert float(p_el.at(np.array([1.0]))[0]) == pytest.approx(6.75e-20, rel=0.05)
+    # Elastic momentum transfer near 1-2 eV (~6.85e-20 m^2 at 1 eV, ~4.72e-20 m^2 at 10 eV)
+    assert float(p_el.at(np.array([1.0]))[0]) == pytest.approx(6.846e-20, rel=0.02)
+    assert float(p_el.at(np.array([10.0]))[0]) == pytest.approx(4.723e-20, rel=0.02)
     assert float(p_el.at(np.array([200.0]))[0]) < float(p_el.at(np.array([2.0]))[0])
 
     # Maxwellian rate coefficients K(T_e) = <sigma v>
@@ -165,14 +178,20 @@ def test_helium_ion_phelps_cross_sections_and_lab_cm_mapping() -> None:
     np.testing.assert_allclose(cex_lab, cex_cm, rtol=1e-12)
     np.testing.assert_allclose(mex_lab, mex_cm, rtol=1e-12)
 
-    # CEX dominates over isotropic MEX across 0.1-1000 eV and decreases monotonically with energy
-    assert np.all(cex_cm > mex_cm)
+    # Phelps He+-He: Langevin 1/sqrt(E_cm) isotropic MEX exceeds CEX below ~0.12 eV,
+    # while backward CEX dominates for E_cm >= 1 eV; both decrease monotonically with energy.
+    assert mex_cm[0] > cex_cm[0]  # E_cm = 0.1 eV: mex = 2.413e-19 > cex = 2.207e-19
+    assert np.all(cex_cm[1:] > mex_cm[1:])  # E_cm >= 1.0 eV: CEX dominates
     assert np.all(np.diff(cex_cm) < 0.0)
     assert np.all(np.diff(mex_cm) < 0.0)
-    assert cex_cm[0] == pytest.approx(2.40e-19, rel=0.05)
-    assert cex_cm[3] == pytest.approx(1.01e-19, rel=0.05)
+    assert cex_cm[0] == pytest.approx(2.207e-19, rel=0.02)
+    assert cex_cm[1] == pytest.approx(2.154e-19, rel=0.02)
+    assert cex_cm[3] == pytest.approx(1.369e-19, rel=0.02)
+    assert mex_cm[1] == pytest.approx(7.630e-20, rel=0.01)
+    assert mex_cm[3] == pytest.approx(7.630e-21, rel=0.01)
 
-    # Open-CFT IonNullCollisionMCC builds cleanly with He+ mass
+    # Open-CFT IonNullCollisionMCC builds cleanly with He+ mass and fine 0.01 eV table resolution
+    assert ion_cfg.energy_step_ev == pytest.approx(0.01)
     case1 = TURNER_2013_CASES[1]
     _, masks, _ = bench.build_planar_axial_mesh(case1)
     i_mcc = IonNullCollisionMCC(
@@ -182,8 +201,60 @@ def test_helium_ion_phelps_cross_sections_and_lab_cm_mapping() -> None:
         helium_ion_species(1.0e8),
         masks,
     )
-    assert i_mcc.nu_max > 1.0e5
+    assert i_mcc.nu_max > 1.0e6
     assert 0.0 < i_mcc.collision_probability(case1.dt_s) < 0.1
+
+
+def test_turner2013_electron_mcc_equal_sharing_and_elastic_recoil() -> None:
+    """Verify Turner et al. (2013) Sec. II equal ionization energy sharing and 2*m_e/M_He elastic recoil."""
+
+    from cft_revival.pic2d.mcc import electron_energy_ev, electron_speed_from_energy
+    from cft_revival.pic2d.models import ELECTRON_MASS_KG, ParticleArrays
+
+    xs = build_helium_electron_cross_sections()
+    case1 = TURNER_2013_CASES[1]
+    e_mcc = NullCollisionMCC(
+        xs,
+        MCCConfig(neutral_density_per_m3=case1.neutral_density_m3, neutral_temperature_k=300.0),
+        helium_ion_species(1.0e8),
+    )
+    rng = np.random.default_rng(77)
+
+    # 1. Elastic recoil at 10 eV (below 19.82 eV excitation threshold -> 100% elastic)
+    n_el_test = 4000
+    e0_el = 10.0
+    v0_el = float(electron_speed_from_energy(np.array([e0_el]))[0])
+    p_el = ParticleArrays(
+        np.full(n_el_test, 0.1), np.full(n_el_test, 0.03),
+        np.zeros(n_el_test), np.zeros(n_el_test), np.full(n_el_test, v0_el),
+    )
+    upd_el, new_e, new_i, n_el, n_ex1, n_ex2, n_iz = bench._apply_turner_electron_mcc_cpu(
+        p_el, e_mcc, 5.0e-8, rng, 0.1
+    )
+    assert n_el > 200 and n_ex1 == 0 and n_ex2 == 0 and n_iz == 0
+    assert new_e.count == 0 and new_i.count == 0
+    e_after = electron_energy_ev(upd_el.vr_m_per_s, upd_el.vt_m_per_s, upd_el.vz_m_per_s)
+    changed = np.abs(e_after - e0_el) > 0.0
+    assert int(np.count_nonzero(changed)) == n_el
+    mean_frac_loss = float(np.mean((e0_el - e_after[changed]) / e0_el))
+    expected_frac_loss = 2.0 * ELECTRON_MASS_KG / HELIUM_MASS_KG
+    assert mean_frac_loss == pytest.approx(expected_frac_loss, rel=0.15)
+
+    # 2. Equal ionization energy sharing at 100 eV -> E_pri = E_sec = 0.5 * (100 - 24.59) = 37.705 eV
+    n_iz_test = 8000
+    e0_iz = 100.0
+    v0_iz = float(electron_speed_from_energy(np.array([e0_iz]))[0])
+    p_iz = ParticleArrays(
+        np.full(n_iz_test, 0.1), np.full(n_iz_test, 0.03),
+        np.zeros(n_iz_test), np.zeros(n_iz_test), np.full(n_iz_test, v0_iz),
+    )
+    _, new_e2, new_i2, _, _, _, n_iz2 = bench._apply_turner_electron_mcc_cpu(
+        p_iz, e_mcc, 5.0e-8, rng, 0.1
+    )
+    assert n_iz2 > 50 and new_e2.count == n_iz2 and new_i2.count == n_iz2
+    e_sec = electron_energy_ev(new_e2.vr_m_per_s, new_e2.vt_m_per_s, new_e2.vz_m_per_s)
+    expected_half = 0.5 * (e0_iz - HE_THRESHOLD_IONIZATION_EV)
+    np.testing.assert_allclose(e_sec, expected_half, rtol=1e-12)
 
 
 def test_rf_boundary_potential_waveform() -> None:

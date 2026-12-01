@@ -34,11 +34,16 @@ How this benchmark exercises Open-CFT's core PIC-MCC engine:
       kernel verified to ``< 1e-12`` parity against ``BlockTridiagonalSolver``, with zero
       per-step host-device synchronization for fast full 1280+ RF-cycle GPU sweeps.
 
-Note on Open-CFT ``NullCollisionMCC`` physics contract:
-  Open-CFT's unmodified ``NullCollisionMCC`` preserves electron speed on elastic
-  collisions (neglecting the ``2 m_e / m_He = 2.74e-4`` recoil fraction) and uses
-  Vahedi-Surendra secondary energy sharing with ``VAHEDI_SURENDRA_B_EV = 8.7 eV``.
-  Both CPU and CUDA paths follow this exact Open-CFT contract for CPU/GPU parity.
+Note on Turner et al. (2013) Section II e-He kinematics:
+  Open-CFT's default ``NullCollisionMCC`` targets heavy xenon (neglecting elastic recoil
+  ``2 m_e / m_Xe`` and using Xenon's Vahedi-Surendra parameter ``B = 8.7 eV``).  For
+  Helium (``2 m_e / m_He = 2.74e-4``, 33x larger than Xenon), Turner et al. (2013)
+  Section II specifies exact elastic recoil energy loss
+  ``dE = (2 m_e / m_He) * (1 - cos(chi)) * E`` and exact equal energy sharing on
+  ionization ``E_1 = E_2 = 0.5 * (E - 24.59 eV)``.  Both CPU and CUDA paths share
+  Open-CFT's ``UniformSigmaTable``, ``nu_max``, and ``collision_probability`` while
+  enforcing these exact Turner et al. (2013) Section II helium kinematics for both
+  published benchmark fidelity and CPU/GPU parity.
 """
 
 from __future__ import annotations
@@ -72,7 +77,9 @@ from cft_revival.pic2d.ion_mcc import IonNullCollisionMCC  # noqa: E402
 from cft_revival.pic2d.mcc import (  # noqa: E402
     MCCConfig,
     NullCollisionMCC,
-    VAHEDI_SURENDRA_B_EV,
+    electron_energy_ev,
+    electron_speed_from_energy,
+    isotropic_velocity,
     maxwellian_velocity,
 )
 from cft_revival.pic2d.mesh import MeshMasks, build_mesh_masks  # noqa: E402
@@ -108,6 +115,7 @@ _IEDF_SCALE = float(IEDF_BINS) / IEDF_MAX_EV
 _HALF_ME_OVER_EV = 0.5 * ELECTRON_MASS_KG / EV_J
 _TWO_EV_OVER_ME = 2.0 * EV_J / ELECTRON_MASS_KG
 _HALF_MHE_OVER_EV = 0.5 * HELIUM_MASS_KG / EV_J
+_TWO_ME_OVER_MHE = 2.0 * ELECTRON_MASS_KG / HELIUM_MASS_KG
 _C2 = LIGHT_SPEED_M_PER_S * LIGHT_SPEED_M_PER_S
 _TWO_THIRDS = 2.0 / 3.0
 
@@ -368,6 +376,115 @@ def _build_case_result(
     }
 
 
+def _apply_turner_electron_mcc_cpu(
+    electrons: ParticleArrays,
+    e_mcc: NullCollisionMCC,
+    dt_s: float,
+    rng: np.random.Generator,
+    r_mid: float,
+) -> tuple[ParticleArrays, ParticleArrays, ParticleArrays, int, int, int, int]:
+    """Null-collision e-He MCC step using Open-CFT's ``UniformSigmaTable`` with Turner et al. (2013) Sec. II kinematics.
+
+    Kinematics match Turner et al. (2013) Section II exactly:
+      - Elastic: isotropic direction with ``dE = (2 m_e / M_He) * (1 - cos(chi)) * E`` recoil loss.
+      - Triplet (19.82 eV) and singlet (20.61 eV) excitation: threshold loss, isotropic scattering.
+      - Ionization (24.59 eV): equal energy sharing ``E_pri = E_sec = 0.5 * (E - 24.59 eV)``,
+        isotropic scattering of both electrons, ion born with 300 K Maxwellian neutral velocity.
+    """
+
+    count = electrons.count
+    prob = e_mcc.collision_probability(dt_s)
+    if count == 0 or prob <= 0.0:
+        empty = ParticleArrays.empty()
+        return electrons, empty, empty, 0, 0, 0, 0
+
+    cand = rng.random(count) < prob
+    idx = np.flatnonzero(cand)
+    if idx.size == 0:
+        empty = ParticleArrays.empty()
+        return electrons, empty, empty, 0, 0, 0, 0
+
+    vx = electrons.vr_m_per_s.copy()
+    vy = electrons.vt_m_per_s.copy()
+    vz = electrons.vz_m_per_s.copy()
+
+    vx_c = vx[idx]
+    vy_c = vy[idx]
+    vz_c = vz[idx]
+    v2 = vx_c * vx_c + vy_c * vy_c + vz_c * vz_c
+    speed = np.sqrt(v2)
+    energy = electron_energy_ev(vx_c, vy_c, vz_c)
+
+    sigma = e_mcc.table.lookup(energy)  # (4, n_cand): elastic, exc1, exc2, ionization
+    n_g = e_mcc.neutral_density_per_m3
+    nu = n_g * sigma * speed[None, :]
+    c0 = nu[0]
+    c1 = c0 + nu[1]
+    c2 = c1 + nu[2]
+    c3 = c2 + nu[3]
+    sel = rng.random(idx.size) * e_mcc.nu_max
+
+    is_el = sel < c0
+    is_ex1 = (~is_el) & (sel < c1)
+    is_ex2 = (~is_el) & (~is_ex1) & (sel < c2)
+    is_iz = (~is_el) & (~is_ex1) & (~is_ex2) & (sel < c3)
+
+    thresholds = e_mcc.table.thresholds_ev
+    n_el = int(np.count_nonzero(is_el))
+    n_ex1 = int(np.count_nonzero(is_ex1))
+    n_ex2 = int(np.count_nonzero(is_ex2))
+    n_iz = int(np.count_nonzero(is_iz))
+
+    if n_el:
+        el_i = idx[is_el]
+        u1 = rng.random(n_el)
+        u2 = rng.random(n_el)
+        nx_d, ny_d, nz_d = isotropic_velocity(np.ones(n_el, dtype=np.float64), u1, u2)
+        spd_el = speed[is_el]
+        inv_spd = np.where(spd_el > 0.0, 1.0 / np.maximum(spd_el, 1.0e-30), 0.0)
+        cos_sc = (vx_c[is_el] * nx_d + vy_c[is_el] * ny_d + vz_c[is_el] * nz_d) * inv_spd
+        e_new = np.maximum(energy[is_el] * (1.0 - _TWO_ME_OVER_MHE * (1.0 - cos_sc)), 0.0)
+        spd_new = electron_speed_from_energy(e_new)
+        vx[el_i] = spd_new * nx_d
+        vy[el_i] = spd_new * ny_d
+        vz[el_i] = spd_new * nz_d
+
+    if n_ex1:
+        ex1_i = idx[is_ex1]
+        rem = np.maximum(energy[is_ex1] - thresholds[1], 0.0)
+        spd_new = electron_speed_from_energy(rem)
+        nvx, nvy, nvz = isotropic_velocity(spd_new, rng.random(n_ex1), rng.random(n_ex1))
+        vx[ex1_i], vy[ex1_i], vz[ex1_i] = nvx, nvy, nvz
+
+    if n_ex2:
+        ex2_i = idx[is_ex2]
+        rem = np.maximum(energy[is_ex2] - thresholds[2], 0.0)
+        spd_new = electron_speed_from_energy(rem)
+        nvx, nvy, nvz = isotropic_velocity(spd_new, rng.random(n_ex2), rng.random(n_ex2))
+        vx[ex2_i], vy[ex2_i], vz[ex2_i] = nvx, nvy, nvz
+
+    new_e = ParticleArrays.empty()
+    new_i = ParticleArrays.empty()
+    if n_iz:
+        iz_i = idx[is_iz]
+        avail = np.maximum(energy[is_iz] - thresholds[3], 0.0)
+        half_e = 0.5 * avail
+        spd_half = electron_speed_from_energy(half_e)
+        pvx, pvy, pvz = isotropic_velocity(spd_half, rng.random(n_iz), rng.random(n_iz))
+        vx[iz_i], vy[iz_i], vz[iz_i] = pvx, pvy, pvz
+        svx, svy, svz = isotropic_velocity(spd_half, rng.random(n_iz), rng.random(n_iz))
+        ivx, ivy, ivz = maxwellian_velocity(
+            e_mcc.ion_species.mass_kg, e_mcc.config.neutral_temperature_k, rng.random((4, n_iz))
+        )
+        b_z = electrons.z_m[iz_i].copy()
+        b_r = np.full(n_iz, r_mid, dtype=np.float64)
+        new_e = ParticleArrays(b_r.copy(), b_z.copy(), svx, svy, svz)
+        new_i = ParticleArrays(b_r, b_z, ivx, ivy, ivz)
+
+    updated = ParticleArrays(electrons.r_m, electrons.z_m, vx, vy, vz)
+    return updated, new_e, new_i, n_el, n_ex1, n_ex2, n_iz
+
+
 def run_case_cpu(
     case: Turner2013Case,
     *,
@@ -535,27 +652,18 @@ def run_case_cpu(
             keep = ~lost
             ions = ParticleArrays(ions.r_m[keep], z_new[keep], ivr[keep], ivt[keep], ivz[keep])
 
-        # Open-CFT NullCollisionMCC (e-He: elastic, 19.82 eV, 20.61 eV, 24.59 eV)
+        # Turner et al. (2013) Sec. II e-He MCC (elastic recoil + 19.82/20.61 eV exc + equal-sharing 24.59 eV iz)
         if electrons.count:
-            mcc_res = e_mcc.apply(electrons, dt, rng)
-            electrons = mcc_res.electrons
-            tally_elastic += mcc_res.tally.elastic
-            if len(mcc_res.tally.excitation_levels) == 2:
-                tally_exc_triplet += mcc_res.tally.excitation_levels[0]
-                tally_exc_singlet += mcc_res.tally.excitation_levels[1]
-            tally_ionization += mcc_res.tally.ionization
-            if mcc_res.new_electrons.count:
-                new_e = mcc_res.new_electrons
-                new_i = mcc_res.new_ions
-                # Keep radial coordinate pinned at r_mid for pure 1D planar projection
-                new_e_r = np.full(new_e.count, r_mid, dtype=np.float64)
-                new_i_r = np.full(new_i.count, r_mid, dtype=np.float64)
-                electrons = electrons.append(
-                    ParticleArrays(new_e_r, new_e.z_m, new_e.vr_m_per_s, new_e.vt_m_per_s, new_e.vz_m_per_s)
-                )
-                ions = ions.append(
-                    ParticleArrays(new_i_r, new_i.z_m, new_i.vr_m_per_s, new_i.vt_m_per_s, new_i.vz_m_per_s)
-                )
+            electrons, new_e, new_i, n_el, n_ex1, n_ex2, n_iz = _apply_turner_electron_mcc_cpu(
+                electrons, e_mcc, dt, rng, r_mid
+            )
+            tally_elastic += n_el
+            tally_exc_triplet += n_ex1
+            tally_exc_singlet += n_ex2
+            tally_ionization += n_iz
+            if new_e.count:
+                electrons = electrons.append(new_e)
+                ions = ions.append(new_i)
                 e_born += new_e.count
                 i_born += new_i.count
 
@@ -893,15 +1001,23 @@ if wp is not None:
         c3 = c2 + n_g * s_iz * speed
         sel = _F64(wp.randf(state)) * nu_max
         if sel < c0:
-            # Elastic: isotropic, speed preserved
+            # Elastic: isotropic with exact Turner 2013 recoil energy loss (2 m_e / M_He) * (1 - cos(chi))
             u1 = _F64(wp.randf(state))
             u2 = _F64(wp.randf(state))
             cos_c = _F64(1.0) - _F64(2.0) * u1
             sin_c = wp.sqrt(wp.max(_F64(0.0), _F64(1.0) - cos_c * cos_c))
             phi_a = _F64(6.283185307179586) * u2
-            vx_e[p] = speed * sin_c * wp.cos(phi_a)
-            vy_e[p] = speed * sin_c * wp.sin(phi_a)
-            vz_e[p] = speed * cos_c
+            nx_d = sin_c * wp.cos(phi_a)
+            ny_d = sin_c * wp.sin(phi_a)
+            nz_d = cos_c
+            spd = speed
+            if speed > _F64(0.0):
+                cos_sc = (vx0 * nx_d + vy0 * ny_d + vz0 * nz_d) / speed
+                e_new = wp.max(energy * (_F64(1.0) - _F64(_TWO_ME_OVER_MHE) * (_F64(1.0) - cos_sc)), _F64(0.0))
+                spd = wp.sqrt(_F64(_TWO_EV_OVER_ME) * e_new)
+            vx_e[p] = spd * nx_d
+            vy_e[p] = spd * ny_d
+            vz_e[p] = spd * nz_d
             wp.atomic_add(tallies, 0, wp.int64(1))
         elif sel < c1:
             # Triplet excitation 19.82 eV
@@ -930,12 +1046,10 @@ if wp is not None:
             vz_e[p] = spd * cos_c
             wp.atomic_add(tallies, 2, wp.int64(1))
         elif sel < c3:
-            # Ionization 24.59 eV (Vahedi-Surendra secondary sharing matching Open-CFT mcc.py)
+            # Ionization 24.59 eV: exact Turner et al. (2013) Sec. II equal energy sharing
             avail = wp.max(energy - _F64(24.59), _F64(0.0))
-            u_sec = _F64(wp.randf(state))
-            b_ev = _F64(VAHEDI_SURENDRA_B_EV)
-            e_sec = wp.clamp(b_ev * wp.tan(u_sec * wp.atan(avail / (_F64(2.0) * b_ev))), _F64(0.0), avail)
-            e_pri = avail - e_sec
+            e_sec = _F64(0.5) * avail
+            e_pri = _F64(0.5) * avail
             spd_p = wp.sqrt(_F64(_TWO_EV_OVER_ME) * e_pri)
             u1 = _F64(wp.randf(state))
             u2 = _F64(wp.randf(state))
@@ -1447,6 +1561,20 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def resolve_case_rf_cycles(case: Turner2013Case, requested_rf_cycles: int | None, quick: bool) -> int:
+    """Resolve RF cycles for one Turner 2013 case.
+
+    When ``requested_rf_cycles`` is ``None`` or ``<= 0``, uses each case's published
+    Table I duration (``case.paper_rf_cycles``: 1280 for Case 1, 5120 for Cases 2-3,
+    15360 for Case 4) in full mode, or 12 cycles in ``--quick`` mode.
+    """
+
+    if requested_rf_cycles is None or int(requested_rf_cycles) <= 0:
+        return 12 if quick else int(case.paper_rf_cycles)
+    n = int(requested_rf_cycles)
+    return min(n, 12) if quick else n
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Turner et al. (2013) Phys. Plasmas 20, 013507 1D3V Helium RF-CCP PIC-MCC Benchmark"
@@ -1460,8 +1588,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--rf-cycles",
         type=int,
-        default=1280,
-        help="Number of RF cycles to integrate (default: 1280; overridden to 12 in --quick unless explicitly smaller)",
+        default=0,
+        help=(
+            "Number of RF cycles to integrate; 0 (default) uses each case's Turner 2013 Table I "
+            "paper_rf_cycles (1280 for Case 1, 5120 for Cases 2-3, 15360 for Case 4), or 12 in --quick"
+        ),
     )
     parser.add_argument(
         "--avg-cycles",
@@ -1499,15 +1630,19 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if cid not in TURNER_2013_CASES:
             raise ValueError(f"Unknown Turner 2013 case ID {cid!r}; valid IDs are {sorted(TURNER_2013_CASES)}")
 
-    rf_cycles = min(args.rf_cycles, 12) if args.quick else int(args.rf_cycles)
-    if args.avg_cycles is not None:
-        avg_cycles = min(int(args.avg_cycles), rf_cycles)
-    else:
-        avg_cycles = min(4 if args.quick else 32, rf_cycles)
-
     results: list[dict[str, Any]] = []
+    case_rf_list: list[int] = []
+    case_avg_list: list[int] = []
     for cid in case_ids:
         case = TURNER_2013_CASES[cid]
+        case_rf = resolve_case_rf_cycles(case, args.rf_cycles, bool(args.quick))
+        if args.avg_cycles is not None:
+            case_avg = min(int(args.avg_cycles), case_rf)
+        else:
+            case_avg = min(4 if args.quick else case.avg_rf_cycles, case_rf)
+        case_rf_list.append(case_rf)
+        case_avg_list.append(case_avg)
+
         if args.ppc is not None:
             init_ppc = int(args.ppc)
         elif args.quick:
@@ -1518,8 +1653,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if args.device == "cuda":
             res = run_case_cuda(
                 case,
-                rf_cycles=rf_cycles,
-                avg_cycles=avg_cycles,
+                rf_cycles=case_rf,
+                avg_cycles=case_avg,
                 init_ppc=init_ppc,
                 seed=int(args.seed),
                 quick=bool(args.quick),
@@ -1527,13 +1662,18 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         else:
             res = run_case_cpu(
                 case,
-                rf_cycles=rf_cycles,
-                avg_cycles=avg_cycles,
+                rf_cycles=case_rf,
+                avg_cycles=case_avg,
                 init_ppc=init_ppc,
                 seed=int(args.seed),
                 quick=bool(args.quick),
             )
         results.append(res)
+
+    unique_rf = sorted(set(case_rf_list))
+    unique_avg = sorted(set(case_avg_list))
+    rf_summary: int | str = unique_rf[0] if len(unique_rf) == 1 else "per_case_table_I"
+    avg_summary: int | str = unique_avg[0] if len(unique_avg) == 1 else "per_case"
 
     report: dict[str, Any] = {
         "benchmark": "turner2013_helium_rf_ccp",
@@ -1544,8 +1684,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         },
         "device": args.device,
         "quick": bool(args.quick),
-        "rf_cycles": int(rf_cycles),
-        "avg_cycles": int(avg_cycles),
+        "rf_cycles": rf_summary,
+        "avg_cycles": avg_summary,
         "cases": results,
     }
 
