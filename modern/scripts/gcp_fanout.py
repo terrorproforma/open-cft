@@ -585,14 +585,15 @@ def package_and_upload_code(*, include_tests: bool = False) -> tuple[str, str]:
                 full = REPO_ROOT / rel
                 if not full.exists():
                     continue
-                for path in full.rglob("*.py"):
-                    if any(part in exclude_parts for part in path.parts):
-                        continue
-                    if path.is_file():
-                        arc = path.relative_to(REPO_ROOT).as_posix()
-                        if arc not in added_arcs:
-                            tf.add(path, arcname=arc)
-                            added_arcs.add(arc)
+                for pattern in ("*.py", "*.json"):
+                    for path in full.rglob(pattern):
+                        if any(part in exclude_parts for part in path.parts):
+                            continue
+                        if path.is_file() and path.stat().st_size <= 2_000_000:
+                            arc = path.relative_to(REPO_ROOT).as_posix()
+                            if arc not in added_arcs:
+                                tf.add(path, arcname=arc)
+                                added_arcs.add(arc)
         size_mb = tar_path.stat().st_size / (1024 * 1024)
         print(f"[bundle] Packed {tar_path.name} ({size_mb:.2f} MiB) -> {gcs_uri}", flush=True)
         _run_gcloud(["storage", "cp", str(tar_path), gcs_uri, f"--project={GCP_PROJECT}"], timeout_s=180)
