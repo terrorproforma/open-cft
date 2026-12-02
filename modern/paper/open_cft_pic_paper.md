@@ -158,8 +158,6 @@ Running the full-stack axisymmetric 2D-rz engine (`120 × 100` mesh, `0.50 mm`, 
 
 Starting strictly from roundoff noise (`E_θ,rms ~ 9e-12 V/m`), both discharges spontaneously destabilize into rotating `m = 1` spokes with zero CUDA graph recaptures and machine-precision modal Poisson residuals (`≤ 1.88e-24`; 2-rank distributed Schur parity `≤ 7.82e-15`), landing directly inside the empirical Hall/CFT anomalous mobility band (`0.01–1/16`) and `5–6×` above local 2D ECDI.
 
-![Figure 10: GPU-Ray-Marched 3D Volumetric Showcase of the Four Core H100 Thruster Regimes](./figures/fig10_3d_thruster_showcase.png)
-
 ### 6.3 Universal Electric-Propulsion Benchmarks Across Five Additional Thruster Families (6× H100, `$2.85` Total)
 
 To demonstrate generality across the full electric-propulsion taxonomy, five additional gold-standard benchmarks were executed in parallel on NVIDIA H100 GPUs (backed by `75` new CPU/CUDA verification tests, bringing the repository total to **`1,436` automated tests**):
@@ -172,7 +170,9 @@ To demonstrate generality across the full electric-propulsion taxonomy, five add
 | **Magnetic Nozzle Plume & Detachment** (Ahedo & Merino 2010; Takahashi 2019) | **`7.85 min`** (`64×128`, `20 µs`, `40.9k` p) | `1.72 h` (`24.8 ms/st`) | **`13.1×`** | `div(B) = 9.2e-17`, `M_pk = 3.23`, `F_tot = 1.107 F_0`, `Δθ = +5.56°` detachment, `0.0` `Q` err |
 | **Electrospray ILIS Hybrid P3M + ToF** (Lozano 2005; Miller & Lozano 2020) | **`67.0 s`** P3M / **`17.8 s`** PM-only (`100 ns`) | `5.63 min` (`27.0 ms/st`, P3M) | **`5.03×`** (spatial-hash) | `E_tip = 1.21e8 V/m`, `I_sp = 2,885 s`, `η_p = 0.865`, **`θ_95 = 20.24°` vs. `3.06°` PM-only (`6.61×` Coulomb proof)** |
 
-![Figure 11: GPU-Ray-Marched 3D Universal Electric-Propulsion Showcase Across Five Additional Thruster Families](./figures/fig11_universal_ep_3d_showcase.png)
+![Figure 10: NSTAR 30 cm Gridded Ion Thruster Cross-Sections — Single-Aperture Ion Optics + CEX & Unscaled Ring-Cusp Discharge Chamber](./figures/fig10_nstar_git_cross_sections.png)
+
+![Figure 11: Full Cross-Sections & Validation — LANDMARK 2D Penning Spoke, Magnetic Nozzle Detachment, and Electrospray Split P3M vs. PM-Only + ToF](./figures/fig11_penning_nozzle_electrospray.png)
 
 ---
 
