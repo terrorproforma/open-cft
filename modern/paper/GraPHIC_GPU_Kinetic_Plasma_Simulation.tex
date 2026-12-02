@@ -4,6 +4,8 @@
 \usepackage{amsmath,amssymb,amsfonts}
 \usepackage{graphicx}
 \usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
 \usepackage{hyperref}
 \usepackage{xcolor}
 \usepackage{siunitx}
@@ -463,14 +465,38 @@ To quantify cross-field electron mobility from first principles with \emph{zero}
 \caption{First-principles 3D3V azimuthal-spoke campaigns on 2$\times$ H100 ($40{,}000$ steps $= 200\,\mathrm{ns}$, $131{,}072$ TSC particles, $m = 0\dots 4$, prescribed $\alpha = 0$): emergent wave-driven $\alpha_{\mathrm{eff}}$ vs.\ 2D local ECDI closure.}
 \label{tab:e3_spokes}
 \footnotesize
-\resizebox{\textwidth}{!}{\begin{tabular}{@{}lccccccc@{}}
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.75cm}>{\centering\arraybackslash}p{1.65cm}>{\centering\arraybackslash}p{1.65cm}>{\centering\arraybackslash}p{1.65cm}>{\centering\arraybackslash}p{1.65cm}>{\centering\arraybackslash}p{1.90cm}>{\centering\arraybackslash}p{1.70cm}>{\raggedright\arraybackslash}X@{}}
 \toprule
-Magnetic Topology & 3D3V $\alpha_{\mathrm{eff}}$ (1/$\alpha$) & 2D $\alpha_{\mathrm{ECDI}}$ (1/$\alpha$) & Ratio $\alpha_{\mathrm{eff}}/\alpha_{\mathrm{ECDI}}$ & Dom.\ Mode / $|v_{\mathrm{ph}}|/v_{E\times B}$ & Late $E_{\theta,\mathrm{rms}}$ & Flux $\lvert\langle\delta n_e \delta E_\theta\rangle/B\rvert$ & CUDA Graph (cap/recap/run) \\
+\textbf{Topology} &
+\textbf{3D3V $\alpha_{\mathrm{eff}}$}\newline (1/$\alpha$) &
+\textbf{2D $\alpha_{\mathrm{ECDI}}$}\newline (1/$\alpha$) &
+\textbf{Ratio}\newline $\alpha_{\mathrm{eff}}/\alpha_{\mathrm{ECDI}}$ &
+\textbf{Dom.\ Mode}\newline $|v_{\mathrm{ph}}|/v_{E\times B}$ &
+\textbf{Late $E_{\theta,\mathrm{rms}}$}\newline (kV/m) &
+\textbf{Wave Flux}\newline ($\mathrm{m}^{-2}\mathrm{s}^{-1}$) &
+\textbf{CUDA Graph}\newline (cap/rec/run) \\
 \midrule
-Cusp ($B_0{=}0.05\,\mathrm{T}$) & \textbf{1.53$\times 10^{-2}$} (65.5) & 3.07$\times 10^{-3}$ (325) & \textbf{4.97$\times$} ($r{=}-0.018$) & $m{=}1$ / 0.357 & \textbf{11.52\,kV/m} & \textbf{8.04$\times 10^{20}\,\mathrm{m}^{-2}\mathrm{s}^{-1}$} & 1 / 0 / 40,000 (62.6\,st/s) \\
-Uniform $B_z$ ($0.05\,\mathrm{T}$) & \textbf{1.28$\times 10^{-2}$} (78.1) & 2.06$\times 10^{-3}$ (486) & \textbf{6.22$\times$} ($r{=}-0.519$) & $m{=}1$ / 0.773 & 5.54\,kV/m & 2.05$\times 10^{20}\,\mathrm{m}^{-2}\mathrm{s}^{-1}$ & 1 / 0 / 40,000 (64.4\,st/s) \\
+Cusp\newline ($0.05\,\mathrm{T}$) &
+\textbf{1.53$\times 10^{-2}$}\newline (65.5) &
+3.07$\times 10^{-3}$\newline (325) &
+\textbf{4.97$\times$}\newline ($r{=}-0.018$) &
+$m{=}1$\newline 0.357 &
+\textbf{11.52} &
+\textbf{8.04$\times 10^{20}$} &
+1/0/40,000\newline (62.6\,st/s) \\
+\addlinespace[4pt]
+Uniform $B_z$\newline ($0.05\,\mathrm{T}$) &
+\textbf{1.28$\times 10^{-2}$}\newline (78.1) &
+2.06$\times 10^{-3}$\newline (486) &
+\textbf{6.22$\times$}\newline ($r{=}-0.519$) &
+$m{=}1$\newline 0.773 &
+5.54 &
+2.05$\times 10^{20}$ &
+1/0/40,000\newline (64.4\,st/s) \\
 \bottomrule
-\end{tabular}}
+\end{tabularx}
 \end{table}
 
 \begin{figure}[!htbp]
@@ -500,17 +526,47 @@ To demonstrate that \textsc{GraPHIC}'s GPU-native CUDA-graph architecture genera
 \caption{Universal electric-propulsion benchmark suite executed in parallel on NVIDIA H100 GPUs ($6\times$ H100 total cost $\$2.85\,\mathrm{USD}$), compared head-to-head at matched steady-state particle counts against a 24-core Intel Core Ultra~9 285K executing the identical compiled LLVM Warp CPU kernels, alongside published literature context.}
 \label{tab:universal_ep}
 \footnotesize
-\resizebox{\textwidth}{!}{\begin{tabular}{@{}lllll@{}}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.95cm}>{\raggedright\arraybackslash}p{2.55cm}>{\raggedright\arraybackslash}p{2.15cm}>{\raggedright\arraybackslash}p{2.00cm}>{\raggedright\arraybackslash}X@{}}
 \toprule
-Thruster Family / Benchmark & \textsc{GraPHIC} (1$\times$ H100) & 24-Core CPU (Matched) & Measured H100 Speedup & Key Validated Physics \& Literature Context \\
+\textbf{Thruster Family / Benchmark} &
+\textbf{\textsc{GraPHIC} (1$\times$ H100)} &
+\textbf{24-Core CPU (Matched)} &
+\textbf{Measured H100 Speedup} &
+\textbf{Key Validated Physics \& Literature Context} \\
 \midrule
-NSTAR GIT Ion Optics + CEX~\cite{Polk1999,GoebelKatz2008} & \textbf{38.3\,s} ($48\times 322$, $4\,\mu\mathrm{s}$, $93\mathrm{k}$ p) & 10.1\,min ($30.4\,\mathrm{ms/st}$) & \textbf{15.9$\times$} (17.1$\times$ p-st) & $v_{iz}=40.61\,\mathrm{km/s}$, $0.000\%$ direct imp., $-58.0\,\mathrm{V}$ saddle, $0.0138\,\mathrm{mm/khr}$ Mo (CEX2D: min/pt, $>2$--$10\,\mathrm{h}$ wear) \\
-NSTAR 30\,cm Ring-Cusp Chamber~\cite{WirzKatz2005,GoebelKatz2008} & \textbf{97.1\,s} ($60\times 64$, $10\,\mu\mathrm{s}$, $26.5\mathrm{k}$ p) & 12.6--41.2\,min ($15.1$--$49.5\,\mathrm{ms/st}$) & \textbf{7.8$\times$--25.5$\times$} & Unscaled $30\,\mathrm{cm}$, $\nabla\cdot\mathbf{B}=6.9\times 10^{-17}$, $\mathrm{Xe}^{2+}/\mathrm{Xe}^+=0.156$, $F_r=0.588$, $I_d=12.4\,\mathrm{A}$ (1-core explicit $\sim 30\,\mathrm{d/\mu s}$) \\
-LANDMARK 2D Penning Spoke~\cite{Villafana2021,Powis2025} & \textbf{8.59\,min} (\textbf{0.140\,ns/p-st}, $7.39\mathrm{M}$ p) & 59.8\,h ($58.3\,\mathrm{ns/p\text{-}st}$) & \textbf{418$\times$ p-st} (237$\times$ raw) & $m{=}1$ @ $42.5\,\mathrm{kHz}$, $v_s=3.47\,\mathrm{km/s}$, $|\phi_0|=50.6\,\mathrm{V}$ (proj.\ $34$--$43\,\mathrm{min}$ for $40$--$50\,\mu\mathrm{s}$ vs.\ $82\,\mathrm{h}$ on $4\times$V100) \\
-Magnetic Nozzle Plume~\cite{AhedoMerino2010,Takahashi2019} & \textbf{7.85\,min} ($64\times 128$, $20\,\mu\mathrm{s}$, $40.9\mathrm{k}$ p) & 1.72\,h ($24.8\,\mathrm{ms/st}$) & \textbf{13.1$\times$} & $\nabla\cdot\mathbf{B}=9.2\times 10^{-17}$, $M_{\mathrm{pk}}=3.23$, $F_{\mathrm{tot}}=1.107\,F_0$, $\Delta\theta=+5.56^\circ$ detachment, $0.0\,Q$ err \\
-Electrospray ILIS Hybrid P3M~\cite{Lozano2005,MillerLozano2020} & \textbf{67.0\,s} P3M / \textbf{17.8\,s} PM-only ($100\,\mathrm{ns}$) & 5.63\,min ($27.0\,\mathrm{ms/st}$, P3M) & \textbf{5.03$\times$} (spatial-hash) & $E_{\mathrm{tip}}=1.21\times 10^8\,\mathrm{V/m}$, $I_{\mathrm{sp}}=2{,}885\,\mathrm{s}$, $\eta_p=0.865$, $\theta_{95}=20.2^\circ$ vs.\ $3.1^\circ$ PM-only ($\mathbf{6.61\times}$) \\
+NSTAR GIT Ion Optics + CEX~\cite{Polk1999,GoebelKatz2008} &
+\textbf{38.3\,s}\newline $48{\times}322$, $4\,\mu\mathrm{s}$, $93\mathrm{k}$\,p &
+10.1\,min\newline ($30.4\,\mathrm{ms/st}$) &
+\textbf{15.9$\times$}\newline ($17.1\times$ p-st) &
+$v_{iz}=40.61\,\mathrm{km/s}$, $0.000\%$ direct imp., $-58.0\,\mathrm{V}$ saddle, $0.0138\,\mathrm{mm/khr}$ Mo (CEX2D: min/pt, $>2$--$10\,\mathrm{h}$ wear). \\
+\addlinespace[5pt]
+NSTAR 30\,cm Ring-Cusp Chamber~\cite{WirzKatz2005,GoebelKatz2008} &
+\textbf{97.1\,s}\newline $60{\times}64$, $10\,\mu\mathrm{s}$, $26.5\mathrm{k}$\,p &
+12.6--41.2\,min\newline ($15.1$--$49.5\,\mathrm{ms/st}$) &
+\textbf{7.8$\times$--25.5$\times$} &
+Unscaled $30\,\mathrm{cm}$, $\nabla{\cdot}\mathbf{B}=6.9{\times}10^{-17}$, $\mathrm{Xe}^{2+}/\mathrm{Xe}^+=0.156$, $F_r=0.588$, $I_d=12.4\,\mathrm{A}$ (1-core explicit $\sim 30\,\mathrm{d/\mu s}$). \\
+\addlinespace[5pt]
+LANDMARK 2D Penning Spoke~\cite{Villafana2021,Powis2025} &
+\textbf{8.59\,min}\newline \textbf{0.140\,ns/p-st}, $7.39\mathrm{M}$\,p &
+59.8\,h\newline ($58.3\,\mathrm{ns/p\text{-}st}$) &
+\textbf{418$\times$ p-st}\newline ($237\times$ raw) &
+$m{=}1$ @ $42.5\,\mathrm{kHz}$, $v_s=3.47\,\mathrm{km/s}$, $|\phi_0|=50.6\,\mathrm{V}$ (proj.\ $34$--$43\,\mathrm{min}$ for $40$--$50\,\mu\mathrm{s}$ vs.\ $82\,\mathrm{h}$ on $4{\times}$V100). \\
+\addlinespace[5pt]
+Magnetic Nozzle Plume~\cite{AhedoMerino2010,Takahashi2019} &
+\textbf{7.85\,min}\newline $64{\times}128$, $20\,\mu\mathrm{s}$, $40.9\mathrm{k}$\,p &
+1.72\,h\newline ($24.8\,\mathrm{ms/st}$) &
+\textbf{13.1$\times$} &
+$\nabla{\cdot}\mathbf{B}=9.2{\times}10^{-17}$, $M_{\mathrm{pk}}=3.23$, $F_{\mathrm{tot}}=1.107\,F_0$, $\Delta\theta=+5.56^\circ$ detachment, $0.0\,Q$ error. \\
+\addlinespace[5pt]
+Electrospray ILIS Hybrid P3M~\cite{Lozano2005,MillerLozano2020} &
+\textbf{67.0\,s} P3M /\newline \textbf{17.8\,s} PM-only ($100\,\mathrm{ns}$) &
+5.63\,min\newline ($27.0\,\mathrm{ms/st}$, P3M) &
+\textbf{5.03$\times$}\newline (spatial-hash) &
+$E_{\mathrm{tip}}=1.21{\times}10^8\,\mathrm{V/m}$, $I_{\mathrm{sp}}=2{,}885\,\mathrm{s}$, $\eta_p=0.865$, $\theta_{95}=20.2^\circ$ vs.\ $3.1^\circ$ PM-only ($\mathbf{6.61\times}$). \\
 \bottomrule
-\end{tabular}}
+\end{tabularx}
 \end{table}
 
 \begin{figure}[!htbp]
