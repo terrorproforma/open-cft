@@ -83,15 +83,16 @@ Every electric-propulsion regime in GraPHIC ships with a turnkey CLI script unde
 
 | Thruster Family / Benchmark | Script (`modern/scripts/...`) | Quick Smoke (`--quick`) | Full Run (`1× H100` wall-clock) |
 | :--- | :--- | :--- | :--- |
-| **Hall Thruster 2D Axial-Azimuthal ECDI (Charoy 2019)** | `bench_paper_charoy2019.py` | `python modern/scripts/bench_paper_charoy2019.py --quick --device cuda` | ~11.8 min (`20 µs`, `0.19 ns/p-step`) |
-| **Annular Hall Thruster 2D-rz (SPT-100 vs. LIF)** | `bench_paper_spt100.py` | `python modern/scripts/bench_paper_spt100.py --quick --device cuda` | ~2.1 min (`10 µs`, Exact ECsim-MG) |
-| **Cusped-Field / HEMPT 10-Rung GPU Ablation** | `bench_paper_ablation_ladder.py` | `python modern/scripts/bench_paper_ablation_ladder.py --quick --device cuda` | ~3 min (all 10 ablation rungs) |
+| **Powis (2025) 500 µs He-4 Penning (1×–8× GPU)** | `bench_paper_powis2025.py` | `python modern/scripts/bench_paper_powis2025.py --quick --device cuda` | **1.17 h** (1× H100, `19.9 ps/p-st`) / **30.16 min** (8× H100 Mega, `8.38 ps/p-st`) / **1.96 h** (1× A100, `5.09×` vs. PICASO-G) |
+| **Hall Thruster 2D Axial-Azimuthal ECDI (Charoy 2019)** | `bench_paper_charoy2019.py` | `python modern/scripts/bench_paper_charoy2019.py --quick --device cuda` | **1.10 h** (`20 µs`, `39×` vs. WarpX H100; **`49.0 ps/p-step`** at `131.3M` p via `TileSmem2DEngine`) |
+| **Annular Hall Thruster 2D-rz (SPT-100 vs. LIF)** | `bench_paper_spt100.py` | `python modern/scripts/bench_paper_spt100.py --quick --device cuda` | **28.3 min** (`10 µs`, `120×100`, Exact ECsim-MG) |
+| **Cusped-Field / HEMPT 10-Rung GPU Ablation** | `bench_paper_ablation_ladder.py` | `python modern/scripts/bench_paper_ablation_ladder.py --quick --device cuda` | ~3 min (all 10 ablation rungs, `0.954 ns/p-step` at `L8`) |
 | **Gridded Ion Thruster — NSTAR Single-Aperture Optics + CEX** | `bench_paper_git_optics.py` | `python modern/scripts/bench_paper_git_optics.py --quick --device cuda` | **38.3 s** (`4 µs`, `48×322`, `0.0%` imp.) |
 | **Gridded Ion Thruster — Unscaled 30 cm Ring-Cusp Chamber** | `bench_paper_git_discharge.py` | `python modern/scripts/bench_paper_git_discharge.py --quick --device cuda` | **97.1 s** (`10 µs`, Xe/Xe⁺/Xe²⁺) |
-| **Penning Crossed-Field Spoke (LANDMARK 2D)** | `bench_paper_penning_spoke.py` | `python modern/scripts/bench_paper_penning_spoke.py --quick --device cuda` | **8.59 min** (`10 µs`, `7.39M` p, `0.140 ns/p-step`) |
-| **Magnetic Nozzle / Helicon Plume & Detachment** | `bench_paper_magnetic_nozzle.py` | `python modern/scripts/bench_paper_magnetic_nozzle.py --quick --device cuda` | **7.85 min** (`20 µs`, Ar⁺, `M_pk = 3.23`) |
+| **Penning Crossed-Field Spoke (LANDMARK 2D)** | `bench_paper_penning_spoke.py` | `python modern/scripts/bench_paper_penning_spoke.py --quick --device cuda` | **23.5 min** (`40 µs`, `16.1M` p, **`43.7 ps/p-step`** via `TileSmem2DEngine`; `8.59 min` / `10 µs` baseline) |
+| **Magnetic Nozzle / Helicon Plume & Detachment** | `bench_paper_magnetic_nozzle.py` | `python modern/scripts/bench_paper_magnetic_nozzle.py --quick --device cuda` | **1.81 min** (`14 µs`, `175k` st, **`4.33×` faster** via multi-SM axial PCR, Ar⁺, `M_pk = 3.23`) |
 | **Electrospray / ILIS Hybrid 3D GPU P3M + 0.50 m ToF** | `bench_paper_electrospray.py` | `python modern/scripts/bench_paper_electrospray.py --quick --device cuda` | **67.0 s** (`100 ns`, P3M) / **17.8 s** (PM-only) |
-| **3D3V Spectral-Azimuthal Spokes (Zero Tunable $\alpha$)** | `bench_paper_3d3v_spokes.py` | `python modern/scripts/bench_paper_3d3v_spokes.py --quick --device cuda` | ~4 min (`1×` or `2× H100` NCCL) |
+| **3D3V Spectral-Azimuthal Spokes (Zero Tunable $\alpha$)** | `bench_paper_3d3v_spokes.py` | `python modern/scripts/bench_paper_3d3v_spokes.py --quick --device cuda` | **10.6 min** (`1×` or `2× H100` NCCL) |
 | **100k-Step Energy Conservation (ECsim vs. Explicit)** | `bench_paper_energy_conservation.py` | `python modern/scripts/bench_paper_energy_conservation.py --quick --device cuda` | ~90 s (`100,000` steps) |
 | **Turner et al. (2013) 1D3V Helium RF-CCP** | `bench_paper_turner2013.py` | `python modern/scripts/bench_paper_turner2013.py --quick --device cuda` | ~2 min (Cases 1–4) |
 
@@ -121,8 +122,9 @@ python modern/scripts/bench_paper_<name>.py --help
 | Physics / Geometry Problem | Recommended Python Entrypoint | Key Capabilities |
 | :--- | :--- | :--- |
 | **General axisymmetric 2D-rz thruster** (Hall, CFT/HEMPT, custom channel + ceramic walls + magnetic topology) | `graphic.pic2d.simulation.PIC2DSimulation` (or `annular_hall.build_spt100_pic_config`) | Exact ECsim-MG, stretched meshes, cut-cell boundaries, Vaughan SEE, sputtering, spatial neutrals, MCC, Coulomb collisions, CUDA-graph capture |
-| **2D axial-azimuthal ($x$–$y$) Hall ECDI** (periodic in $y$) | `graphic.pic2d.landmark_hall_2d.LandmarkHall2DSolver` | Exact FFT/DST-I Poisson, explicit or Exact ECsim, CUDA-graph super-step, `~0.19 ns/p-step` |
-| **2D crossed-field Penning spoke** ($x$–$y$ grounded box) | `graphic.pic2d.landmark_penning_2d.LandmarkPenning2DSolver` | 2D DST-I exact Poisson, `>7M` particles at `0.140 ns/p-step` on H100 |
+| **2D axial-azimuthal ($x$–$y$) Hall ECDI** (periodic in $y$) | `graphic.pic2d.landmark_hall_2d.LandmarkHall2DSolver` | Shared-memory FFT + multi-SM PCR (`TileSmem2DEngine`), explicit or Exact ECsim, CUDA-graph super-step, **`49.0 ps/p-step`** at `131.3M` p on H100 |
+| **2D crossed-field Penning spoke** ($x$–$y$ grounded box) | `graphic.pic2d.landmark_penning_2d.LandmarkPenning2DSolver` / `graphic.pic2d.powis2025_tile.Powis2025TileSolver` | 2D SMEM DST-I + PCR (`TileSmem2DEngine`), `43.7 ps/p-step` general exact-`int64`; `8.38–33.3 ps/p-step` (`5.09×–19.9×` vs. PICASO-G) on 1× A100 / 1×–8× H100 Mega |
+| **Reusable 2D GPU PIC/Poisson primitives** | `graphic.pic2d.cuda_tile_engine.TileSmem2DEngine` | Arbitrary-grid `32×32` Tile-SMEM exact `int64` CIC, SMEM FFT/DST-I + $O(\log_2 N)$ multi-SM PCR, variable-coeff axial PCR + warp-shuffle PCG, adaptive dual-path native CUDA push+deposit |
 | **Ion optics / electrostatic accelerator grids** | `graphic.pic2d.git_ion_optics.NSTAROpticsSolver` | Cylindrical MG + Boltzmann electrons, Clausing neutral gas, CEX erosion, `~1e-15` FP64 Poisson residual |
 | **Ring-cusp gridded-ion discharge chamber** | `graphic.pic2d.git_discharge.GITDischargeSolver` | Biot-Savart exact $\nabla\cdot\mathbf{B}=0$ ring cusps, Xe/Xe⁺/Xe²⁺, primary + thermal electrons, Exact ECsim-MG |
 | **Magnetic nozzle / helicon expanding plume** | `graphic.pic2d.magnetic_nozzle.MagneticNozzleSolver` | Biot-Savart solenoid, ambipolar potential drop, diamagnetic $J_\theta$, ion detachment angle |
@@ -313,10 +315,10 @@ python modern/scripts/gcp_fanout.py batch \
 
 ## 8. Running the Verification Test Suite
 
-GraPHIC ships with **1,083 automated CPU + CUDA tests** under `modern/tests/pic2d/`:
+GraPHIC ships with **1,448 automated CPU + CUDA tests** under `modern/tests/pic2d/`:
 
 ```bash
-# Collect all 1,083 tests without executing (~1.5 s)
+# Collect all 1,448 tests without executing (~1.5 s)
 pytest modern/tests/pic2d --collect-only -q
 
 # Fast targeted verification across thruster families (~1 min on GPU)

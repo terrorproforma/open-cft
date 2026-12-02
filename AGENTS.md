@@ -13,10 +13,10 @@ This repository contains **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Cod
 - `modern/src/cft_revival/pic2d/` — Core solvers (NVIDIA Warp + optional `.cu` CUDA super-kernels)
 - `modern/src/cft_revival/orbit_mc/` — Bicubic magnetic-flux (`PsiBicubicField`) and SHA-256 provenance utilities
 - `modern/spec/pic2d/` — SHA-256-pinned LXCat/Phelps/Miller cross-section tables and benchmark specs
-- `modern/scripts/bench_paper_*.py` — 12 turnkey CLI benchmark runners (all support `--quick`, `--device cuda|cpu`, `--output-json`)
+- `modern/scripts/bench_paper_*.py` — 13 turnkey CLI benchmark runners (all support `--quick`, `--device cuda|cpu`, `--output-json`)
 - `modern/examples/README.md` — Quickstart `--quick` command table across thruster families
-- `modern/tests/pic2d/` — `1,083` automated CPU + CUDA verification tests
-- `modern/paper/` — 24-page LaTeX/PDF publication manuscript (`GraPHIC_GPU_Kinetic_Plasma_Simulation.{pdf,tex,md}`, `references.bib`, `figures/`)
+- `modern/tests/pic2d/` — `1,448` automated CPU + CUDA verification tests
+- `modern/paper/` — 26-page LaTeX/PDF publication manuscript (`GraPHIC_GPU_Kinetic_Plasma_Simulation.{pdf,tex,md}`, `references.bib`, `figures/`)
 - `modern/visualization/graphic_3d_showcase.html` — Offline interactive WebGL2 3D viewer
 
 ---
@@ -49,6 +49,7 @@ graphic run git-optics --quick --device cuda
 **Always start with `--quick`** to verify parameters, runtime, and output JSON schema before launching a full production run:
 
 ```bash
+python modern/scripts/bench_paper_powis2025.py --quick --device cuda --output-json out/powis_quick.json
 python modern/scripts/bench_paper_git_optics.py --quick --device cuda --output-json out/optics_quick.json
 python modern/scripts/bench_paper_git_discharge.py --quick --device cuda --output-json out/git_quick.json
 python modern/scripts/bench_paper_charoy2019.py --quick --device cuda --output-json out/charoy_quick.json
@@ -76,6 +77,8 @@ Use these exact classes and `.run(...)` signatures (all live under `graphic.pic2
 | `graphic.pic2d.git_discharge` | `GITDischargeConfig(..., device="cuda")` | `GITDischargeSolver(cfg)` | `.run(steps=int \| None, duration_us=float \| None)` → `GITRunResult` |
 | `graphic.pic2d.landmark_hall_2d` | `LandmarkHall2DConfig(..., device="cuda")` | `LandmarkHall2DSolver(cfg)` | `.run(n_steps=int, diag_interval=int)` → `LandmarkRunResult` |
 | `graphic.pic2d.landmark_penning_2d` | `LandmarkPenning2DConfig(..., device="cuda")` | `LandmarkPenning2DSolver(cfg)` | `.run(n_steps=int, diag_interval=int)` → `PenningRunResult` |
+| `graphic.pic2d.powis2025_tile` | `Powis2025TileConfig(...)` | `Powis2025TileSolver(cfg)` | `.run(n_steps=int, ...)` → `dict[str, Any]` (`1×–8×` GPU `500 µs` Penning) |
+| `graphic.pic2d.cuda_tile_engine` | `TileSmem2DEngine` (singleton via `get_tile_smem_2d_engine()`) | `TileSmem2DEngine` | SMEM FFT/DST-I + multi-SM PCR, variable-coeff axial PCR, adaptive dual-path push+deposit, `deposit_cic_unsorted_int64` |
 | `graphic.pic2d.magnetic_nozzle` | `MagneticNozzleConfig(..., device="cuda")` | `MagneticNozzleSolver(cfg)` | `.run(total_steps=int, diag_interval=int)` → `MagneticNozzleResult` |
 | `graphic.pic2d.electrospray_p3m` | `ElectrosprayConfig(p3m=P3MConfig(...), device="cuda")` | `ElectrosprayP3MSimulation(cfg)` | `.run(verbose=bool)` → `dict[str, Any]` |
 | `graphic.pic2d.simulation` | `PIC2DConfig(...)` (or `annular_hall.build_spt100_pic_config(...)`) | `PIC2DSimulation(cfg, field, cross_sections=..., backend="warp-cuda", device="cuda:0", step_graph=True)` | `.run(steps=int)` → `SimulationState` |
@@ -97,7 +100,7 @@ Use these exact classes and `.run(...)` signatures (all live under `graphic.pic2
 ## 6. Verification Checklist After Any Edit
 
 ```bash
-# 1. Collection sanity (~1.5 s, expects 1,083 tests, 0 errors)
+# 1. Collection sanity (~1.5 s, expects 1,448 tests, 0 errors)
 pytest modern/tests/pic2d --collect-only -q
 
 # 2. Targeted tests for the module you modified

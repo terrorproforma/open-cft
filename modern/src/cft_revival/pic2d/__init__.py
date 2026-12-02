@@ -26,6 +26,12 @@ from .cuda_smem_deposit import (
     CudaSmemDepositor,
     smem_deposit_available,
 )
+from .cuda_tile_engine import (
+    TileSmem2DConfig,
+    TileSmem2DEngine,
+    TileSmem2DWorklist,
+    tile_smem_2d_available,
+)
 from .diagnostics_r6 import (
     SelfMagneticDiagnostic,
     SputterMaterial,
@@ -151,6 +157,9 @@ __all__ = [
     "StabilityReport2D",
     "SubcycledPushResult",
     "TSCNoiseComparisonMetric",
+    "TileSmem2DConfig",
+    "TileSmem2DEngine",
+    "TileSmem2DWorklist",
     "WallErosionDiagnostic",
     "WarpECsimMG",
     "WarpExactECsimSolver2D",
@@ -189,6 +198,7 @@ __all__ = [
     "stability_report",
     "step_mixed_precision_cpu",
     "subcycled_curved_b_push",
+    "tile_smem_2d_available",
     "trace_plume_binned",
     "trace_plume_from_diagnostics",
     "trace_plume_particles",

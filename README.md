@@ -1,6 +1,6 @@
 # Open CFT
 
-> **Standalone GPU PIC Engine Moved to [`GraPHIC`](https://github.com/terrorproforma/GraPHIC):** The standalone CUDA-graph-captured energy-conserving semi-implicit PIC-MCC/DSMC plasma simulation engine (**GraPHIC** — *Graph-Captured Plasma Hybrid-Implicit Code*, `1,361` automated tests, H100/A100/RTX 5090 benchmarks, and the 20-page publication manuscript) now lives in its dedicated repository at **[https://github.com/terrorproforma/GraPHIC](https://github.com/terrorproforma/GraPHIC)**. This `open-cft` repository preserves the 2017 RMIT FYP MATLAB archive, CFT-specific thruster studies, and simulation output datasets.
+> **Standalone GPU PIC Engine Moved to [`GraPHIC`](https://github.com/terrorproforma/GraPHIC):** The standalone CUDA-graph-captured energy-conserving semi-implicit PIC-MCC/DSMC plasma simulation engine (**GraPHIC** — *Graph-Captured Plasma Hybrid-Implicit Code*, `1,448` automated tests, H100/A100/RTX 5090 benchmarks including `5.09×`–`19.9×` vs. PICASO-G on Powis et al. 2025, `TileSmem2DEngine`, and the 26-page publication manuscript) now lives in its dedicated repository at **[https://github.com/terrorproforma/GraPHIC](https://github.com/terrorproforma/GraPHIC)**. This `open-cft` repository preserves the 2017 RMIT FYP MATLAB archive, CFT-specific thruster studies, and simulation output datasets.
 
 Open CFT preserves and cautiously modernizes research code for a small-scale
 cusped-field thruster (CFT/HEMP) design study.

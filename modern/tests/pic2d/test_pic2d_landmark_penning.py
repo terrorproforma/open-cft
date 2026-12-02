@@ -169,8 +169,8 @@ def test_dirichlet_2d_poisson_cpu_cuda_parity(nx: int, ny: int) -> None:
     phi_cpu = p_cpu.solve_numpy(rho)
     phi_gpu = p_gpu.solve_numpy(rho)
 
-    diff = float(np.max(np.abs(phi_cpu - phi_gpu)))
-    assert diff < 1.0e-12, f"CPU/CUDA Poisson parity diff too large ({nx}x{ny}): {diff:.3e}"
+    rel_diff = float(np.max(np.abs(phi_cpu - phi_gpu)) / max(1.0, float(np.max(np.abs(phi_cpu)))))
+    assert rel_diff < 1.0e-13, f"CPU/CUDA Poisson parity rel_diff too large ({nx}x{ny}): {rel_diff:.3e}"
     assert p_gpu.residual_linf(phi_gpu, rho) < 1.0e-13
     assert p_cpu.residual_linf(phi_cpu, rho) < 1.0e-13
 

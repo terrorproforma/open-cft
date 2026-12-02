@@ -44,12 +44,70 @@ GPU_SPECS: dict[str, dict[str, Any]] = {
         "spot_rate_usd_hr": 2.63,
         "regions": ("us-central1", "europe-west4", "asia-southeast1"),
     },
+    "a100x4": {
+        "machineType": "a2-highgpu-4g",
+        "acceleratorType": "NVIDIA_TESLA_A100",
+        "acceleratorCount": 4,
+        "spot_rate_usd_hr": 10.52,
+        "regions": ("us-central1", "europe-west4", "asia-southeast1"),
+    },
+    "a100x8": {
+        "machineType": "a2-highgpu-8g",
+        "acceleratorType": "NVIDIA_TESLA_A100",
+        "acceleratorCount": 8,
+        "spot_rate_usd_hr": 21.04,
+        "regions": ("us-central1", "europe-west4", "asia-southeast1"),
+    },
     "h100": {
         "machineType": "a3-highgpu-1g",
         "acceleratorType": "NVIDIA_H100_80GB",
         "acceleratorCount": 1,
         "spot_rate_usd_hr": 8.18,
         "regions": ("us-central1", "europe-west4"),
+    },
+    "h100x2": {
+        "machineType": "a3-highgpu-2g",
+        "acceleratorType": "NVIDIA_H100_80GB",
+        "acceleratorCount": 2,
+        "spot_rate_usd_hr": 16.36,
+        "regions": ("us-central1", "europe-west4"),
+    },
+    "h100x4": {
+        "machineType": "a3-highgpu-4g",
+        "acceleratorType": "NVIDIA_H100_80GB",
+        "acceleratorCount": 4,
+        "spot_rate_usd_hr": 32.72,
+        "regions": ("us-central1", "europe-west4"),
+    },
+    "h100x8": {
+        "machineType": "a3-highgpu-8g",
+        "acceleratorType": "NVIDIA_H100_80GB",
+        "acceleratorCount": 8,
+        "spot_rate_usd_hr": 65.44,
+        "regions": ("us-central1", "europe-west4"),
+    },
+    "h100mega8": {
+        "machineType": "a3-megagpu-8g",
+        "acceleratorType": "NVIDIA_H100_MEGA_80GB",
+        "acceleratorCount": 8,
+        "spot_rate_usd_hr": 68.00,
+        "regions": ("us-central1", "europe-west4"),
+    },
+    "h200x8": {
+        "machineType": "a3-ultragpu-8g",
+        "acceleratorType": "NVIDIA_H200_141GB",
+        "acceleratorCount": 8,
+        "bootDiskType": "hyperdisk-balanced",
+        "spot_rate_usd_hr": 82.00,
+        "regions": ("us-central1", "europe-west4"),
+    },
+    "b200x8": {
+        "machineType": "a4-highgpu-8g",
+        "acceleratorType": "NVIDIA_B200",
+        "acceleratorCount": 8,
+        "bootDiskType": "hyperdisk-balanced",
+        "spot_rate_usd_hr": 110.00,
+        "regions": ("us-central1",),
     },
 }
 
@@ -650,7 +708,7 @@ def _build_vertex_job_spec(
                 },
                 "replicaCount": 1,
                 "diskSpec": {
-                    "bootDiskType": "pd-ssd",
+                    "bootDiskType": gpu_info.get("bootDiskType", "pd-ssd"),
                     "bootDiskSizeGb": 200,
                 },
                 "containerSpec": {
@@ -827,14 +885,22 @@ def _build_bench_job_cmd(
         'export LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH:-}"; '
         'export PYTHONPATH="/tmp/opencft_work/modern/src:/tmp/opencft_work/modern:${PYTHONPATH:-}"; '
         "mkdir -p /tmp/opencft_work /tmp/bench_out /tmp/warp_cache; "
+        f"mkdir -p {json.dumps(gcs_job_dir)}; "
         f"tar -xzf {json.dumps(gcs_bundle)} -C /tmp/opencft_work; "
         "cd /tmp/opencft_work; "
         "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true; fi; "
+        f"(while true; do sleep 120; "
+        f"  for f in /tmp/bench_out/*; do "
+        f"    case \"$f\" in *.tmp*|*\\*) continue ;; esac; "
+        f"    [ -f \"$f\" ] && cp -f \"$f\" {json.dumps(gcs_job_dir)}/ || true; "
+        f"  done; "
+        f"done) & SYNC_PID=$!; "
         "t0=$(date +%s); "
         "set +e; "
         f"python3 -u {quoted_cmd} 2>&1 | tee /tmp/bench_out/run.log; "
         'rc=${PIPESTATUS[0]}; '
         "set -e; "
+        'kill "$SYNC_PID" 2>/dev/null || true; wait "$SYNC_PID" 2>/dev/null || true; '
         "t1=$(date +%s); wall_s=$((t1 - t0)); "
         f"python3 -c {shlex.quote(summary_py)} \"$rc\" \"$wall_s\"; "
         f"mkdir -p {json.dumps(gcs_job_dir)}; "
@@ -1229,7 +1295,16 @@ def check_status(args: argparse.Namespace) -> None:
                 )
                 total_est_usd += float(job["spot_rate_usd_hr"]) * (float(sm.get("wall_s", 0.0)) / 3600.0)
             except Exception:
-                pass
+                try:
+                    log_raw = _run_gcloud(
+                        ["storage", "cat", f"{job['gcs_dir']}/run.log", f"--project={GCP_PROJECT}"],
+                        timeout_s=60,
+                    )
+                    lines = [ln.strip() for ln in log_raw.splitlines() if ln.strip()]
+                    if lines:
+                        print(f"    live: {lines[-1]}", flush=True)
+                except Exception:
+                    pass
         else:
             # Try reading live status.json from GCS if present
             try:
@@ -1325,7 +1400,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tst.add_argument("--dry-run", action="store_true", help="Build shard specs offline without invoking gcloud")
 
     p_bn = sub.add_parser("run-bench", help="Launch parallel arbitrary GPU benchmark scripts on A100/H100")
-    p_bn.add_argument("--gpu", choices=("a100", "h100"), default="h100")
+    p_bn.add_argument("--gpu", choices=tuple(GPU_SPECS.keys()), default="h100")
     p_bn.add_argument("--region", default="us-central1")
     p_bn.add_argument("--jobs-json", default=None, help="JSON file with list of {id, script, args, gpu?, timeout_s?}")
     p_bn.add_argument("--job", action="append", default=[], help="Repeatable 'id::script [args...]' ({out_dir} expands to /tmp/bench_out)")

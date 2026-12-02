@@ -615,14 +615,12 @@ def _compile_super_with_nvrtc(src_bytes: bytes, arch: int) -> bytes | None:
     if nvrtc is None:
         return None
     last_log = ""
-    targets = (
-        (True, arch),
-        (True, min(arch, 90)),
-        (False, arch),
-        (False, min(arch, 90)),
-        (False, 80),
-    )
-    for is_cubin, target_arch in targets:
+    arch_candidates: list[tuple[bool, int]] = [(True, arch), (False, arch)]
+    if arch > 90:
+        arch_candidates.append((False, 90))
+    if arch != 80:
+        arch_candidates.append((False, 80))
+    for is_cubin, target_arch in arch_candidates:
         prog = ctypes.c_void_p()
         rc = nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog),
@@ -1047,7 +1045,7 @@ class CudaSuperParticleKernels:
             return "fp32_soa_tsc" if is_tsc else "fp32_soa"
 
         if use_smem:
-            grid_x = min(max(self.sm_count, 1), max((int(dim) + block - 1) // block, 1))
+            grid_x = min(max(self.sm_count * 2, 1), max((int(dim) + block - 1) // block, 1))
             fn_smem = self._fn_step_tsc_smem if is_tsc else self._fn_step_smem
             _cu_check(
                 self._drv.cuLaunchKernel(

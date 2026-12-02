@@ -48,6 +48,10 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .cuda_tile_engine import (
+    TileSmem2DEngine,
+    tile_smem_2d_available,
+)
 from .models import (
     ELECTRON_MASS_KG,
     ELEMENTARY_CHARGE_C,
@@ -1116,6 +1120,12 @@ class Dirichlet2DPoisson:
         self.fft_len = 2 * self.ny
         self.log2_fft = self.fft_len.bit_length() - 1 if self.is_pow2 else 0
         self.n_pairs = (self.n_int_x + 1) // 2
+        self._tile_engine: Any = None
+        if self.device.is_cuda and self.is_pow2 and 16 <= self.ny <= 512 and tile_smem_2d_available():
+            try:
+                self._tile_engine = TileSmem2DEngine.get(int(self.device.ordinal))
+            except Exception:
+                self._tile_engine = None
 
         self.inv_dx2 = 1.0 / (self.dx_m * self.dx_m)
         self.inv_dy2 = 1.0 / (self.dy_m * self.dy_m)
@@ -1125,6 +1135,7 @@ class Dirichlet2DPoisson:
         # lambda_k = (4 / dy^2) sin^2(pi * k / (2 * ny)), k = 1 .. ny - 1
         k_modes = np.arange(1, self.ny, dtype=np.float64)
         lam_y_host = (4.0 * self.inv_dy2) * np.sin((0.5 * pi / float(self.ny)) * k_modes) ** 2
+        self.lam_y_dev = wp.array(lam_y_host, dtype=wp.float64, device=self.device)
 
         # Precompute Thomas forward-sweep coefficients in (n_int_x, n_int_y) coalesced layout
         cprime = np.zeros((self.n_int_x, self.n_int_y), dtype=np.float64)
@@ -1180,6 +1191,19 @@ class Dirichlet2DPoisson:
     def launch_solve_from_rhs(self, rhs_int_dev: Any, phi_full_dev: Any) -> None:
         """Solve 2D Dirichlet-Dirichlet Poisson on GPU directly from interior ``rhs_int_dev``."""
         assert wp is not None
+        if self._tile_engine is not None:
+            self._tile_engine.solve_dirichlet_2d_poisson(
+                rhs_int_dev,
+                self.hat_buf,
+                self.tri_cprime_dev,
+                self.tri_inv_denom_dev,
+                phi_full_dev,
+                nx=self.nx,
+                ny=self.ny,
+                off_diag=self.off_diag,
+                lam_y=self.lam_y_dev,
+            )
+            return
         dev = self.device
         if self.is_pow2:
             n_fft_tot = self.n_pairs * self.fft_len
@@ -1655,7 +1679,36 @@ class LandmarkPenning2DSolver:
         self._graph_e_dim: int = 0
         self._graph_i_dim: int = 0
 
+        # General-purpose 32x32 Tile-SMEM + SMEM FP64 E-field + concurrent stream engine
+        self._tile_engine: Any = None
+        self._wl_e: Any = None
+        self._wl_i: Any = None
+        self._s_main: Any = None
+        self._s_ion: Any = None
+        self._s_aux: Any = None
+        self._ev_efield: Any = None
+        self._ev_ion: Any = None
+        self._ev_aux: Any = None
+        if self.is_cuda and tile_smem_2d_available():
+            try:
+                self._tile_engine = TileSmem2DEngine.get(int(self.device.ordinal))
+                tcfg = TileSmem2DEngine.recommend_config(n0)
+                self._wl_e = self._tile_engine.create_worklist(self.nx, self.ny, config=tcfg)
+                self._wl_i = self._tile_engine.create_worklist(self.nx, self.ny, config=tcfg)
+                self._s_main = wp.get_stream(self.device)
+                self._s_ion = wp.Stream(self.device)
+                self._s_aux = wp.Stream(self.device)
+                self._ev_efield = wp.Event(self.device)
+                self._ev_ion = wp.Event(self.device)
+                self._ev_aux = wp.Event(self.device)
+            except Exception:
+                self._tile_engine = None
+
+        self._use_tile_smem_push = bool(self._tile_engine is not None and n0 >= 1_500_000)
         self._initialize_plasma()
+        if self._use_tile_smem_push:
+            self._tile_sort_species("electron")
+            self._tile_sort_species("ion")
 
     def _alloc_particles(self, e_cap: int, i_cap: int) -> None:
         assert wp is not None
@@ -1851,62 +1904,120 @@ class LandmarkPenning2DSolver:
         # 2. Zero charge accumulators for fused next-step deposit
         wp.launch(_zero_fp_grids_penning_kernel, dim=self.n_nodes, inputs=[self.ne_fp, self.ni_fp], device=dev)
 
-        # 3. Fused electron Boris push + optional e-n collision + 4-wall absorb + int64 deposit
-        wp.launch(
-            _push_deposit_electrons_penning_kernel,
-            dim=e_dim,
-            inputs=[
-                self.ex_x,
-                self.ex_y,
-                self.ex_vx,
-                self.ex_vy,
-                self.ex_vz,
-                self.state_i32,
-                self.e_x,
-                self.e_y,
-                self.ne_fp,
-                self.counters_i32,
-                cfg.l_m,
-                self.inv_dx,
-                self.inv_dy,
-                self.nx,
-                self.ny,
-                cfg.dt_s,
-                self.h_e,
-                self.tz_e,
-                self.sz_e,
-                self.p_coll_en,
-                cfg.seed,
-            ],
-            device=dev,
-        )
+        # 3 & 4. Fused electron + ion push & exact int64 CIC deposit
+        if self._tile_engine is not None:
+            self._s_main.record_event(self._ev_efield)
+            self._s_ion.wait_event(self._ev_efield)
+            if self._use_tile_smem_push:
+                self._s_aux.wait_event(self._ev_efield)
+                self._tile_engine.push_deposit_cartesian_f64(
+                    self._wl_e,
+                    self.ex_x, self.ex_y, self.ex_vx, self.ex_vy, self.ex_vz,
+                    self.e_x, self.e_y, self.ne_fp,
+                    self.counters_i32, self.state_i32, 1,
+                    lx=cfg.l_m, ly=cfg.l_m, inv_dx=self.inv_dx, inv_dy=self.inv_dy,
+                    y_periodic=False, bfield_mode=1, dt=cfg.dt_s, h_qm=self.h_e,
+                    bz_const=cfg.b_z_t, p_coll_en=self.p_coll_en, rng_seed=cfg.seed,
+                    ctr_xmin_slot=0, ctr_xmax_slot=0, ctr_coll_slot=2,
+                    stream=self._s_main, tail_stream=self._s_aux,
+                )
+                self._tile_engine.push_deposit_cartesian_f64(
+                    self._wl_i,
+                    self.ix_x, self.ix_y, self.ix_vx, self.ix_vy, None,
+                    self.e_x, self.e_y, self.ni_fp,
+                    self.counters_i32, self.state_i32, 2,
+                    lx=cfg.l_m, ly=cfg.l_m, inv_dx=self.inv_dx, inv_dy=self.inv_dy,
+                    y_periodic=False, bfield_mode=1 if abs(self.tz_i) > 0.0 else 0,
+                    dt=cfg.dt_s, h_qm=self.h_i, bz_const=cfg.b_z_t,
+                    ctr_xmin_slot=1, ctr_xmax_slot=1, ctr_coll_slot=2,
+                    stream=self._s_ion, tail_stream=self._s_aux,
+                )
+                self._s_ion.record_event(self._ev_ion)
+                self._s_aux.record_event(self._ev_aux)
+                self._s_main.wait_event(self._ev_ion)
+                self._s_main.wait_event(self._ev_aux)
+            else:
+                self._tile_engine.push_deposit_warp_agg_cartesian_f64(
+                    self.ex_x, self.ex_y, self.ex_vx, self.ex_vy, self.ex_vz,
+                    self.e_x, self.e_y, self.ne_fp,
+                    self.counters_i32, self.state_i32, 1,
+                    nx=self.nx, ny=self.ny, lx=cfg.l_m, ly=cfg.l_m,
+                    inv_dx=self.inv_dx, inv_dy=self.inv_dy,
+                    y_periodic=False, bfield_mode=1, dt=cfg.dt_s, h_qm=self.h_e,
+                    bz_const=cfg.b_z_t, p_coll_en=self.p_coll_en, rng_seed=cfg.seed,
+                    ctr_xmin_slot=0, ctr_xmax_slot=0, ctr_coll_slot=2,
+                    stream=self._s_main,
+                )
+                self._tile_engine.push_deposit_warp_agg_cartesian_f64(
+                    self.ix_x, self.ix_y, self.ix_vx, self.ix_vy, None,
+                    self.e_x, self.e_y, self.ni_fp,
+                    self.counters_i32, self.state_i32, 2,
+                    nx=self.nx, ny=self.ny, lx=cfg.l_m, ly=cfg.l_m,
+                    inv_dx=self.inv_dx, inv_dy=self.inv_dy,
+                    y_periodic=False, bfield_mode=1 if abs(self.tz_i) > 0.0 else 0,
+                    dt=cfg.dt_s, h_qm=self.h_i, bz_const=cfg.b_z_t,
+                    ctr_xmin_slot=1, ctr_xmax_slot=1, ctr_coll_slot=2,
+                    stream=self._s_ion,
+                )
+                self._s_ion.record_event(self._ev_ion)
+                self._s_main.wait_event(self._ev_ion)
+        else:
+            # 3. Fused electron Boris push + optional e-n collision + 4-wall absorb + int64 deposit
+            wp.launch(
+                _push_deposit_electrons_penning_kernel,
+                dim=e_dim,
+                inputs=[
+                    self.ex_x,
+                    self.ex_y,
+                    self.ex_vx,
+                    self.ex_vy,
+                    self.ex_vz,
+                    self.state_i32,
+                    self.e_x,
+                    self.e_y,
+                    self.ne_fp,
+                    self.counters_i32,
+                    cfg.l_m,
+                    self.inv_dx,
+                    self.inv_dy,
+                    self.nx,
+                    self.ny,
+                    cfg.dt_s,
+                    self.h_e,
+                    self.tz_e,
+                    self.sz_e,
+                    self.p_coll_en,
+                    cfg.seed,
+                ],
+                device=dev,
+            )
 
-        # 4. Fused Xe+ ion Boris push + 4-wall absorb + int64 deposit
-        wp.launch(
-            _push_deposit_ions_penning_kernel,
-            dim=i_dim,
-            inputs=[
-                self.ix_x,
-                self.ix_y,
-                self.ix_vx,
-                self.ix_vy,
-                self.state_i32,
-                self.e_x,
-                self.e_y,
-                self.ni_fp,
-                self.counters_i32,
-                cfg.l_m,
-                self.inv_dx,
-                self.inv_dy,
-                self.nx,
-                self.ny,
-                cfg.dt_s,
-                self.h_i,
-                self.tz_i,
-                self.sz_i,
-            ],
-            device=dev,
-        )
+            # 4. Fused Xe+ ion Boris push + 4-wall absorb + int64 deposit
+            wp.launch(
+                _push_deposit_ions_penning_kernel,
+                dim=i_dim,
+                inputs=[
+                    self.ix_x,
+                    self.ix_y,
+                    self.ix_vx,
+                    self.ix_vy,
+                    self.state_i32,
+                    self.e_x,
+                    self.e_y,
+                    self.ni_fp,
+                    self.counters_i32,
+                    cfg.l_m,
+                    self.inv_dx,
+                    self.inv_dy,
+                    self.nx,
+                    self.ny,
+                    cfg.dt_s,
+                    self.h_i,
+                    self.tz_i,
+                    self.sz_i,
+                ],
+                device=dev,
+            )
 
         # 5. Central Gaussian beam ionization & primary beam electron counts on GPU
         wp.launch(
@@ -1976,7 +2087,43 @@ class LandmarkPenning2DSolver:
         self._sc_vz = wp.zeros(cap, dtype=wp.float64, device=dev)
         self._scratch_cap = cap
 
+    def _tile_sort_species(self, species: Literal["electron", "ion"]) -> int:
+        """100% GPU fused spatial tile-sort + dead compaction + worklist build."""
+        assert wp is not None and self._tile_engine is not None
+        if species == "electron":
+            n_tail = self._ne_tail_host
+            wl = self._wl_e
+            tail_slot = 1
+            px, py, vx, vy, vz = self.ex_x, self.ex_y, self.ex_vx, self.ex_vy, self.ex_vz
+        else:
+            n_tail = self._ni_tail_host
+            wl = self._wl_i
+            tail_slot = 2
+            px, py, vx, vy, vz = self.ix_x, self.ix_y, self.ix_vx, self.ix_vy, self.ix_vz
+
+        if n_tail <= 0:
+            wl.meta_i32.zero_()
+            return 0
+        self._ensure_compact_scratch(n_tail)
+        self._tile_engine.sort_species_f64(
+            wl,
+            px, py, vx, vy, vz, None,
+            self._sc_x, self._sc_y, self._sc_vx, self._sc_vy, self._sc_vz, None,
+            self.state_i32, tail_slot,
+            inv_dx=self.inv_dx, inv_dy=self.inv_dy, update_tail=True,
+        )
+        n_alive = int(wl.meta_i32.numpy()[1])
+        if n_alive > 0:
+            wp.copy(px, self._sc_x, count=n_alive)
+            wp.copy(py, self._sc_y, count=n_alive)
+            wp.copy(vx, self._sc_vx, count=n_alive)
+            wp.copy(vy, self._sc_vy, count=n_alive)
+            wp.copy(vz, self._sc_vz, count=n_alive)
+        return n_alive
+
     def _compact_species(self, species: Literal["electron", "ion"]) -> int:
+        if self._tile_engine is not None:
+            return self._tile_sort_species(species)
         assert wp is not None and wp_utils is not None
         dev = self.device
         if species == "electron":
@@ -2092,6 +2239,8 @@ class LandmarkPenning2DSolver:
             or (self._ni_tail_host > int(0.82 * self.i_cap))
         )
         did = False
+        sorted_e = False
+        sorted_i = False
         if need_e and e_dead > 0:
             n_alive_e = self._compact_species("electron")
             self._ne_tail_host = n_alive_e
@@ -2099,6 +2248,7 @@ class LandmarkPenning2DSolver:
             st[1] = np.int32(n_alive_e)
             st[3] = np.int32(n_alive_e)
             did = True
+            sorted_e = True
         if need_i and i_dead > 0:
             n_alive_i = self._compact_species("ion")
             self._ni_tail_host = n_alive_i
@@ -2106,7 +2256,22 @@ class LandmarkPenning2DSolver:
             st[2] = np.int32(n_alive_i)
             st[4] = np.int32(n_alive_i)
             did = True
-        if did:
+            sorted_i = True
+        if self._use_tile_smem_push:
+            if not sorted_e:
+                n_alive_e = self._tile_sort_species("electron")
+                self._ne_tail_host = self._ne_alive_host = n_alive_e
+                st[1] = np.int32(n_alive_e)
+                st[3] = np.int32(n_alive_e)
+            if not sorted_i:
+                n_alive_i = self._tile_sort_species("ion")
+                self._ni_tail_host = self._ni_alive_host = n_alive_i
+                st[2] = np.int32(n_alive_i)
+                st[4] = np.int32(n_alive_i)
+            wp.copy(self.state_i32, wp.array(st, dtype=wp.int32, device=self.device))
+            if did:
+                self._compactions += 1
+        elif did:
             wp.copy(self.state_i32, wp.array(st, dtype=wp.int32, device=self.device))
             self._compactions += 1
 

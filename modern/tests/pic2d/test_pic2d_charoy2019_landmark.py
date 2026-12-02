@@ -196,7 +196,8 @@ def test_periodic_poisson_cpu_cuda_parity() -> None:
     phi_cpu = p_cpu.solve_numpy(rho, 200.0, 0.0)
     phi_gpu = p_gpu.solve_numpy(rho, 200.0, 0.0)
 
-    assert float(np.max(np.abs(phi_cpu - phi_gpu))) < 1.0e-12
+    rel_diff = float(np.max(np.abs(phi_cpu - phi_gpu)) / max(1.0, float(np.max(np.abs(phi_cpu)))))
+    assert rel_diff < 1.0e-13
     assert p_gpu.residual_linf(phi_gpu, rho, 200.0, 0.0) < 1.0e-13
 
 

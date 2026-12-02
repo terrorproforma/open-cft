@@ -79,10 +79,15 @@ def _compile_with_nvrtc(src_bytes: bytes, arch: int) -> bytes | None:
     nvrtc = _load_nvrtc()
     if nvrtc is None:
         return None
-    # Try native CUBIN first (zero driver PTX-version mismatch across CUDA 12/13 toolkits!),
-    # then fall back to virtual PTX architecture if needed.
+    # Try native CUBIN for exact GPU arch first (zero driver PTX-version mismatch),
+    # then fall back to forward-compatible PTX (never load a mismatched-arch CUBIN!).
     last_log = ""
-    for is_cubin, target_arch in ((True, arch), (True, min(arch, 90)), (False, arch), (False, min(arch, 90)), (False, 80)):
+    arch_candidates: list[tuple[bool, int]] = [(True, arch), (False, arch)]
+    if arch > 90:
+        arch_candidates.append((False, 90))
+    if arch != 80:
+        arch_candidates.append((False, 80))
+    for is_cubin, target_arch in arch_candidates:
         prog = ctypes.c_void_p()
         rc = nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog),
@@ -292,6 +297,23 @@ class CudaSmemDepositor:
         smem_bytes = node_count * 8
         use_smem = prefer_smem_tile and (smem_bytes <= self.max_optin_smem_bytes) and (dim >= 65536)
 
+        # Arbitrary-grid 32x32 Tile-SMEM fallback for large grids that exceed single-block SMEM
+        if prefer_smem_tile and (not use_smem) and (smem_bytes > self.max_optin_smem_bytes) and (dim >= 131072):
+            try:
+                from .cuda_tile_engine import TileSmem2DEngine, tile_smem_2d_available
+                if tile_smem_2d_available():
+                    eng = TileSmem2DEngine.get(int(self.device.ordinal))
+                    eng.deposit_cic_unsorted_int64(
+                        r, z, alive, slots, slot, accumulator,
+                        nx=nr, ny=nz, dim=dim,
+                        x_min=0.0, y_min=float(z_min),
+                        inv_dx=1.0 / float(dr), inv_dy=1.0 / float(dz),
+                        y_periodic=False, scale=float(scale),
+                    )
+                    return "tile_smem_2d"
+            except Exception:
+                pass
+
         c_r = ctypes.c_void_p(int(r.ptr))
         c_z = ctypes.c_void_p(int(z.ptr))
         c_alive = ctypes.c_void_p(int(alive.ptr))
@@ -305,7 +327,7 @@ class CudaSmemDepositor:
         c_scale = ctypes.c_double(float(scale))
         c_acc = ctypes.c_void_p(int(accumulator.ptr))
 
-        block = 256
+        block = 512 if dim >= 262144 else 256
         stream = self._stream_handle()
 
         if use_smem:
@@ -325,8 +347,8 @@ class CudaSmemDepositor:
                 ctypes.addressof(c_nodes),
                 ctypes.addressof(c_acc),
             )
-            # Launch 1-2 persistent grid-stride blocks per SM so smem flush cost stays tiny
-            grid_x = min(max(self.sm_count, 1), max((dim + block - 1) // block, 1))
+            # Launch 2 persistent grid-stride blocks per SM (512 thr/blk) for high occupancy & tiny flush cost
+            grid_x = min(max(self.sm_count * 2, 1), max((dim + block - 1) // block, 1))
             with wp.ScopedDevice(self.device):
                 _cu_check(
                     self._drv.cuLaunchKernel(
@@ -422,7 +444,7 @@ class CudaSmemDepositor:
             ctypes.addressof(c_fmap),
             ctypes.addressof(c_acc),
         )
-        block = 256
+        block = 512 if dim >= 262144 else 256
         grid_x = max((dim + block - 1) // block, 1)
         stream = self._stream_handle()
         with wp.ScopedDevice(self.device):

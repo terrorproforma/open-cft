@@ -60,6 +60,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .cuda_tile_engine import TileSmem2DEngine, tile_smem_2d_available
 from .models import (
     ELECTRON_MASS_KG,
     ELEMENTARY_CHARGE_C,
@@ -1730,6 +1731,12 @@ class AxisymmetricPoissonRZ:
         self.eps_z_bar = wp.ones(self.nz, dtype=wp.float64, device=dev)
         self.col_sums = wp.zeros(self.nz, dtype=wp.float64, device=dev)
         self.scalars = wp.zeros(4, dtype=wp.float64, device=dev)
+        self._tile_engine: Any = None
+        if getattr(self.device, "is_cuda", False) and 2 <= self.nz <= 512 and tile_smem_2d_available():
+            try:
+                self._tile_engine = TileSmem2DEngine.get(int(self.device.ordinal))
+            except Exception:
+                self._tile_engine = None
 
     def _launch_preconditioner(self, in_vec: Any, out_vec: Any) -> None:
         assert wp is not None
@@ -1740,21 +1747,33 @@ class AxisymmetricPoissonRZ:
             inputs=[self.fwd_mat_dev, in_vec, self.mode_buf, self.nr, self.nz],
             device=dev,
         )
-        wp.launch(
-            _thomas_var_z_kernel,
-            dim=self.nr,
-            inputs=[
+        if self._tile_engine is not None:
+            self._tile_engine.pcr_var_z_f64(
                 self.mode_buf,
                 self.lam_r_dev,
                 self.h_z_dev,
                 self.eps_r_bar,
                 self.eps_z_bar,
-                self.work_cprime,
-                self.inv_dz,
-                self.nz,
-            ],
-            device=dev,
-        )
+                inv_dz=self.inv_dz,
+                nr=self.nr,
+                nz=self.nz,
+            )
+        else:
+            wp.launch(
+                _thomas_var_z_kernel,
+                dim=self.nr,
+                inputs=[
+                    self.mode_buf,
+                    self.lam_r_dev,
+                    self.h_z_dev,
+                    self.eps_r_bar,
+                    self.eps_z_bar,
+                    self.work_cprime,
+                    self.inv_dz,
+                    self.nz,
+                ],
+                device=dev,
+            )
         wp.launch(
             _radial_transform_kernel,
             dim=self.n_unk,
@@ -1829,83 +1848,116 @@ class AxisymmetricPoissonRZ:
             device=dev,
         )
         self._launch_preconditioner(self.r_vec, self.z_vec)
-        wp.launch(
-            _pcg_copy_p_and_col_dot_kernel,
-            dim=self.nz,
-            inputs=[self.r_vec, self.z_vec, self.p_vec, self.col_sums, self.nr, self.nz],
-            device=dev,
-        )
-        wp.launch(
-            _pcg_finalize_init_rz_kernel,
-            dim=1,
-            inputs=[self.col_sums, self.scalars, self.nz],
-            device=dev,
-        )
+        if self._tile_engine is not None:
+            wp.copy(self.p_vec, self.z_vec)
+            self._tile_engine.dot_f64(self.r_vec, self.z_vec, self.scalars, 0, self.n_unk)
+            for it in range(n_iters):
+                in_slot = it & 1
+                out_slot = 1 - in_slot
+                wp.launch(
+                    _apply_axisym_fvm_kernel,
+                    dim=self.n_unk,
+                    inputs=[
+                        self.p_vec,
+                        eps_r_node,
+                        eps_z_node,
+                        self.a_area_dev,
+                        self.g_r_dev,
+                        self.h_z_dev,
+                        self.inv_dz,
+                        self.nr,
+                        self.nz,
+                        self.ap_vec,
+                    ],
+                    device=dev,
+                )
+                self._tile_engine.dot_f64(self.p_vec, self.ap_vec, self.scalars, 2, self.n_unk)
+                self._tile_engine.pcg_update_xr_f64(
+                    self.x_unk, self.r_vec, self.p_vec, self.ap_vec, self.scalars, in_slot, 2, self.n_unk
+                )
+                self._launch_preconditioner(self.r_vec, self.z_vec)
+                self._tile_engine.dot_f64(self.r_vec, self.z_vec, self.scalars, out_slot, self.n_unk)
+                self._tile_engine.pcg_update_p_f64(
+                    self.z_vec, self.p_vec, self.scalars, in_slot, out_slot, self.n_unk
+                )
+        else:
+            wp.launch(
+                _pcg_copy_p_and_col_dot_kernel,
+                dim=self.nz,
+                inputs=[self.r_vec, self.z_vec, self.p_vec, self.col_sums, self.nr, self.nz],
+                device=dev,
+            )
+            wp.launch(
+                _pcg_finalize_init_rz_kernel,
+                dim=1,
+                inputs=[self.col_sums, self.scalars, self.nz],
+                device=dev,
+            )
 
-        for it in range(n_iters):
-            in_slot = it & 1
-            out_slot = 1 - in_slot
-            wp.launch(
-                _apply_axisym_fvm_kernel,
-                dim=self.n_unk,
-                inputs=[
-                    self.p_vec,
-                    eps_r_node,
-                    eps_z_node,
-                    self.a_area_dev,
-                    self.g_r_dev,
-                    self.h_z_dev,
-                    self.inv_dz,
-                    self.nr,
-                    self.nz,
-                    self.ap_vec,
-                ],
-                device=dev,
-            )
-            wp.launch(
-                _pcg_dot_col_kernel,
-                dim=self.nz,
-                inputs=[self.p_vec, self.ap_vec, self.col_sums, self.nr, self.nz],
-                device=dev,
-            )
-            wp.launch(
-                _pcg_update_xr_from_cols_kernel,
-                dim=self.n_unk,
-                inputs=[
-                    self.x_unk,
-                    self.r_vec,
-                    self.p_vec,
-                    self.ap_vec,
-                    self.col_sums,
-                    self.scalars,
-                    in_slot,
-                    self.nz,
-                    self.n_unk,
-                ],
-                device=dev,
-            )
-            self._launch_preconditioner(self.r_vec, self.z_vec)
-            wp.launch(
-                _pcg_dot_col_kernel,
-                dim=self.nz,
-                inputs=[self.r_vec, self.z_vec, self.col_sums, self.nr, self.nz],
-                device=dev,
-            )
-            wp.launch(
-                _pcg_update_p_from_cols_kernel,
-                dim=self.n_unk,
-                inputs=[
-                    self.z_vec,
-                    self.p_vec,
-                    self.col_sums,
-                    self.scalars,
-                    in_slot,
-                    out_slot,
-                    self.nz,
-                    self.n_unk,
-                ],
-                device=dev,
-            )
+            for it in range(n_iters):
+                in_slot = it & 1
+                out_slot = 1 - in_slot
+                wp.launch(
+                    _apply_axisym_fvm_kernel,
+                    dim=self.n_unk,
+                    inputs=[
+                        self.p_vec,
+                        eps_r_node,
+                        eps_z_node,
+                        self.a_area_dev,
+                        self.g_r_dev,
+                        self.h_z_dev,
+                        self.inv_dz,
+                        self.nr,
+                        self.nz,
+                        self.ap_vec,
+                    ],
+                    device=dev,
+                )
+                wp.launch(
+                    _pcg_dot_col_kernel,
+                    dim=self.nz,
+                    inputs=[self.p_vec, self.ap_vec, self.col_sums, self.nr, self.nz],
+                    device=dev,
+                )
+                wp.launch(
+                    _pcg_update_xr_from_cols_kernel,
+                    dim=self.n_unk,
+                    inputs=[
+                        self.x_unk,
+                        self.r_vec,
+                        self.p_vec,
+                        self.ap_vec,
+                        self.col_sums,
+                        self.scalars,
+                        in_slot,
+                        self.nz,
+                        self.n_unk,
+                    ],
+                    device=dev,
+                )
+                self._launch_preconditioner(self.r_vec, self.z_vec)
+                wp.launch(
+                    _pcg_dot_col_kernel,
+                    dim=self.nz,
+                    inputs=[self.r_vec, self.z_vec, self.col_sums, self.nr, self.nz],
+                    device=dev,
+                )
+                wp.launch(
+                    _pcg_update_p_from_cols_kernel,
+                    dim=self.n_unk,
+                    inputs=[
+                        self.z_vec,
+                        self.p_vec,
+                        self.col_sums,
+                        self.scalars,
+                        in_slot,
+                        out_slot,
+                        self.nz,
+                        self.n_unk,
+                    ],
+                    device=dev,
+                )
 
         wp.launch(
             _scatter_phi_full_kernel,
