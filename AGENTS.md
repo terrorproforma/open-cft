@@ -16,7 +16,7 @@ This repository contains **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Cod
 - `modern/scripts/bench_paper_*.py` — 13 turnkey CLI benchmark runners (all support `--quick`, `--device cuda|cpu`, `--output-json`)
 - `modern/examples/README.md` — Quickstart `--quick` command table across thruster families
 - `modern/tests/pic2d/` — `1,448` automated CPU + CUDA verification tests
-- `modern/paper/` — 26-page LaTeX/PDF publication manuscript (`GraPHIC_GPU_Kinetic_Plasma_Simulation.{pdf,tex,md}`, `references.bib`, `figures/`)
+- `modern/paper/` — 28-page LaTeX/PDF publication manuscript (`GraPHIC_GPU_Kinetic_Plasma_Simulation.{pdf,tex,md}`, `references.bib`, `figures/`)
 - `modern/visualization/graphic_3d_showcase.html` — Offline interactive WebGL2 3D viewer
 
 ---
