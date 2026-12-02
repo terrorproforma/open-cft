@@ -22,12 +22,12 @@ This guide is written for **both humans and AI agents** so you can install, veri
 
 ## 2. Quick Install & Verification
 
-### Option 1: One-Line `pip install` (Recommended — No Clone Needed)
+### Option 1: One-Line `pip install` from PyPI (Recommended — No Clone Needed)
 
-GraPHIC packages as a lightweight (~1.2 MB) universal pure-Python wheel bundling all SHA-256-pinned cross sections and optional CUDA `.cu` sources:
+GraPHIC is published on PyPI as a lightweight (~1.2 MB) universal pure-Python wheel bundling all SHA-256-pinned cross sections and optional CUDA `.cu` sources:
 
 ```bash
-pip install git+https://github.com/terrorproforma/GraPHIC.git
+pip install graphic-pic
 
 # Verify GPU visibility, bundled cross sections, and CLI presets
 graphic info

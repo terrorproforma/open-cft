@@ -24,8 +24,8 @@ This repository contains **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Cod
 ## 2. Environment & Setup Commands
 
 ```bash
-# One-line wheel install (no clone needed, ~1.2 MB universal pure-Python wheel)
-pip install git+https://github.com/terrorproforma/GraPHIC.git
+# One-line PyPI install (no clone needed, ~1.2 MB universal pure-Python wheel)
+pip install graphic-pic
 
 # Editable install from repo root (pure Python, no CMake required)
 pip install -e ".[viz,test]"
