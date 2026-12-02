@@ -20,31 +20,46 @@ This guide is written for **both humans and AI agents** so you can install, veri
 
 ---
 
-## 2. Quick Install & Verification (3 Commands)
+## 2. Quick Install & Verification
 
-### Linux / macOS (`bash`)
+### Option 1: One-Line `pip install` (Recommended — No Clone Needed)
 
+GraPHIC packages as a lightweight (~1.2 MB) universal pure-Python wheel bundling all SHA-256-pinned cross sections and optional CUDA `.cu` sources:
+
+```bash
+pip install git+https://github.com/terrorproforma/GraPHIC.git
+
+# Verify GPU visibility, bundled cross sections, and CLI presets
+graphic info
+
+# Run a 1-second GPU simulation right away
+graphic run git-optics --quick --device cuda
+```
+
+### Option 2: Editable Clone (For Running Full Paper Scripts, Tests & 3D Showcase)
+
+**Linux / macOS (`bash`):**
 ```bash
 git clone https://github.com/terrorproforma/GraPHIC.git
 cd GraPHIC
-pip install -e "./modern[gpu,viz,test]"
+pip install -e ".[viz,test]"
 ```
 
-### Windows (`PowerShell`)
-
+**Windows (`PowerShell`):**
 ```powershell
 git clone https://github.com/terrorproforma/GraPHIC.git
 cd GraPHIC
-pip install -e ".\modern[gpu,viz,test]"
+pip install -e ".[viz,test]"
 ```
 
 ### Verify Your Installation & GPU
 
 ```bash
-# 1. Confirm package import and CUDA device visibility
-python -c "import warp as wp, graphic; wp.init(); print('GraPHIC:', graphic.__version__, '| Devices:', [str(d) for d in wp.get_devices()])"
+# 1. Confirm CLI, package import, CUDA device visibility, and Xenon SHA-256 integrity
+graphic info
+graphic list
 
-# 2. Run a 25-second GPU + CPU verification smoke test
+# 2. Run a 25-second GPU + CPU verification smoke test (from a repo clone)
 pytest modern/tests/pic2d/test_pic2d_git_optics.py modern/tests/pic2d/test_pic2d_electrospray_p3m.py -q
 ```
 

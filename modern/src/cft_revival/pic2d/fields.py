@@ -23,7 +23,17 @@ from ..orbit_mc.fields import PsiBicubicField
 from .models import ChannelGeometry, Grid2D, PIC2DValidationError
 from .p2_field import BoundP2Evaluator, file_sha256
 
-SPEC_DIR = Path(__file__).resolve().parents[3] / "spec" / "pic2d"
+def _resolve_spec_dir() -> Path:
+    repo_spec = Path(__file__).resolve().parents[3] / "spec" / "pic2d"
+    if repo_spec.is_dir():
+        return repo_spec
+    bundled_spec = Path(__file__).resolve().parent / "spec_data"
+    if bundled_spec.is_dir():
+        return bundled_spec
+    return repo_spec
+
+
+SPEC_DIR = _resolve_spec_dir()
 DEFAULT_AUTHORITY_PATH = SPEC_DIR / "p2-field-authority-v1.json"
 DEFAULT_PLUME_EXTENSION_PATH = SPEC_DIR / "p2-field-plume-extension-v1.json"
 # v2.1: the same design's domain-padding-1.5 P2 solution (FEM box z <= 60.75 mm) for axially extended plume boxes

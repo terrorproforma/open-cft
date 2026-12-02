@@ -24,8 +24,11 @@ This repository contains **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Cod
 ## 2. Environment & Setup Commands
 
 ```bash
-# Editable install (pure Python, no CMake required)
-pip install -e "./modern[gpu,viz,test]"
+# One-line wheel install (no clone needed, ~1.2 MB universal pure-Python wheel)
+pip install git+https://github.com/terrorproforma/GraPHIC.git
+
+# Editable install from repo root (pure Python, no CMake required)
+pip install -e ".[viz,test]"
 
 # Running without install:
 # Linux/macOS:
@@ -33,8 +36,10 @@ export PYTHONPATH=modern/src:modern
 # Windows PowerShell:
 $env:PYTHONPATH = "modern\src;modern"
 
-# Verify GPU + import
-python -c "import warp as wp, graphic; wp.init(); print(graphic.__version__, wp.get_devices())"
+# Verify GPU, bundled cross-sections, and CLI presets
+graphic info --json
+graphic list
+graphic run git-optics --quick --device cuda
 ```
 
 ---

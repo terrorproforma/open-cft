@@ -41,7 +41,17 @@ from .models import (
     Species2D,
 )
 
-SPEC_DIR = Path(__file__).resolve().parents[3] / "spec" / "pic2d"
+def _resolve_spec_dir() -> Path:
+    repo_spec = Path(__file__).resolve().parents[3] / "spec" / "pic2d"
+    if repo_spec.is_dir():
+        return repo_spec
+    bundled_spec = Path(__file__).resolve().parent / "spec_data"
+    if bundled_spec.is_dir():
+        return bundled_spec
+    return repo_spec
+
+
+SPEC_DIR = _resolve_spec_dir()
 DEFAULT_CROSS_SECTION_PATH = SPEC_DIR / "xenon-cross-sections-v1.json"
 PROCESS_ORDER = ("elastic", "excitation", "ionization")
 CROSS_SECTION_SCHEMAS = ("cft.pic2d.xenon-cross-sections.v1", "cft.pic2d.xenon-cross-sections.v2")
