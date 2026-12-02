@@ -1,4 +1,4 @@
-# GraPHIC: A Sub-Nanosecond-per-Particle, CUDA-Graph-Captured Kinetic Plasma Architecture Across the Electric-Propulsion Spectrum
+# GraPHIC: Sub-Nanosecond GPU-Native Kinetic Plasma Simulation for Electric Propulsion
 
 **Author:** Angus Muffatti · **Target Venue:** *Journal of Computational Physics (JCP)* / *Computer Physics Communications (CPC)*  
 **LaTeX Source:** [`open_cft_pic_paper.tex`](./open_cft_pic_paper.tex) · **BibTeX:** [`references.bib`](./references.bib) (41 verified citations) · **Figures:** [`figures/`](./figures/)
