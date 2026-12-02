@@ -1,7 +1,7 @@
 # GraPHIC: Sub-Nanosecond GPU-Native Kinetic Plasma Simulation for Electric Propulsion
 
 **Author:** Angus Muffatti · **Target Venue:** *Journal of Computational Physics (JCP)* / *Computer Physics Communications (CPC)*  
-**LaTeX Source:** [`open_cft_pic_paper.tex`](./open_cft_pic_paper.tex) · **BibTeX:** [`references.bib`](./references.bib) (41 verified citations) · **Figures:** [`figures/`](./figures/)
+**LaTeX Source:** [`GraPHIC_GPU_Kinetic_Plasma_Simulation.tex`](./GraPHIC_GPU_Kinetic_Plasma_Simulation.tex) · **BibTeX:** [`references.bib`](./references.bib) (43 verified citations) · **Figures:** [`figures/`](./figures/)
 
 ---
 
@@ -27,7 +27,7 @@ Kinetic PIC-MCC simulation is the primary high-fidelity modeling tool for partia
 
 Explicit electrostatic PIC codes require $\Delta x \lesssim \lambda_D$ and $\omega_{pe}\Delta t \lesssim 0.2$, causing canonical 2D thruster benchmarks (Charoy et al. 2019) to consume 2.5–21 days on CPU clusters (40k–60k core-hours) and even recent single-GPU explicit WarpX electrostatic ports to take 1.8 days (43.2 h) on 1× H100 without self-consistent MCC, Coulomb, DSMC, or dielectric SEE (Marks & Gorodetsky 2025). In cusped-field thruster research specifically, these explicit runtime barriers have historically forced kinetic studies to rely on artificial vacuum-permittivity or heavy-particle mass scaling (Zhao, Liu, Yu, Hu & Wu 2014), self-similarity downscaling (Lewerentz, Kahnfeld, Schulz, Heidemann & Schneider 2022), or analytical and magnetostatic surrogate models tuned to a small number of multi-day PIC design points for multi-objective design optimization (Fahey, Muffatti & Ogawa 2017; Muffatti, Fahey & Ogawa 2017; Yeo, Ogawa, Matthias, Kahnfeld & Schneider 2020; Yeo, Ogawa, Kahnfeld & Schneider 2022).
 
-While Lapenta's Energy-Conserving Semi-Implicit Method (ECsim; Lapenta 2017; Gonzalez-Herrero et al. 2019; Bacchini 2023; Boella et al. 2026) eliminates finite-grid heating to machine precision, accelerating ECsim on GPUs encounters fundamentally different bottlenecks than collisionless local FDTD electromagnetic codes (WarpX, PIConGPU, Entity): moderate 2D grid launch latency, global elliptic linear solves every step, heavy multi-channel collision memory traffic, and 2D geometric/closure idealizations. GraPHIC solves both the bare-metal GPU throughput ceiling and the physical-fidelity gaps in one unified, open-source, **1,436-test** verified platform.
+While Lapenta's Energy-Conserving Semi-Implicit Method (ECsim; Lapenta 2017; Gonzalez-Herrero et al. 2018; Bacchini 2023; Boella et al. 2026) eliminates finite-grid heating to machine precision, accelerating ECsim on GPUs encounters fundamentally different bottlenecks than collisionless local FDTD electromagnetic codes (WarpX, PIConGPU, Entity): moderate 2D grid launch latency, global elliptic linear solves every step, heavy multi-channel collision memory traffic, and 2D geometric/closure idealizations. GraPHIC solves both the bare-metal GPU throughput ceiling and the physical-fidelity gaps in one unified, open-source, **1,436-test** verified platform.
 
 ---
 
