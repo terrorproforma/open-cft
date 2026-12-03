@@ -10,6 +10,17 @@ from .contracts import (
     SurrogateBatch,
     SurrogateOutput,
 )
+from .dynamics import (
+    DYNAMIC_OBS_NAMES,
+    DynamicNormStats,
+    DynamicShootoutResult,
+    GraphicTrajectoryDataset,
+    MacroStepRolloutWrapper,
+    SyntheticPlasmaDynamicsDataset,
+    build_dynamic_method,
+    format_dynamic_shootout_markdown,
+    train_and_evaluate_dynamic_method,
+)
 from .heads import DualPoolObjectiveHead, GlobalParamFiLM
 from .losses import PlasmaLossConfig, PlasmaSurrogateLoss
 from .multifidelity import FidelitySpec, MultiFidelitySurrogate
@@ -20,14 +31,23 @@ __all__ = [
     "DEFAULT_INPUT_CHANNELS",
     "DEFAULT_OBJECTIVE_NAMES",
     "DEFAULT_TARGET_CHANNELS",
+    "DYNAMIC_OBS_NAMES",
     "DualPoolObjectiveHead",
+    "DynamicNormStats",
+    "DynamicShootoutResult",
     "FidelitySpec",
     "GlobalParamFiLM",
+    "GraphicTrajectoryDataset",
+    "MacroStepRolloutWrapper",
     "MultiFidelitySurrogate",
     "PlasmaLossConfig",
     "PlasmaSurrogateLoss",
     "SurrogateBatch",
     "SurrogateOutput",
+    "SyntheticPlasmaDynamicsDataset",
     "available_methods",
+    "build_dynamic_method",
     "build_method",
+    "format_dynamic_shootout_markdown",
+    "train_and_evaluate_dynamic_method",
 ]

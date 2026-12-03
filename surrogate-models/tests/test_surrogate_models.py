@@ -27,6 +27,14 @@ from common.dataset import (  # noqa: E402
     collate_surrogate_batch,
     fit_normalization,
 )
+from common.dynamics import (  # noqa: E402
+    SyntheticPlasmaDynamicsDataset,
+    apply_dynamic_normalization,
+    build_dynamic_method,
+    fit_dynamic_normalization,
+    format_dynamic_shootout_markdown,
+    train_and_evaluate_dynamic_method,
+)
 from common.losses import PlasmaLossConfig, PlasmaSurrogateLoss  # noqa: E402
 from common.multifidelity import FidelitySpec, MultiFidelitySurrogate  # noqa: E402
 from common.registry import available_methods, build_method  # noqa: E402
@@ -246,6 +254,75 @@ def test_end_to_end_shootout_smoke() -> None:
     assert "ufno-2d" in md and "transolver" in md
 
 
+def test_dynamic_macro_step_rollout_and_cuda_bf16() -> None:
+    """Verify MacroStepRolloutWrapper autoregressive rollout for both ufno-2d and transolver."""
+    ds = SyntheticPlasmaDynamicsDataset(num_trajectories=4, num_steps=8, nr=16, nz=24, seed=11)
+    stats = fit_dynamic_normalization(ds.raw_samples)
+    s0 = apply_dynamic_normalization(ds.raw_samples[0], stats)
+    s1 = apply_dynamic_normalization(ds.raw_samples[1], stats)
+
+    static_g = torch.stack([s0["static_grid"], s1["static_grid"]], dim=0)
+    mask = torch.stack([s0["plasma_mask"], s1["plasma_mask"]], dim=0)
+    seq = torch.stack([s0["state_seq"], s1["state_seq"]], dim=0)
+    ctrl = torch.stack([s0["control_seq"], s1["control_seq"]], dim=0)
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+    static_g, mask, seq, ctrl = static_g.to(dev), mask.to(dev), seq.to(dev), ctrl.to(dev)
+
+    for method, kwargs in [
+        ("ufno-2d", {"base_channels": 16, "depth": 2, "spectral_blocks": 1, "modes_h": 6, "modes_w": 6}),
+        ("transolver", {"hidden_dim": 32, "num_layers": 2, "num_heads": 4, "num_slices": 8}),
+    ]:
+        dyn = build_dynamic_method(method, model_kwargs=kwargs).to(dev)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            pred_traj, pred_obs = dyn.rollout(static_g, seq[:, 0], seq[:, 1], ctrl[:, 2:], mask, horizon=6)
+            loss = ((pred_traj - seq[:, 2:]) ** 2).mean()
+        assert pred_traj.shape == (2, 6, 6, 16, 24)
+        assert pred_obs is not None and pred_obs.shape == (2, 6, 4)
+        assert torch.isfinite(loss)
+        loss.backward()
+
+
+def test_dynamic_shootout_smoke() -> None:
+    ds = SyntheticPlasmaDynamicsDataset(num_trajectories=8, num_steps=8, nr=16, nz=24, seed=21)
+    stats = fit_dynamic_normalization(ds.raw_samples[:6])
+
+    class _DynView(torch.utils.data.Dataset):
+        def __init__(self, items):
+            self.items = items
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, idx):
+            return apply_dynamic_normalization(self.items[idx], stats)
+
+    results = []
+    for method, kwargs in [
+        ("ufno-2d", {"base_channels": 16, "depth": 2, "spectral_blocks": 1, "modes_h": 6, "modes_w": 6}),
+        ("transolver", {"hidden_dim": 32, "num_layers": 2, "num_heads": 4, "num_slices": 8}),
+    ]:
+        _, res = train_and_evaluate_dynamic_method(
+            method,
+            _DynView(ds.raw_samples[:6]),
+            _DynView(ds.raw_samples[6:]),
+            stats,
+            device="cpu",
+            epochs=2,
+            batch_size=3,
+            unroll_steps=2,
+            model_kwargs=kwargs,
+            verbose=False,
+        )
+        assert np.isfinite(res.rollout_rmse)
+        assert len(res.per_step_rmse) == 6
+        results.append(res)
+
+    md = format_dynamic_shootout_markdown(results)
+    assert "ufno-2d" in md and "transolver" in md
+
+
 if __name__ == "__main__":
     tests = [
         ("test_registry_discovers_ufno2d_and_transolver", test_registry_discovers_ufno2d_and_transolver),
@@ -255,6 +332,8 @@ if __name__ == "__main__":
         ("test_transolver_native_3d_point_cloud", test_transolver_native_3d_point_cloud),
         ("test_multifidelity_dag_composition", test_multifidelity_dag_composition),
         ("test_end_to_end_shootout_smoke", test_end_to_end_shootout_smoke),
+        ("test_dynamic_macro_step_rollout_and_cuda_bf16", test_dynamic_macro_step_rollout_and_cuda_bf16),
+        ("test_dynamic_shootout_smoke", test_dynamic_shootout_smoke),
     ]
     for name, fn in tests:
         fn()

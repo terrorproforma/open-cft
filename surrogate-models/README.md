@@ -13,6 +13,7 @@ surrogate-models/
 │   ├── heads.py                # GlobalParamFiLM + DualPoolObjectiveHead (masked Avg + Max)
 │   ├── losses.py               # PlasmaSurrogateLoss (masked MSE, sheath weighting, NLL, PINO quasi-neutrality)
 │   ├── multifidelity.py        # MultiFidelitySurrogate (tier0_2d -> tier1_3d3v -> tier2_exp DAG)
+│   ├── dynamics.py             # MacroStepRolloutWrapper + breathing-mode/spoke transient rollout benchmark
 │   ├── dataset.py              # GraphicSurrogateDataset + SyntheticPlasmaBenchmarkDataset
 │   ├── registry.py             # Auto-discovers surrogate-models/<method>/model.py
 │   └── benchmark.py            # Apples-to-apples shootout trainer + physical-unit evaluator
@@ -23,7 +24,8 @@ surrogate-models/
 │   ├── model.py
 │   └── README.md
 ├── scripts/
-│   ├── run_shootout.py         # Head-to-head benchmark CLI across all discovered methods
+│   ├── run_shootout.py         # Steady-state head-to-head benchmark CLI across all discovered methods
+│   ├── run_dynamic_shootout.py # Open-loop macro-step dynamic rollout shootout (breathing/spoke/throttle transients)
 │   └── export_graphic_dataset.py  # Converts GraPHIC .npz/.json snapshots into canonical shards
 └── tests/
     └── test_surrogate_models.py   # Automated verification suite
@@ -47,7 +49,17 @@ python surrogate-models/scripts/run_shootout.py \
     --output-md out/shootout.md
 ```
 
-### 2. Export Real GraPHIC Simulation Outputs
+### 2. Run the Dynamic Macro-Step Rollout Shootout (Breathing Modes, Spokes & Throttle Steps)
+```bash
+python surrogate-models/scripts/run_dynamic_shootout.py \
+    --methods ufno-2d transolver \
+    --num-trajectories 96 --num-steps 20 --epochs 40 \
+    --device cuda \
+    --output-json out/dynamic_shootout.json \
+    --output-md out/dynamic_shootout.md
+```
+
+### 3. Export Real GraPHIC Simulation Outputs
 ```bash
 python surrogate-models/scripts/export_graphic_dataset.py \
     --input-dir out/graphic_runs/ \
