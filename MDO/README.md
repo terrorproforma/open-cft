@@ -238,6 +238,91 @@ python MDO/scripts/build_viewer_snapshot.py \
 
 ---
 
+## Accessing & Monitoring GCP Campaigns From Another Computer
+
+> [!NOTE]
+> **100% Autonomous Cloud Execution:** Once `launch_gcp_mdo.py submit` finishes, all Vertex AI Spot GPU shards run entirely on GCP and stream results directly to GCS. You can **shut down or disconnect the launching workstation immediately** and monitor, resume, or fetch the campaign from any other machine.
+
+### 1. Clone (or Pull) the Repo & Authenticate `gcloud`
+
+**Linux / macOS:**
+
+```bash
+git clone https://github.com/terrorproforma/GraPHIC.git && cd GraPHIC   # already cloned? run: git pull
+gcloud auth login
+gcloud config set project airy-semiotics-515102-i1
+```
+
+**Windows PowerShell:**
+
+```powershell
+git clone https://github.com/terrorproforma/GraPHIC.git; Set-Location GraPHIC   # already cloned? run: git pull
+gcloud auth login
+gcloud config set project airy-semiotics-515102-i1
+```
+
+### 2. Open the Live GCS-Polling MDO Dashboard
+
+Works identically on **Linux, macOS, and Windows PowerShell**. Automatically displays all in-progress GPU shards, completed designs, Pareto front, and 2D plasma heatmaps with **zero heavy `.npz` downloads** during live polling:
+
+```bash
+# Local browser (opens http://127.0.0.1:8765/)
+python MDO/scripts/serve_viewer.py --gcs-bucket opencft-runs-853160588996 --campaign git_optics_2560_w0 --port 8765
+
+# Expose on LAN / Tailscale for phones & tablets (http://<machine-ip>:8765/)
+python MDO/scripts/serve_viewer.py --gcs-bucket opencft-runs-853160588996 --campaign git_optics_2560_w0 --host 0.0.0.0 --port 8765
+```
+
+### 3. Download Manifest, Check Status, Resume Spot Shards & Fetch Dataset
+
+**Linux / macOS:**
+
+```bash
+CAMPAIGN_ID=git_optics_2560_w0
+mkdir -p "out/$CAMPAIGN_ID"
+
+# Download campaign manifest directly from GCS
+gcloud storage cp "gs://opencft-runs-853160588996/mdo/$CAMPAIGN_ID/manifest.json" "out/$CAMPAIGN_ID/manifest.json"
+
+# Check live Vertex AI job states + GCS shard heartbeats
+python MDO/scripts/launch_gcp_mdo.py status --manifest "out/$CAMPAIGN_ID/manifest.json"
+
+# Resume any Spot-preempted shards (completed designs in GCS are skipped automatically)
+python MDO/scripts/launch_gcp_mdo.py submit --resume "out/$CAMPAIGN_ID/manifest.json"
+
+# Fetch the complete canonical dataset (results/, episodes/*.npz, previews/, ledger.csv, episodes/manifest.json)
+python MDO/scripts/launch_gcp_mdo.py fetch --manifest "out/$CAMPAIGN_ID/manifest.json" --out-dir "out/$CAMPAIGN_ID"
+```
+
+**Windows PowerShell:**
+
+```powershell
+$CAMPAIGN_ID = "git_optics_2560_w0"
+New-Item -ItemType Directory -Force -Path "out\$CAMPAIGN_ID" | Out-Null
+
+# Download campaign manifest directly from GCS
+gcloud storage cp "gs://opencft-runs-853160588996/mdo/$CAMPAIGN_ID/manifest.json" "out\$CAMPAIGN_ID\manifest.json"
+
+# Check live Vertex AI job states + GCS shard heartbeats
+python MDO/scripts/launch_gcp_mdo.py status --manifest "out\$CAMPAIGN_ID\manifest.json"
+
+# Resume any Spot-preempted shards (completed designs in GCS are skipped automatically)
+python MDO/scripts/launch_gcp_mdo.py submit --resume "out\$CAMPAIGN_ID\manifest.json"
+
+# Fetch the complete canonical dataset (results/, episodes/*.npz, previews/, ledger.csv, episodes/manifest.json)
+python MDO/scripts/launch_gcp_mdo.py fetch --manifest "out\$CAMPAIGN_ID\manifest.json" --out-dir "out\$CAMPAIGN_ID"
+```
+
+### 4. Train Neural Surrogates (`ufno-2d` vs `transolver`) on Fetched Episodes
+
+Works identically on **Linux, macOS, and Windows PowerShell** (replace `<campaign_id>`, e.g. `git_optics_2560_w0`):
+
+```bash
+python surrogate-models/scripts/run_shootout.py --dataset out/<campaign_id>/episodes --epochs 60 --device cuda
+```
+
+---
+
 ## 7. Direct Handoff to `surrogate-models/scripts/run_shootout.py`
 
 Every MDO run automatically writes `episodes/manifest.json` alongside compressed `episodes/episode_<design_id>.npz` files matching the exact `GraphicSurrogateDataset` contract:
