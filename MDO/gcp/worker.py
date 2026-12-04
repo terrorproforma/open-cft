@@ -9,6 +9,7 @@ syncing immediately to GCS FUSE (``--gcs-sync-dir``) after every design.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import shutil
@@ -435,6 +436,9 @@ def run_shard(
             started_at=started_at,
             wall_samples=wall_samples,
         )
+        # Reclaim Warp device buffers & CUDA graphs cleanly between designs
+        del res, preview_payload
+        gc.collect()
 
     final_state = "failed" if (len(assigned) > 0 and len(completed_ids) == 0 and len(failed_ids) == len(assigned)) else "completed"
     final_hb = _write_heartbeat(
