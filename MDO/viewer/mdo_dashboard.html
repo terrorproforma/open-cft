@@ -1,0 +1,2008 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraPHIC MDO — Live GCP &amp; Local Campaign Viewer</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0b1017;
+  --bg-glow-a:rgba(21,59,52,0.52);
+  --bg-glow-b:rgba(16,44,74,0.44);
+  --panel:#131a23;
+  --panel2:#18222f;
+  --panel-elev:#1d2838;
+  --ink:#e7ecf2;
+  --muted:#9aa7b5;
+  --line:#273444;
+  --line-soft:#1e2936;
+  --accent:#38bdf8;
+  --teal:#5ad6c0;
+  --ok:#66bb6a;
+  --warn:#ffb74d;
+  --gold:#fbbf24;
+  --red:#ff6b6b;
+  --nom:#ce93d8;
+  --shadow:rgba(0,0,0,0.42);
+  --code-bg:#0d141d;
+  --row-hover:rgba(56,189,248,0.08);
+  --row-sel:rgba(90,214,192,0.14);
+}
+[data-theme="light"]{
+  color-scheme:light;
+  --bg:#edf4f5;
+  --bg-glow-a:rgba(8,127,110,0.10);
+  --bg-glow-b:rgba(2,132,199,0.09);
+  --panel:#ffffff;
+  --panel2:#f4f8fa;
+  --panel-elev:#eaf2f5;
+  --ink:#10231f;
+  --muted:#4f6865;
+  --line:#c4d6d3;
+  --line-soft:#dce7e5;
+  --accent:#0284c7;
+  --teal:#087f6e;
+  --ok:#2e7d32;
+  --warn:#b45309;
+  --gold:#a16207;
+  --red:#c62828;
+  --nom:#7b1fa2;
+  --shadow:rgba(16,35,31,0.08);
+  --code-bg:#eef4f6;
+  --row-hover:rgba(2,132,199,0.06);
+  --row-sel:rgba(8,127,110,0.12);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:
+    radial-gradient(circle at 86% 0%, var(--bg-glow-a) 0, transparent 36rem),
+    radial-gradient(circle at 10% 0%, var(--bg-glow-b) 0, transparent 34rem),
+    var(--bg);
+  color:var(--ink);
+  font:13.5px/1.48 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  min-height:100vh;
+  overflow-wrap:anywhere;
+}
+code,.mono{font-family:ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,monospace;font-size:12px}
+.num{font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+
+.shell{width:min(1540px,calc(100% - 2rem));margin:0 auto}
+
+/* Top Header & Controls */
+header.topbar{
+  padding:16px 0 12px;
+  border-bottom:1px solid var(--line);
+}
+.eyebrow{
+  color:var(--teal);
+  font-size:11px;
+  font-weight:750;
+  letter-spacing:.13em;
+  text-transform:uppercase;
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+}
+.header-row{
+  display:flex;
+  flex-wrap:wrap;
+  gap:12px;
+  align-items:center;
+  justify-content:space-between;
+  margin-top:6px;
+}
+.brand-block{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}
+.brand{
+  font-size:21px;
+  font-weight:800;
+  letter-spacing:.02em;
+  margin:0;
+}
+.brand span{color:var(--accent)}
+.sub-chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.chip{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  border:1px solid var(--line);
+  background:var(--panel2);
+  border-radius:999px;
+  padding:3px 10px;
+  font-size:11.5px;
+  color:var(--muted);
+}
+.chip b{color:var(--ink);font-weight:650}
+.chip.gcs{border-color:rgba(56,189,248,0.42);color:var(--accent)}
+.chip.local{border-color:rgba(90,214,192,0.42);color:var(--teal)}
+.chip.static{border-color:rgba(255,183,77,0.45);color:var(--warn)}
+
+.cmd-controls{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+}
+.ctrl-group{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:4px 8px;
+}
+.ctrl-group label{
+  font-size:11px;
+  font-weight:650;
+  color:var(--muted);
+  text-transform:uppercase;
+  letter-spacing:.05em;
+}
+select,input[type="text"],button{
+  font:inherit;
+  color:var(--ink);
+  background:var(--panel2);
+  border:1px solid var(--line);
+  border-radius:7px;
+  padding:5px 9px;
+  transition:border-color .15s ease,background .15s ease,box-shadow .15s ease;
+}
+select:hover,input[type="text"]:hover,button:hover{border-color:var(--accent)}
+select:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{cursor:pointer;font-weight:600;font-size:12.5px}
+button.primary{
+  background:linear-gradient(135deg,#0284c7,#2563eb);
+  border-color:#7dd3fc;
+  color:#fff;
+  box-shadow:0 0 14px rgba(56,189,248,0.22);
+}
+button.primary:hover{filter:brightness(1.08)}
+button.toggle.on{
+  border-color:var(--teal);
+  color:var(--teal);
+  background:rgba(90,214,192,0.12);
+}
+.sync-bar{
+  margin-top:8px;
+  display:flex;
+  flex-wrap:wrap;
+  gap:10px;
+  align-items:center;
+  justify-content:space-between;
+  font-size:12px;
+  color:var(--muted);
+}
+.sync-status{display:inline-flex;align-items:center;gap:7px}
+.pulse-dot{
+  width:8px;height:8px;border-radius:50%;
+  display:inline-block;flex:0 0 auto;
+  background:var(--muted);
+}
+.pulse-dot.live{
+  background:var(--teal);
+  box-shadow:0 0 0 0 rgba(90,214,192,0.65);
+  animation:pulse 1.8s infinite;
+}
+.pulse-dot.warn{background:var(--warn)}
+.pulse-dot.err{background:var(--red)}
+@keyframes pulse{
+  0%{box-shadow:0 0 0 0 rgba(90,214,192,0.65)}
+  70%{box-shadow:0 0 0 8px rgba(90,214,192,0)}
+  100%{box-shadow:0 0 0 0 rgba(90,214,192,0)}
+}
+
+/* Main Sections */
+main{padding:14px 0 36px;display:flex;flex-direction:column;gap:14px}
+.panel{
+  background:linear-gradient(155deg,var(--panel),var(--panel2));
+  border:1px solid var(--line);
+  border-radius:10px;
+  padding:14px 16px;
+  box-shadow:0 10px 28px var(--shadow);
+  min-width:0;
+}
+.panel-head{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  margin-bottom:10px;
+}
+.panel-head h2{
+  margin:0;
+  font-size:15px;
+  font-weight:750;
+  letter-spacing:.01em;
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.panel-sub{font-size:12px;color:var(--muted)}
+
+/* KPI Strip */
+.kpi-grid{
+  display:grid;
+  grid-template-columns:repeat(6,minmax(0,1fr));
+  gap:12px;
+}
+@media(max-width:1240px){.kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:640px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpi-card{
+  background:linear-gradient(160deg,var(--panel),var(--panel2));
+  border:1px solid var(--line);
+  border-radius:10px;
+  padding:11px 13px;
+  box-shadow:0 8px 22px var(--shadow);
+  position:relative;
+  overflow:hidden;
+}
+.kpi-card::before{
+  content:"";
+  position:absolute;
+  top:0;left:0;right:0;height:2px;
+  background:var(--kpi-accent,var(--accent));
+  opacity:.85;
+}
+.kpi-label{
+  font-size:11px;
+  font-weight:700;
+  letter-spacing:.06em;
+  text-transform:uppercase;
+  color:var(--muted);
+}
+.kpi-val{
+  margin-top:4px;
+  font-size:22px;
+  font-weight:800;
+  line-height:1.15;
+  font-variant-numeric:tabular-nums;
+}
+.kpi-sub{
+  margin-top:4px;
+  font-size:11.5px;
+  color:var(--muted);
+  display:flex;
+  justify-content:space-between;
+  gap:6px;
+}
+.kpi-bar{
+  margin-top:7px;
+  height:5px;
+  border-radius:999px;
+  background:var(--line-soft);
+  overflow:hidden;
+}
+.kpi-bar > span{
+  display:block;
+  height:100%;
+  border-radius:999px;
+  background:linear-gradient(90deg,var(--accent),var(--teal));
+  transition:width .3s ease;
+}
+
+/* Shards Panel */
+.shards-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(290px,1fr));
+  gap:10px;
+}
+.shard-card{
+  background:var(--code-bg);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:10px 12px;
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+}
+.shard-card.running{border-color:rgba(90,214,192,0.48)}
+.shard-card.stale{border-color:rgba(255,183,77,0.52)}
+.shard-card.error{border-color:rgba(255,107,107,0.55)}
+.shard-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.shard-id{display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px}
+.gpu-tag{
+  font-size:11px;
+  padding:2px 7px;
+  border-radius:999px;
+  border:1px solid var(--line);
+  background:var(--panel2);
+  color:var(--accent);
+  font-weight:650;
+}
+.shard-meta{
+  display:flex;
+  justify-content:space-between;
+  gap:8px;
+  font-size:11.5px;
+  color:var(--muted);
+}
+.shard-prog{
+  height:6px;
+  border-radius:999px;
+  background:var(--line-soft);
+  overflow:hidden;
+}
+.shard-prog > span{
+  display:block;
+  height:100%;
+  background:linear-gradient(90deg,var(--accent),var(--teal));
+  transition:width .35s ease;
+}
+.design-link{
+  color:var(--teal);
+  font-weight:650;
+  cursor:pointer;
+  background:none;
+  border:none;
+  padding:0;
+  font-family:ui-monospace,Consolas,monospace;
+  font-size:12px;
+}
+.design-link:hover{text-decoration:underline}
+
+/* Badges */
+.badge{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:2px 8px;
+  border-radius:999px;
+  font-size:11px;
+  font-weight:700;
+  letter-spacing:.02em;
+  border:1px solid transparent;
+  white-space:nowrap;
+}
+.badge.pareto{background:rgba(90,214,192,0.16);color:var(--teal);border-color:rgba(90,214,192,0.48)}
+.badge.completed{background:rgba(102,187,106,0.15);color:var(--ok);border-color:rgba(102,187,106,0.40)}
+.badge.in_progress{background:rgba(56,189,248,0.16);color:var(--accent);border-color:rgba(56,189,248,0.45)}
+.badge.queued{background:rgba(154,167,181,0.13);color:var(--muted);border-color:var(--line)}
+.badge.error{background:rgba(255,107,107,0.16);color:var(--red);border-color:rgba(255,107,107,0.45)}
+.badge.infeas{background:rgba(255,183,77,0.15);color:var(--warn);border-color:rgba(255,183,77,0.42)}
+
+/* Workspace Split: Pareto + 2D Inspector */
+.workspace-grid{
+  display:grid;
+  grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);
+  gap:14px;
+  align-items:start;
+}
+@media(max-width:1100px){.workspace-grid{grid-template-columns:1fr}}
+
+/* Pareto Chart */
+.pareto-controls{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+  margin-bottom:10px;
+}
+.pareto-controls label{font-size:11.5px;color:var(--muted);display:inline-flex;align-items:center;gap:5px}
+.pareto-stage{
+  position:relative;
+  background:var(--code-bg);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:6px;
+}
+#paretoSvg{width:100%;height:390px;display:block;user-select:none}
+.pareto-legend{
+  display:flex;
+  flex-wrap:wrap;
+  gap:14px;
+  align-items:center;
+  margin-top:8px;
+  font-size:12px;
+  color:var(--muted);
+}
+.pareto-legend span{display:inline-flex;align-items:center;gap:6px}
+.leg-dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.leg-dot.pareto{background:var(--teal);box-shadow:0 0 0 3px rgba(90,214,192,0.32)}
+.leg-dot.feas{background:var(--accent)}
+.leg-dot.infeas{background:transparent;border:2px solid var(--warn)}
+.leg-dot.prog{background:var(--nom);box-shadow:0 0 0 3px rgba(206,147,216,0.30)}
+
+.tooltip{
+  position:fixed;
+  pointer-events:none;
+  z-index:100;
+  background:rgba(11,17,28,0.95);
+  color:#eef4fa;
+  border:1px solid rgba(56,189,248,0.45);
+  border-radius:8px;
+  padding:8px 11px;
+  font-size:12px;
+  line-height:1.4;
+  box-shadow:0 12px 32px rgba(0,0,0,0.55);
+  max-width:300px;
+  display:none;
+}
+[data-theme="light"] .tooltip{
+  background:rgba(255,255,255,0.97);
+  color:#10231f;
+  box-shadow:0 10px 26px rgba(16,35,31,0.18);
+}
+
+/* 2D Plasma Field Inspector */
+.tab-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.tab-btn{
+  background:var(--panel2);
+  color:var(--muted);
+  border:1px solid var(--line);
+  border-radius:7px;
+  padding:5px 10px;
+  font-size:12px;
+  font-weight:650;
+  cursor:pointer;
+}
+.tab-btn:hover{border-color:var(--accent);color:var(--ink)}
+.tab-btn.active{
+  background:linear-gradient(135deg,#0284c7,#2563eb);
+  color:#fff;
+  border-color:#7dd3fc;
+  box-shadow:0 0 12px rgba(56,189,248,0.30);
+}
+.field-stage{
+  margin-top:9px;
+  background:var(--code-bg);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:10px;
+}
+.canvas-wrap{
+  position:relative;
+  width:100%;
+  aspect-ratio:16 / 9;
+  background:#05080f;
+  border:1px solid var(--line-soft);
+  border-radius:6px;
+  overflow:hidden;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+#fieldCanvas{
+  width:100%;
+  height:100%;
+  display:block;
+  image-rendering:pixelated;
+  cursor:crosshair;
+}
+.canvas-placeholder{
+  position:absolute;
+  inset:0;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  text-align:center;
+  padding:18px;
+  color:var(--muted);
+  font-size:12.5px;
+  pointer-events:none;
+}
+.field-axis-row{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:8px;
+  font-size:11.5px;
+  color:var(--muted);
+  margin-top:6px;
+}
+.cbar-wrap{margin-top:8px}
+.cbar{
+  height:10px;
+  border-radius:5px;
+  border:1px solid rgba(255,255,255,0.16);
+}
+.cbar-ticks{
+  display:flex;
+  justify-content:space-between;
+  font-size:11px;
+  color:var(--muted);
+  margin-top:3px;
+  font-variant-numeric:tabular-nums;
+}
+.inspector-kv-grid{
+  margin-top:10px;
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:10px;
+}
+@media(max-width:680px){.inspector-kv-grid{grid-template-columns:1fr}}
+.kv-box{
+  background:var(--code-bg);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:8px 10px;
+  max-height:220px;
+  overflow:auto;
+}
+.kv-box h3{
+  margin:0 0 6px;
+  font-size:11.5px;
+  text-transform:uppercase;
+  letter-spacing:.07em;
+  color:var(--muted);
+}
+
+/* Filter Pills & Designs Table */
+.table-toolbar{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  align-items:center;
+  justify-content:space-between;
+  margin-bottom:10px;
+}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pill-btn{
+  border-radius:999px;
+  padding:4px 11px;
+  font-size:12px;
+  font-weight:650;
+  background:var(--panel2);
+  border:1px solid var(--line);
+  color:var(--muted);
+}
+.pill-btn:hover{border-color:var(--accent);color:var(--ink)}
+.pill-btn.active{
+  background:rgba(56,189,248,0.16);
+  border-color:var(--accent);
+  color:var(--accent);
+}
+.pill-btn .cnt{
+  margin-left:5px;
+  font-size:11px;
+  opacity:.85;
+  font-variant-numeric:tabular-nums;
+}
+.search-input{min-width:220px}
+.table-scroll{
+  overflow-x:auto;
+  max-height:460px;
+  overflow-y:auto;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--code-bg);
+}
+table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:12.5px;
+  font-variant-numeric:tabular-nums;
+}
+thead th{
+  position:sticky;
+  top:0;
+  z-index:2;
+  background:var(--panel-elev);
+  color:var(--muted);
+  font-weight:700;
+  text-align:right;
+  padding:7px 9px;
+  border-bottom:1px solid var(--line);
+  white-space:nowrap;
+  cursor:pointer;
+  user-select:none;
+}
+thead th:first-child,tbody td:first-child{text-align:left}
+thead th:hover{color:var(--ink)}
+tbody td{
+  padding:6px 9px;
+  border-bottom:1px solid var(--line-soft);
+  text-align:right;
+  white-space:nowrap;
+}
+tbody tr{cursor:pointer;transition:background .1s ease}
+tbody tr:hover{background:var(--row-hover)}
+tbody tr.selected{background:var(--row-sel)}
+table.compact th,table.compact td{padding:3.5px 5px;font-size:12px}
+
+/* Surrogate Handoff Banner */
+.handoff-banner{
+  border-left:4px solid var(--teal);
+  background:linear-gradient(135deg,rgba(90,214,192,0.09),rgba(56,189,248,0.06));
+}
+.cmd-stack{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.cmd-row{
+  display:flex;
+  gap:8px;
+  align-items:center;
+  background:var(--code-bg);
+  border:1px solid var(--line);
+  border-radius:7px;
+  padding:7px 10px;
+}
+.cmd-row code{
+  flex:1;
+  color:var(--ink);
+  white-space:pre-wrap;
+  word-break:break-all;
+}
+.copy-btn{
+  flex:0 0 auto;
+  font-size:11.5px;
+  padding:4px 10px;
+}
+
+footer{
+  padding:12px 0 28px;
+  border-top:1px solid var(--line);
+  color:var(--muted);
+  font-size:12px;
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:space-between;
+  gap:8px;
+}
+.empty-box{
+  padding:14px;
+  border:1px dashed var(--line);
+  border-radius:8px;
+  color:var(--muted);
+  font-size:12.5px;
+  text-align:center;
+}
+</style>
+<!-- __MDO_EMBED_DATA__ -->
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="eyebrow">
+      <span>GraPHIC · Unscaled 2D-rz Kinetic PIC-MCC</span>
+      <span>·</span>
+      <span>Multi-Objective Thruster Optimization</span>
+      <span>·</span>
+      <span id="eyebrowMeta">Live GCP Spot &amp; Local Telemetry</span>
+    </div>
+    <div class="header-row">
+      <div class="brand-block">
+        <h1 class="brand">GraPHIC <span>MDO Mission Control</span></h1>
+        <div class="sub-chips" id="headerBadges"></div>
+      </div>
+      <div class="cmd-controls">
+        <div class="ctrl-group" id="campaignPickerWrap">
+          <label for="campaignSelect">Campaign</label>
+          <select id="campaignSelect" aria-label="Select MDO campaign"></select>
+        </div>
+        <button id="autoRefreshBtn" class="toggle on" type="button" title="Toggle automatic 10-second live refresh">Auto 10s: ON</button>
+        <button id="refreshBtn" class="primary" type="button">Refresh</button>
+        <button id="themeBtn" type="button" aria-pressed="false">Light theme</button>
+      </div>
+    </div>
+    <div class="sync-bar">
+      <div class="sync-status">
+        <span class="pulse-dot" id="syncDot"></span>
+        <span id="syncText">Initializing campaign telemetry…</span>
+      </div>
+      <div class="mono" id="gcsBadgeText"></div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 6 KPI Cards -->
+    <section class="kpi-grid" aria-label="Campaign key performance indicators">
+      <div class="kpi-card" style="--kpi-accent:var(--accent)">
+        <div class="kpi-label">Completed / Planned</div>
+        <div class="kpi-val" id="kpiCompleted">0 / 0</div>
+        <div class="kpi-sub"><span id="kpiPct">0%</span><span id="kpiErrSub"></span></div>
+        <div class="kpi-bar"><span id="kpiProgBar" style="width:0%"></span></div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:var(--teal)">
+        <div class="kpi-label">In-Progress GPUs</div>
+        <div class="kpi-val" id="kpiRunning">0</div>
+        <div class="kpi-sub"><span id="kpiShardSub">0 active shards</span><span id="kpiQueueSub">0 queued</span></div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:var(--ok)">
+        <div class="kpi-label">Pareto Optimal</div>
+        <div class="kpi-val" id="kpiPareto">0</div>
+        <div class="kpi-sub"><span>Rank-0 feasible</span><span class="mono" id="kpiHV">HV 0</span></div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:var(--teal)">
+        <div class="kpi-label">Feasible Rate</div>
+        <div class="kpi-val" id="kpiFeasRate">—</div>
+        <div class="kpi-sub"><span id="kpiFeasFrac">0 / 0 ok</span><span>Deb constrained</span></div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:var(--nom)">
+        <div class="kpi-label">Surrogate Episodes Ready</div>
+        <div class="kpi-val" id="kpiEpisodes">0</div>
+        <div class="kpi-sub"><span>Canonical .npz</span><span class="mono" id="kpiWall">μ 0.0 s</span></div>
+      </div>
+      <div class="kpi-card" style="--kpi-accent:var(--gold)">
+        <div class="kpi-label">Est. Spot Spend</div>
+        <div class="kpi-val" id="kpiSpend">$0.00</div>
+        <div class="kpi-sub"><span id="kpiRate">$2.63/GPU-hr</span><span id="kpiPerDesign"></span></div>
+      </div>
+    </section>
+
+    <!-- Live GCP Shards & In-Progress Panel -->
+    <section class="panel" id="shardsSection">
+      <div class="panel-head">
+        <h2><span class="pulse-dot" id="shardsPulse"></span>Live GCP Shards &amp; In-Progress Runs</h2>
+        <span class="panel-sub" id="shardsSummary">Waiting for worker heartbeats (status/shard_*.json)</span>
+      </div>
+      <div id="shardsContainer"></div>
+    </section>
+
+    <!-- Pareto Front Explorer + 2D Plasma Field Inspector -->
+    <section class="workspace-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Interactive Pareto Front Explorer</h2>
+          <span class="panel-sub">Click any design to inspect 2D plasma fields</span>
+        </div>
+        <div class="pareto-controls">
+          <label>X Axis <select id="xObjSelect"></select></label>
+          <label>Y Axis <select id="yObjSelect"></select></label>
+          <button id="swapAxesBtn" type="button" title="Swap X and Y axes">X ↔ Y</button>
+          <label><input type="checkbox" id="showInfeasChk" checked> Infeasible</label>
+          <label><input type="checkbox" id="showStepChk" checked> Pareto step</label>
+        </div>
+        <div class="pareto-stage">
+          <svg id="paretoSvg" viewBox="0 0 720 390" role="img" aria-label="Interactive multi-objective Pareto front scatter plot"></svg>
+        </div>
+        <div class="pareto-legend">
+          <span><i class="leg-dot pareto"></i>Rank-0 Pareto Front</span>
+          <span><i class="leg-dot feas"></i>Feasible</span>
+          <span><i class="leg-dot infeas"></i>Infeasible</span>
+          <span><i class="leg-dot prog"></i>In Progress</span>
+          <span class="muted" id="paretoCountNote"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>2D Plasma Field Inspector</h2>
+          <div id="inspectorBadges" class="sub-chips"></div>
+        </div>
+        <div class="pareto-controls" style="justify-content:space-between">
+          <div class="tab-row" id="fieldTabs">
+            <button class="tab-btn active" data-field="phi_v" type="button">φ Potential (V)</button>
+            <button class="tab-btn" data-field="log10_ne" type="button">log₁₀ nₑ (m⁻³)</button>
+            <button class="tab-btn" data-field="te_ev" type="button">Tₑ (eV)</button>
+            <button class="tab-btn" data-field="v_iz_kms" type="button">vᵢz (km/s)</button>
+          </div>
+          <select id="cmapSelect" aria-label="Colormap">
+            <option value="plasma">Plasma</option>
+            <option value="viridis">Viridis</option>
+            <option value="xenon">Xenon</option>
+            <option value="magma">Magma</option>
+          </select>
+        </div>
+        <div class="field-stage">
+          <div class="canvas-wrap">
+            <canvas id="fieldCanvas" width="480" height="270"></canvas>
+            <div class="canvas-placeholder" id="canvasPlaceholder">
+              Select a completed design from the Pareto plot or table to load its 2D (r, z) plasma field preview.
+            </div>
+          </div>
+          <div class="field-axis-row">
+            <span id="fieldAxisInfo">Axes: horizontal z (axial), vertical r (radial)</span>
+            <span class="mono" id="fieldHoverReadout">Hover canvas for pixel value</span>
+          </div>
+          <div class="cbar-wrap">
+            <div class="cbar" id="cbarGrad"></div>
+            <div class="cbar-ticks">
+              <span id="cbarMin">—</span>
+              <span id="cbarMid">—</span>
+              <span id="cbarMax">—</span>
+            </div>
+          </div>
+        </div>
+        <div class="inspector-kv-grid">
+          <div class="kv-box">
+            <h3>Design Parameters</h3>
+            <table class="compact"><tbody id="inspectorParams"></tbody></table>
+          </div>
+          <div class="kv-box">
+            <h3>Objectives &amp; Constraints</h3>
+            <table class="compact"><tbody id="inspectorObjectives"></tbody></table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- All Designs Table -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>All Campaign Designs</h2>
+        <span class="panel-sub" id="tableSummary">0 designs</span>
+      </div>
+      <div class="table-toolbar">
+        <div class="pills" id="filterPills"></div>
+        <input id="searchInput" class="search-input" type="text" placeholder="Search design_id, source, wave, params…">
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead id="designsHead"></thead>
+          <tbody id="designsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Surrogate Handoff Banner -->
+    <section class="panel handoff-banner">
+      <div class="panel-head">
+        <h2>Surrogate-Models Shootout Handoff</h2>
+        <span class="badge pareto" id="handoffBadge">0 episodes ready</span>
+      </div>
+      <div class="panel-sub" id="handoffSub">
+        Every completed GraPHIC MDO run emits canonical 11-input / 6-target <code>.npz</code> episodes compatible with <code>surrogate-models/scripts/run_shootout.py</code> (U-FNO-2D vs. Transolver).
+      </div>
+      <div class="cmd-stack" id="handoffCommands"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>GraPHIC MDO Live Campaign Viewer · 100% self-contained zero-CDN HTML5/SVG/Canvas UI</span>
+    <span class="mono" id="footerMeta"></span>
+  </footer>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+<div id="jserrors" hidden></div>
+
+<script>
+window.addEventListener("error", function(ev) {
+  var sink = document.getElementById("jserrors");
+  if (sink) sink.textContent += (ev.message || "error") + "\n";
+});
+
+(function() {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // Built-in 256-entry perceptually uniform colormaps (zero external deps)
+  // ---------------------------------------------------------------------------
+  const CMAP_STOPS = {
+    plasma: [
+      [0.00, 13, 8, 135],
+      [0.14, 75, 3, 161],
+      [0.29, 125, 3, 168],
+      [0.43, 168, 34, 150],
+      [0.57, 203, 70, 121],
+      [0.71, 229, 107, 93],
+      [0.86, 248, 148, 65],
+      [1.00, 240, 249, 33]
+    ],
+    viridis: [
+      [0.00, 68, 1, 84],
+      [0.17, 71, 45, 123],
+      [0.33, 59, 82, 139],
+      [0.50, 33, 145, 140],
+      [0.67, 94, 201, 98],
+      [0.84, 173, 220, 48],
+      [1.00, 253, 231, 37]
+    ],
+    xenon: [
+      [0.00, 5, 10, 24],
+      [0.20, 11, 46, 92],
+      [0.42, 14, 116, 166],
+      [0.65, 56, 189, 248],
+      [0.84, 142, 236, 222],
+      [1.00, 245, 252, 255]
+    ],
+    magma: [
+      [0.00, 0, 0, 4],
+      [0.18, 28, 16, 68],
+      [0.36, 79, 18, 123],
+      [0.55, 129, 37, 129],
+      [0.72, 181, 54, 122],
+      [0.86, 229, 80, 100],
+      [0.94, 251, 136, 97],
+      [1.00, 252, 253, 191]
+    ]
+  };
+
+  const CMAP_LUTS = {};
+  function buildLut(stops) {
+    const lut = new Uint8ClampedArray(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      let j = 0;
+      while (j < stops.length - 2 && t > stops[j + 1][0]) j++;
+      const a = stops[j], b = stops[j + 1];
+      const f = Math.max(0, Math.min(1, (t - a[0]) / Math.max(1e-9, b[0] - a[0])));
+      lut[i * 3] = Math.round(a[1] + (b[1] - a[1]) * f);
+      lut[i * 3 + 1] = Math.round(a[2] + (b[2] - a[2]) * f);
+      lut[i * 3 + 2] = Math.round(a[3] + (b[3] - a[3]) * f);
+    }
+    return lut;
+  }
+  Object.keys(CMAP_STOPS).forEach(k => { CMAP_LUTS[k] = buildLut(CMAP_STOPS[k]); });
+
+  const FIELD_META = {
+    phi_v: { label: "Potential φ", units: "V" },
+    log10_ne: { label: "Electron Density log₁₀ nₑ", units: "log₁₀ m⁻³" },
+    te_ev: { label: "Electron Temperature Tₑ", units: "eV" },
+    v_iz_kms: { label: "Axial Ion Velocity vᵢz", units: "km/s" }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Application State
+  // ---------------------------------------------------------------------------
+  const isStandalone = Boolean(window.__MDO_STANDALONE_SNAPSHOT__);
+  const standalonePreviews = window.__MDO_STANDALONE_PREVIEWS__ || {};
+
+  const state = {
+    campaignsMeta: null,
+    activeCampaignKey: null,
+    snapshot: null,
+    selectedDesignId: null,
+    previewCache: {},
+    activeField: "phi_v",
+    activeCmap: "plasma",
+    xObj: null,
+    yObj: null,
+    showInfeasible: true,
+    showParetoStep: true,
+    filter: "all",
+    search: "",
+    sortCol: "pareto_rank",
+    sortDir: "asc",
+    autoRefresh: !isStandalone,
+    refreshTimer: null,
+    currentGrid: null,
+    currentMinMax: [0, 1]
+  };
+
+  // ---------------------------------------------------------------------------
+  // Formatting & DOM Helpers
+  // ---------------------------------------------------------------------------
+  const $ = id => document.getElementById(id);
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+  function fmtNum(v, digits) {
+    if (v == null || Number.isNaN(Number(v))) return "—";
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "—";
+    const a = Math.abs(n);
+    if (a !== 0 && (a >= 1e5 || a < 1e-3)) return n.toExponential(2);
+    if (digits != null) return n.toFixed(digits);
+    if (a >= 100) return n.toFixed(1);
+    if (a >= 10) return n.toFixed(2);
+    return n.toFixed(3);
+  }
+  function fmtDuration(sec) {
+    if (sec == null || !Number.isFinite(Number(sec))) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m < 60) return m + "m " + String(r).padStart(2, "0") + "s";
+    const h = Math.floor(m / 60), rm = m % 60;
+    return h + "h " + String(rm).padStart(2, "0") + "m";
+  }
+  function fmtUtcShort(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+  }
+  function statusBadgeHtml(status, feasible, paretoRank) {
+    if (status === "completed" && paretoRank === 0 && feasible) {
+      return '<span class="badge pareto">★ Pareto R0</span>';
+    }
+    if (status === "completed") {
+      return feasible
+        ? '<span class="badge completed">Completed</span>'
+        : '<span class="badge infeas">Infeasible</span>';
+    }
+    if (status === "in_progress") return '<span class="badge in_progress">● Running</span>';
+    if (status === "error") return '<span class="badge error">Error</span>';
+    return '<span class="badge queued">Queued</span>';
+  }
+  function getObjSpecs() {
+    return (state.snapshot && state.snapshot.space && state.snapshot.space.objectives) || [];
+  }
+  function getConSpecs() {
+    return (state.snapshot && state.snapshot.space && state.snapshot.space.constraints) || [];
+  }
+  function getVarSpecs() {
+    return (state.snapshot && state.snapshot.space && state.snapshot.space.variables) || [];
+  }
+  function getDesignById(did) {
+    if (!state.snapshot || !state.snapshot.designs) return null;
+    return state.snapshot.designs.find(d => d.design_id === did) || null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Data Fetching (Live Server vs. Standalone)
+  // ---------------------------------------------------------------------------
+  async function loadCampaignsAndSnapshot(forceSync) {
+    if (isStandalone) {
+      state.snapshot = window.__MDO_STANDALONE_SNAPSHOT__;
+      state.activeCampaignKey = state.snapshot.campaign_id;
+      renderAll();
+      return;
+    }
+    try {
+      const cResp = await fetch("/api/campaigns", { cache: "no-store" });
+      if (cResp.ok) {
+        state.campaignsMeta = await cResp.json();
+        populateCampaignSelect();
+      }
+      const key = state.activeCampaignKey || (state.campaignsMeta && state.campaignsMeta.default_campaign) || "";
+      const q = new URLSearchParams();
+      if (key) q.set("campaign", key);
+      if (forceSync) q.set("force", "1");
+      const sResp = await fetch("/api/snapshot?" + q.toString(), { cache: "no-store" });
+      if (!sResp.ok) throw new Error("Snapshot HTTP " + sResp.status);
+      state.snapshot = await sResp.json();
+      if (state.snapshot && state.snapshot.sync_meta && state.snapshot.sync_meta.campaign_key) {
+        state.activeCampaignKey = state.snapshot.sync_meta.campaign_key;
+      }
+      renderAll();
+    } catch (err) {
+      $("syncDot").className = "pulse-dot err";
+      $("syncText").textContent = "Server poll error: " + (err && err.message ? err.message : String(err));
+    }
+  }
+
+  function populateCampaignSelect() {
+    const sel = $("campaignSelect");
+    const list = (state.campaignsMeta && state.campaignsMeta.campaigns) || [];
+    if (!list.length) {
+      sel.innerHTML = '<option value="">(no campaigns discovered yet)</option>';
+      return;
+    }
+    const desired = state.activeCampaignKey || state.campaignsMeta.default_campaign || list[0].key;
+    state.activeCampaignKey = desired;
+    sel.innerHTML = list.map(c => {
+      const tag = c.source === "gcs" ? "[GCS]" : "[LOCAL]";
+      const prog = c.total_planned ? ` (${c.completed_count}/${c.total_planned})` : "";
+      const prob = c.problem && c.problem !== "unknown" ? ` · ${c.problem}` : "";
+      return `<option value="${esc(c.key)}" ${c.key === desired ? "selected" : ""}>${tag} ${esc(c.campaign_id)}${esc(prob)}${esc(prog)}</option>`;
+    }).join("");
+  }
+
+  async function fetchDesignPreview(designId) {
+    if (!designId) return null;
+    const cacheKey = (state.activeCampaignKey || "static") + "::" + designId;
+    if (state.previewCache[cacheKey]) return state.previewCache[cacheKey];
+    if (isStandalone) {
+      const p = standalonePreviews[designId] || null;
+      if (p) state.previewCache[cacheKey] = p;
+      return p;
+    }
+    const q = new URLSearchParams();
+    if (state.activeCampaignKey) q.set("campaign", state.activeCampaignKey);
+    try {
+      const resp = await fetch("/api/preview/" + encodeURIComponent(designId) + "?" + q.toString(), { cache: "no-store" });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      state.previewCache[cacheKey] = data;
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering Orchestrator
+  // ---------------------------------------------------------------------------
+  function renderAll() {
+    const snap = state.snapshot;
+    if (!snap) return;
+
+    renderHeader(snap);
+    renderKPIs(snap);
+    renderShards(snap);
+    syncObjectiveSelectors();
+    renderPareto();
+    renderTable();
+    renderHandoff(snap);
+
+    // Ensure a sensible design is selected for the 2D Inspector
+    const designs = snap.designs || [];
+    let current = state.selectedDesignId ? getDesignById(state.selectedDesignId) : null;
+    if (!current && designs.length) {
+      current = designs.find(d => d.status === "completed" && d.pareto_rank === 0 && d.feasible && d.has_preview)
+        || designs.find(d => d.status === "completed" && d.has_preview)
+        || designs.find(d => d.status === "completed")
+        || designs[0];
+      if (current) state.selectedDesignId = current.design_id;
+    }
+    if (state.selectedDesignId) {
+      renderInspector(state.selectedDesignId);
+    } else {
+      clearInspector();
+    }
+  }
+
+  function renderHeader(snap) {
+    const badges = [];
+    const srcCls = isStandalone ? "static" : (snap.source === "gcs" ? "gcs" : "local");
+    const srcLbl = isStandalone ? "STATIC SNAPSHOT" : (snap.source === "gcs" ? "LIVE GCS" : "LOCAL");
+    badges.push(`<span class="chip ${srcCls}"><b>${srcLbl}</b></span>`);
+    if (snap.problem && snap.problem !== "none") {
+      badges.push(`<span class="chip">Problem <b>${esc(snap.problem)}</b></span>`);
+    }
+    if (snap.fidelity) {
+      badges.push(`<span class="chip">Fidelity <b>${esc(snap.fidelity)}</b></span>`);
+    }
+    $("headerBadges").innerHTML = badges.join("");
+    $("eyebrowMeta").textContent = snap.campaign_id ? `Campaign ${snap.campaign_id}` : "Live GCP & Local Telemetry";
+
+    const meta = snap.sync_meta || {};
+    const dot = $("syncDot");
+    const txt = $("syncText");
+    if (isStandalone) {
+      dot.className = "pulse-dot warn";
+      txt.textContent = "Embedded static snapshot · generated " + fmtUtcShort(snap.updated_at);
+      $("campaignPickerWrap").style.display = "none";
+      $("autoRefreshBtn").style.display = "none";
+      $("refreshBtn").style.display = "none";
+    } else if (meta.sync_error) {
+      dot.className = "pulse-dot warn";
+      txt.textContent = "Sync warning: " + meta.sync_error + " · Snapshot " + fmtUtcShort(snap.updated_at);
+    } else if (meta.sync_in_progress) {
+      dot.className = "pulse-dot live";
+      txt.textContent = "Syncing GCS metadata (excluding .npz)… · Snapshot " + fmtUtcShort(snap.updated_at);
+    } else {
+      dot.className = "pulse-dot live";
+      const lastSync = meta.last_sync_at ? ` · GCS rsync ${fmtUtcShort(meta.last_sync_at)}` : "";
+      txt.textContent = `Updated ${fmtUtcShort(snap.updated_at)}${lastSync}`;
+    }
+
+    const gcsDisplay = snap.gcs_uri
+      ? snap.gcs_uri
+      : (state.campaignsMeta && state.campaignsMeta.gcs_bucket
+          ? `gs://${state.campaignsMeta.gcs_bucket}/${state.campaignsMeta.gcs_prefix || "mdo"}/`
+          : (meta.local_path || ""));
+    $("gcsBadgeText").textContent = gcsDisplay;
+    $("footerMeta").textContent = `${snap.campaign_id || "—"} · schema v${snap.schema_version || 1} · ${fmtUtcShort(snap.updated_at)}`;
+  }
+
+  function renderKPIs(snap) {
+    const c = snap.counts || {};
+    const planned = Number(c.total_planned || 0);
+    const ok = Number(c.completed_ok || 0);
+    const err = Number(c.completed_error || 0);
+    const running = Number(c.in_progress || 0);
+    const queued = Number(c.queued || 0);
+    const feas = Number(c.feasible || 0);
+    const pareto = Number(c.pareto_count || 0);
+    const eps = Number(c.surrogate_episodes || 0);
+    const pct = planned > 0 ? Math.min(100, (100 * (ok + err)) / planned) : 0;
+
+    $("kpiCompleted").textContent = `${ok} / ${planned}`;
+    $("kpiPct").textContent = `${pct.toFixed(1)}% complete`;
+    $("kpiErrSub").textContent = err > 0 ? `${err} error${err === 1 ? "" : "s"}` : "0 errors";
+    $("kpiErrSub").style.color = err > 0 ? "var(--red)" : "var(--muted)";
+    $("kpiProgBar").style.width = `${pct.toFixed(1)}%`;
+
+    const activeShards = (snap.shards || []).filter(s => {
+      const st = String(s.state || "").toLowerCase();
+      return (st === "running" || st === "active" || st === "working" || st === "evaluating") && (s.heartbeat_age_s == null || s.heartbeat_age_s < 900);
+    }).length;
+    $("kpiRunning").textContent = String(Math.max(activeShards, running));
+    $("kpiShardSub").textContent = `${activeShards} active shard${activeShards === 1 ? "" : "s"}`;
+    $("kpiQueueSub").textContent = `${queued} queued`;
+
+    $("kpiPareto").textContent = String(pareto);
+    $("kpiHV").textContent = `HV ${fmtNum(snap.hypervolume || 0, 3)}`;
+
+    $("kpiFeasRate").textContent = ok > 0 ? `${((100 * feas) / ok).toFixed(1)}%` : "—";
+    $("kpiFeasFrac").textContent = `${feas} / ${ok} ok`;
+
+    $("kpiEpisodes").textContent = String(eps);
+    $("kpiWall").textContent = `μ ${fmtNum(snap.mean_wall_s || 0, 1)} s`;
+
+    const spend = Number(snap.est_spot_usd || 0);
+    const rate = Number(snap.spot_rate_usd_hr || 2.63);
+    $("kpiSpend").textContent = `$${spend.toFixed(2)}`;
+    $("kpiRate").textContent = `$${rate.toFixed(2)}/GPU-hr`;
+    $("kpiPerDesign").textContent = ok > 0 ? `$${(spend / ok).toFixed(3)}/design` : "";
+  }
+
+  function renderShards(snap) {
+    const shards = snap.shards || [];
+    const runningDesigns = (snap.designs || []).filter(d => d.status === "in_progress");
+    const activeCount = shards.filter(s => {
+      const st = String(s.state || "").toLowerCase();
+      return ["running", "active", "working", "evaluating", "starting"].includes(st);
+    }).length;
+
+    const dot = $("shardsPulse");
+    dot.className = activeCount > 0 ? "pulse-dot live" : "pulse-dot";
+    $("shardsSummary").textContent = shards.length
+      ? `${activeCount} active / ${shards.length} total shard${shards.length === 1 ? "" : "s"} · ${runningDesigns.length} design${runningDesigns.length === 1 ? "" : "s"} currently simulating`
+      : "No live shard heartbeats in status/shard_*.json (local or completed run)";
+
+    const container = $("shardsContainer");
+    if (!shards.length) {
+      container.innerHTML = '<div class="empty-box">No active GCP worker shard heartbeats reported for this campaign. Completed and queued designs are available below.</div>';
+      return;
+    }
+
+    container.innerHTML = '<div class="shards-grid">' + shards.map(sh => {
+      const stRaw = String(sh.state || "idle").toLowerCase();
+      const age = sh.heartbeat_age_s;
+      const isActive = ["running", "active", "working", "evaluating", "starting"].includes(stRaw);
+      const isErr = ["error", "failed", "preempted"].includes(stRaw);
+      const isStale = isActive && age != null && age > 180;
+      const cardCls = isErr ? "error" : (isStale ? "stale" : (isActive ? "running" : ""));
+      const dotCls = isErr ? "err" : (isStale ? "warn" : (isActive ? "live" : ""));
+      const assigned = Number(sh.total_assigned || 0);
+      const done = Number(sh.completed_count || 0);
+      const pct = assigned > 0 ? Math.min(100, (100 * done) / assigned) : (stRaw === "completed" ? 100 : 0);
+      const curDid = sh.current_design_id;
+      const stateLabel = isStale ? "STALE" : stRaw.toUpperCase();
+      const sidText = String(sh.shard_id || "");
+      const shardTitle = /^shard/i.test(sidText) ? sidText : ("Shard " + sidText);
+
+      return `
+        <div class="shard-card ${cardCls}">
+          <div class="shard-top">
+            <div class="shard-id">
+              <span class="pulse-dot ${dotCls}"></span>
+              <span>${esc(shardTitle)}</span>
+              <span class="badge ${isActive ? "in_progress" : (stRaw === "completed" ? "completed" : (isErr ? "error" : "queued"))}">${esc(stateLabel)}</span>
+            </div>
+            <span class="gpu-tag">${esc(sh.gpu_name || "GPU")}</span>
+          </div>
+          <div class="shard-meta">
+            <span>Current: ${curDid ? `<button class="design-link" data-inspect="${esc(curDid)}" type="button">${esc(curDid)}</button>` : "—"}</span>
+            <span class="num">${done} / ${assigned || "?"} (${pct.toFixed(0)}%)</span>
+          </div>
+          <div class="shard-prog"><span style="width:${pct.toFixed(1)}%"></span></div>
+          <div class="shard-meta num">
+            <span>Heartbeat: ${age != null ? fmtDuration(age) + " ago" : "—"}</span>
+            <span>ETA: ${sh.eta_s != null ? fmtDuration(sh.eta_s) : "—"}</span>
+          </div>
+        </div>
+      `;
+    }).join("") + "</div>";
+
+    container.querySelectorAll("[data-inspect]").forEach(btn => {
+      btn.addEventListener("click", () => selectDesign(btn.getAttribute("data-inspect")));
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Interactive Pareto Front Explorer (SVG)
+  // ---------------------------------------------------------------------------
+  function syncObjectiveSelectors() {
+    const specs = getObjSpecs();
+    const xSel = $("xObjSelect");
+    const ySel = $("yObjSelect");
+    if (!specs.length) {
+      xSel.innerHTML = '<option value="">—</option>';
+      ySel.innerHTML = '<option value="">—</option>';
+      return;
+    }
+    const names = specs.map(s => s.name);
+    if (!state.xObj || !names.includes(state.xObj)) state.xObj = names[0];
+    if (!state.yObj || !names.includes(state.yObj)) state.yObj = names[Math.min(1, names.length - 1)];
+
+    const optsHtml = chosen => specs.map(s => {
+      const arrow = s.sense === "maximize" ? "↑" : "↓";
+      const unit = s.units ? ` (${s.units})` : "";
+      return `<option value="${esc(s.name)}" ${s.name === chosen ? "selected" : ""}>${arrow} ${esc(s.name)}${esc(unit)}</option>`;
+    }).join("");
+
+    xSel.innerHTML = optsHtml(state.xObj);
+    ySel.innerHTML = optsHtml(state.yObj);
+  }
+
+  function niceTicks(minVal, maxVal, count) {
+    if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return [0, 1];
+    if (Math.abs(maxVal - minVal) < 1e-12) {
+      const pad = Math.abs(minVal) * 0.1 || 1;
+      return [minVal - pad, minVal, minVal + pad];
+    }
+    const span = maxVal - minVal;
+    const rawStep = span / Math.max(2, count);
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / mag;
+    const step = (norm <= 1.5 ? 1 : norm <= 3 ? 2 : norm <= 7 ? 5 : 10) * mag;
+    const start = Math.floor(minVal / step) * step;
+    const ticks = [];
+    for (let v = start; v <= maxVal + step * 0.5; v += step) {
+      if (v >= minVal - step * 0.01 && v <= maxVal + step * 0.01) ticks.push(v);
+      if (ticks.length > 12) break;
+    }
+    return ticks.length >= 2 ? ticks : [minVal, maxVal];
+  }
+
+  function renderPareto() {
+    const svg = $("paretoSvg");
+    const W = 720, H = 390;
+    const pad = { l: 68, r: 24, t: 20, b: 48 };
+    const pw = W - pad.l - pad.r;
+    const ph = H - pad.t - pad.b;
+
+    const specs = getObjSpecs();
+    const xSpec = specs.find(s => s.name === state.xObj);
+    const ySpec = specs.find(s => s.name === state.yObj);
+    const designs = (state.snapshot && state.snapshot.designs) || [];
+
+    const plotted = designs.filter(d => {
+      if (!xSpec || !ySpec) return false;
+      const o = d.objectives || {};
+      if (o[xSpec.name] == null || o[ySpec.name] == null) return false;
+      if (!Number.isFinite(Number(o[xSpec.name])) || !Number.isFinite(Number(o[ySpec.name]))) return false;
+      if (!state.showInfeasible && d.feasible === false) return false;
+      return true;
+    });
+
+    $("paretoCountNote").textContent = plotted.length
+      ? `Showing ${plotted.length} evaluated design${plotted.length === 1 ? "" : "s"}`
+      : "No evaluated designs with objectives yet";
+
+    if (!plotted.length || !xSpec || !ySpec) {
+      svg.innerHTML = `
+        <rect x="0" y="0" width="${W}" height="${H}" fill="transparent"></rect>
+        <text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="var(--muted)" font-size="13">
+          Waiting for completed design evaluations to populate the Pareto front…
+        </text>`;
+      return;
+    }
+
+    const xs = plotted.map(d => Number(d.objectives[xSpec.name]));
+    const ys = plotted.map(d => Number(d.objectives[ySpec.name]));
+    let xMin = Math.min(...xs), xMax = Math.max(...xs);
+    let yMin = Math.min(...ys), yMax = Math.max(...ys);
+    const xSpan = xMax - xMin || Math.abs(xMin) * 0.2 || 1;
+    const ySpan = yMax - yMin || Math.abs(yMin) * 0.2 || 1;
+    xMin -= xSpan * 0.08; xMax += xSpan * 0.08;
+    yMin -= ySpan * 0.08; yMax += ySpan * 0.08;
+
+    const sx = v => pad.l + ((v - xMin) / (xMax - xMin)) * pw;
+    const sy = v => pad.t + ph - ((v - yMin) / (yMax - yMin)) * ph;
+
+    const xTicks = niceTicks(xMin, xMax, 5);
+    const yTicks = niceTicks(yMin, yMax, 5);
+
+    let out = "";
+    // Gridlines & ticks
+    xTicks.forEach(tv => {
+      const px = sx(tv);
+      out += `<line x1="${px.toFixed(1)}" y1="${pad.t}" x2="${px.toFixed(1)}" y2="${pad.t + ph}" stroke="var(--line-soft)" stroke-width="1"/>`;
+      out += `<text x="${px.toFixed(1)}" y="${pad.t + ph + 16}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(fmtNum(tv))}</text>`;
+    });
+    yTicks.forEach(tv => {
+      const py = sy(tv);
+      out += `<line x1="${pad.l}" y1="${py.toFixed(1)}" x2="${pad.l + pw}" y2="${py.toFixed(1)}" stroke="var(--line-soft)" stroke-width="1"/>`;
+      out += `<text x="${pad.l - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11">${esc(fmtNum(tv))}</text>`;
+    });
+
+    // Axes frame
+    out += `<rect x="${pad.l}" y="${pad.t}" width="${pw}" height="${ph}" fill="none" stroke="var(--line)" stroke-width="1.2"/>`;
+    const xLbl = `${xSpec.sense === "maximize" ? "↑" : "↓"} ${xSpec.name}${xSpec.units ? " (" + xSpec.units + ")" : ""}`;
+    const yLbl = `${ySpec.sense === "maximize" ? "↑" : "↓"} ${ySpec.name}${ySpec.units ? " (" + ySpec.units + ")" : ""}`;
+    out += `<text x="${pad.l + pw / 2}" y="${H - 10}" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="650">${esc(xLbl)}</text>`;
+    out += `<text x="16" y="${pad.t + ph / 2}" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="650" transform="rotate(-90 16 ${pad.t + ph / 2})">${esc(yLbl)}</text>`;
+
+    // Compute 2D non-dominated step line among feasible Rank-0 points
+    const paretoPts = plotted
+      .filter(d => d.status === "completed" && d.pareto_rank === 0 && d.feasible)
+      .sort((a, b) => Number(a.objectives[xSpec.name]) - Number(b.objectives[xSpec.name]));
+    if (state.showParetoStep && paretoPts.length >= 2) {
+      // Keep 2D projection frontier for clean non-crossing curve
+      const pathPts = paretoPts.map(d => `${sx(Number(d.objectives[xSpec.name])).toFixed(1)},${sy(Number(d.objectives[ySpec.name])).toFixed(1)}`);
+      out += `<polyline points="${pathPts.join(" ")}" fill="none" stroke="var(--teal)" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.72"/>`;
+    }
+
+    // Draw order: infeasible -> feasible -> in_progress -> pareto -> selected on top
+    const zRank = d => {
+      if (d.design_id === state.selectedDesignId) return 5;
+      if (d.status === "completed" && d.pareto_rank === 0 && d.feasible) return 4;
+      if (d.status === "in_progress") return 3;
+      if (d.feasible) return 2;
+      return 1;
+    };
+    const ordered = plotted.slice().sort((a, b) => zRank(a) - zRank(b));
+
+    ordered.forEach(d => {
+      const cx = sx(Number(d.objectives[xSpec.name]));
+      const cy = sy(Number(d.objectives[ySpec.name]));
+      const isSel = d.design_id === state.selectedDesignId;
+      const isPareto = d.status === "completed" && d.pareto_rank === 0 && d.feasible;
+      const isProg = d.status === "in_progress";
+      const isFeas = d.feasible === true;
+
+      if (isSel) {
+        out += `<line x1="${pad.l}" y1="${cy.toFixed(1)}" x2="${pad.l + pw}" y2="${cy.toFixed(1)}" stroke="var(--gold)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"/>`;
+        out += `<line x1="${cx.toFixed(1)}" y1="${pad.t}" x2="${cx.toFixed(1)}" y2="${pad.t + ph}" stroke="var(--gold)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"/>`;
+      }
+      if (isPareto) {
+        out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="10.5" fill="rgba(90,214,192,0.18)" stroke="var(--teal)" stroke-width="1.4" opacity="0.9"/>`;
+      } else if (isProg) {
+        out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="9" fill="rgba(206,147,216,0.2)" stroke="var(--nom)" stroke-width="1.3"/>`;
+      }
+
+      const r = isPareto ? 5.8 : (isSel ? 6.2 : 4.6);
+      const fill = isPareto ? "var(--teal)" : (isProg ? "var(--nom)" : (isFeas ? "var(--accent)" : "transparent"));
+      const stroke = isSel ? "var(--gold)" : (isPareto ? "#ffffff" : (isFeas ? "rgba(255,255,255,0.45)" : "var(--warn)"));
+      const sw = isSel ? 2.4 : (isFeas ? 1.1 : 1.8);
+
+      out += `<circle class="pt" data-did="${esc(d.design_id)}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer"/>`;
+    });
+
+    svg.innerHTML = out;
+
+    const tip = $("tooltip");
+    svg.querySelectorAll(".pt").forEach(el => {
+      const did = el.getAttribute("data-did");
+      el.addEventListener("mouseenter", ev => {
+        const d = getDesignById(did);
+        if (!d) return;
+        const objRows = specs.map(sp => {
+          const val = d.objectives ? d.objectives[sp.name] : null;
+          return `<div><span class="muted">${esc(sp.name)}:</span> <b class="mono">${fmtNum(val)}</b> ${esc(sp.units || "")}</div>`;
+        }).join("");
+        tip.innerHTML = `
+          <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:4px">
+            <b class="mono">${esc(d.design_id)}</b>
+            ${statusBadgeHtml(d.status, d.feasible, d.pareto_rank)}
+          </div>
+          <div class="muted" style="font-size:11px;margin-bottom:4px">Wave ${d.wave} · ${esc(d.source)} · ${d.wall_time_s != null ? fmtNum(d.wall_time_s, 1) + "s" : "—"}</div>
+          ${objRows}
+          <div style="margin-top:5px;color:var(--teal);font-size:11px">Click to inspect 2D plasma fields</div>
+        `;
+        tip.style.display = "block";
+        moveTooltip(ev);
+      });
+      el.addEventListener("mousemove", moveTooltip);
+      el.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+      el.addEventListener("click", () => selectDesign(did));
+    });
+  }
+
+  function moveTooltip(ev) {
+    const tip = $("tooltip");
+    const pad = 14;
+    let x = ev.clientX + pad;
+    let y = ev.clientY + pad;
+    const rect = tip.getBoundingClientRect();
+    if (x + rect.width > window.innerWidth - 10) x = ev.clientX - rect.width - pad;
+    if (y + rect.height > window.innerHeight - 10) y = ev.clientY - rect.height - pad;
+    tip.style.left = Math.max(8, x) + "px";
+    tip.style.top = Math.max(8, y) + "px";
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2D Plasma Field Inspector (HTML5 Canvas)
+  // ---------------------------------------------------------------------------
+  function selectDesign(designId) {
+    if (!designId) return;
+    state.selectedDesignId = designId;
+    renderPareto();
+    highlightSelectedRow();
+    renderInspector(designId);
+  }
+
+  function clearInspector() {
+    $("inspectorBadges").innerHTML = "";
+    $("inspectorParams").innerHTML = '<tr><td class="muted">No design selected</td></tr>';
+    $("inspectorObjectives").innerHTML = '<tr><td class="muted">—</td></tr>';
+    const ctx = $("fieldCanvas").getContext("2d");
+    ctx.clearRect(0, 0, $("fieldCanvas").width, $("fieldCanvas").height);
+    $("canvasPlaceholder").style.display = "flex";
+    $("canvasPlaceholder").textContent = "Select a completed design to inspect its 2D plasma fields.";
+    state.currentGrid = null;
+  }
+
+  async function renderInspector(designId) {
+    const d = getDesignById(designId);
+    if (!d) { clearInspector(); return; }
+
+    const badges = [
+      `<span class="chip"><b>${esc(d.design_id)}</b></span>`,
+      statusBadgeHtml(d.status, d.feasible, d.pareto_rank),
+      `<span class="chip">W${d.wave} · ${esc(d.source)}</span>`
+    ];
+    if (d.wall_time_s != null) badges.push(`<span class="chip mono">${fmtNum(d.wall_time_s, 1)}s</span>`);
+    $("inspectorBadges").innerHTML = badges.join("");
+
+    // Parameters table
+    const varSpecs = getVarSpecs();
+    const varUnits = {};
+    varSpecs.forEach(v => { varUnits[v.name] = v.units || ""; });
+    const pKeys = Object.keys(d.params || {});
+    $("inspectorParams").innerHTML = pKeys.length
+      ? pKeys.map(k => `<tr><td class="mono">${esc(k)}</td><td class="num mono">${typeof d.params[k] === "number" ? fmtNum(d.params[k]) : esc(d.params[k])} <span class="muted">${esc(varUnits[k] || "")}</span></td></tr>`).join("")
+      : '<tr><td class="muted">No parameters recorded</td></tr>';
+
+    // Objectives & Constraints table
+    const objSpecs = getObjSpecs();
+    const conSpecs = getConSpecs();
+    const objRows = [];
+    const seenObj = new Set();
+    objSpecs.forEach(sp => {
+      seenObj.add(sp.name);
+      const val = d.objectives ? d.objectives[sp.name] : null;
+      const arrow = sp.sense === "maximize" ? "↑" : "↓";
+      objRows.push(`<tr><td class="mono">${arrow} ${esc(sp.name)}</td><td class="num mono"><b>${fmtNum(val)}</b> <span class="muted">${esc(sp.units || "")}</span></td></tr>`);
+    });
+    Object.keys(d.objectives || {}).forEach(k => {
+      if (!seenObj.has(k)) {
+        objRows.push(`<tr><td class="mono">${esc(k)}</td><td class="num mono"><b>${fmtNum(d.objectives[k])}</b></td></tr>`);
+      }
+    });
+
+    const seenCon = new Set();
+    conSpecs.forEach(cs => {
+      seenCon.add(cs.name);
+      const val = d.constraints ? d.constraints[cs.name] : null;
+      let ok = true;
+      if (val != null && Number.isFinite(Number(val))) {
+        const n = Number(val);
+        if (cs.lower != null && n < cs.lower) ok = false;
+        if (cs.upper != null && n > cs.upper) ok = false;
+      }
+      const boundTxt = [cs.lower != null ? `≥${cs.lower}` : "", cs.upper != null ? `≤${cs.upper}` : ""].filter(Boolean).join(", ");
+      const cls = val == null ? "muted" : (ok ? "" : "style=\"color:var(--red)\"");
+      objRows.push(`<tr><td class="mono muted">con: ${esc(cs.name)} ${boundTxt ? "(" + esc(boundTxt) + ")" : ""}</td><td class="num mono" ${cls}>${fmtNum(val)} ${esc(cs.units || "")}</td></tr>`);
+    });
+    Object.keys(d.constraints || {}).forEach(k => {
+      if (!seenCon.has(k)) {
+        objRows.push(`<tr><td class="mono muted">con: ${esc(k)}</td><td class="num mono">${fmtNum(d.constraints[k])}</td></tr>`);
+      }
+    });
+    if (d.error) {
+      objRows.push(`<tr><td colspan="2" style="color:var(--red);text-align:left;white-space:normal">Error: ${esc(d.error)}</td></tr>`);
+    }
+    $("inspectorObjectives").innerHTML = objRows.length ? objRows.join("") : '<tr><td class="muted">Pending evaluation…</td></tr>';
+
+    // Load 2D preview
+    const ph = $("canvasPlaceholder");
+    if (!d.has_preview) {
+      state.currentGrid = null;
+      const ctx = $("fieldCanvas").getContext("2d");
+      ctx.clearRect(0, 0, $("fieldCanvas").width, $("fieldCanvas").height);
+      ph.style.display = "flex";
+      ph.textContent = d.status === "completed"
+        ? `No 2D preview file found for ${d.design_id} (previews/${d.design_id}.json not uploaded yet).`
+        : `${d.design_id} is ${d.status.replace("_", " ")} — 2D plasma fields will appear once simulation completes.`;
+      updateColorbar(null, null);
+      return;
+    }
+
+    ph.style.display = "flex";
+    ph.textContent = `Loading 2D preview for ${d.design_id}…`;
+    const preview = await fetchDesignPreview(designId);
+    if (state.selectedDesignId !== designId) return; // superseded by newer click
+
+    if (!preview) {
+      state.currentGrid = null;
+      ph.textContent = `Preview unavailable for ${d.design_id}.`;
+      updateColorbar(null, null);
+      return;
+    }
+
+    // Auto-select an available channel if activeField is missing
+    const availFields = ["phi_v", "log10_ne", "te_ev", "v_iz_kms"].filter(f => Array.isArray(preview[f]) && preview[f].length > 0);
+    if (availFields.length && !availFields.includes(state.activeField)) {
+      state.activeField = availFields[0];
+      syncFieldTabButtons();
+    }
+    drawFieldCanvas(preview);
+  }
+
+  function syncFieldTabButtons() {
+    $("fieldTabs").querySelectorAll(".tab-btn").forEach(btn => {
+      btn.classList.toggle("active", btn.getAttribute("data-field") === state.activeField);
+    });
+  }
+
+  function updateColorbar(minV, maxV) {
+    const stops = CMAP_STOPS[state.activeCmap] || CMAP_STOPS.plasma;
+    const grad = stops.map(s => `rgb(${s[1]},${s[2]},${s[3]}) ${(s[0] * 100).toFixed(1)}%`).join(", ");
+    $("cbarGrad").style.background = `linear-gradient(90deg, ${grad})`;
+    const meta = FIELD_META[state.activeField] || { label: state.activeField, units: "" };
+    if (minV == null || maxV == null) {
+      $("cbarMin").textContent = "—";
+      $("cbarMid").textContent = `${meta.label} (${meta.units})`;
+      $("cbarMax").textContent = "—";
+      return;
+    }
+    const mid = 0.5 * (minV + maxV);
+    $("cbarMin").textContent = `${fmtNum(minV)} ${meta.units}`;
+    $("cbarMid").textContent = `${fmtNum(mid)} ${meta.units}`;
+    $("cbarMax").textContent = `${fmtNum(maxV)} ${meta.units}`;
+  }
+
+  function drawFieldCanvas(preview) {
+    const grid = preview && preview[state.activeField];
+    const canvas = $("fieldCanvas");
+    const ctx = canvas.getContext("2d");
+    const ph = $("canvasPlaceholder");
+
+    if (!Array.isArray(grid) || !grid.length || !Array.isArray(grid[0]) || !grid[0].length) {
+      state.currentGrid = null;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ph.style.display = "flex";
+      ph.textContent = `Channel ${state.activeField} not present in this preview.`;
+      updateColorbar(null, null);
+      return;
+    }
+
+    const nr = grid.length;
+    const nz = grid[0].length;
+    const mask = Array.isArray(preview.plasma_mask) && preview.plasma_mask.length === nr ? preview.plasma_mask : null;
+
+    let minV = Infinity, maxV = -Infinity;
+    for (let r = 0; r < nr; r++) {
+      const row = grid[r];
+      const mrow = mask ? mask[r] : null;
+      for (let z = 0; z < nz; z++) {
+        if (mrow && Number(mrow[z]) < 0.5) continue;
+        const v = Number(row[z]);
+        if (Number.isFinite(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      minV = 0; maxV = 1;
+    }
+    const span = Math.abs(maxV - minV) > 1e-12 ? (maxV - minV) : 1.0;
+
+    canvas.width = nz;
+    canvas.height = nr;
+    const img = ctx.createImageData(nz, nr);
+    const lut = CMAP_LUTS[state.activeCmap] || CMAP_LUTS.plasma;
+
+    // Render with r=0 at bottom (physical axisymmetric r-z orientation) and z=0 at left
+    for (let r = 0; r < nr; r++) {
+      const row = grid[r];
+      const mrow = mask ? mask[r] : null;
+      const py = nr - 1 - r;
+      for (let z = 0; z < nz; z++) {
+        const idx = (py * nz + z) * 4;
+        if (mrow && Number(mrow[z]) < 0.5) {
+          img.data[idx] = 18;
+          img.data[idx + 1] = 24;
+          img.data[idx + 2] = 34;
+          img.data[idx + 3] = 255;
+          continue;
+        }
+        const v = Number(row[z]);
+        const t = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minV) / span)) : 0;
+        const c = Math.round(t * 255) * 3;
+        img.data[idx] = lut[c];
+        img.data[idx + 1] = lut[c + 1];
+        img.data[idx + 2] = lut[c + 2];
+        img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    ph.style.display = "none";
+
+    state.currentGrid = grid;
+    state.currentMinMax = [minV, maxV];
+    $("fieldAxisInfo").textContent = `Grid ${nr}×${nz} (r × z) · z axial →, r radial ↑`;
+    $("fieldHoverReadout").textContent = "Hover canvas for (r, z) value";
+    updateColorbar(minV, maxV);
+  }
+
+  // ---------------------------------------------------------------------------
+  // All Designs Table (Filterable + Searchable + Sortable)
+  // ---------------------------------------------------------------------------
+  function renderTable() {
+    const designs = (state.snapshot && state.snapshot.designs) || [];
+    const objSpecs = getObjSpecs();
+
+    // Filter counts
+    const counts = {
+      all: designs.length,
+      in_progress: designs.filter(d => d.status === "in_progress").length,
+      pareto: designs.filter(d => d.status === "completed" && d.pareto_rank === 0 && d.feasible).length,
+      completed: designs.filter(d => d.status === "completed").length,
+      queued: designs.filter(d => d.status === "queued").length,
+      error: designs.filter(d => d.status === "error").length
+    };
+    const pillDefs = [
+      ["all", "All"],
+      ["in_progress", "In Progress"],
+      ["pareto", "Pareto Front"],
+      ["completed", "Completed"],
+      ["queued", "Queued"],
+      ["error", "Error"]
+    ];
+    $("filterPills").innerHTML = pillDefs.map(([k, lbl]) =>
+      `<button class="pill-btn ${state.filter === k ? "active" : ""}" data-filter="${k}" type="button">${lbl}<span class="cnt">${counts[k]}</span></button>`
+    ).join("");
+    $("filterPills").querySelectorAll(".pill-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.filter = btn.getAttribute("data-filter");
+        renderTable();
+      });
+    });
+
+    // Apply filter + search
+    const q = state.search.trim().toLowerCase();
+    let rows = designs.filter(d => {
+      if (state.filter === "in_progress" && d.status !== "in_progress") return false;
+      if (state.filter === "pareto" && !(d.status === "completed" && d.pareto_rank === 0 && d.feasible)) return false;
+      if (state.filter === "completed" && d.status !== "completed") return false;
+      if (state.filter === "queued" && d.status !== "queued") return false;
+      if (state.filter === "error" && d.status !== "error") return false;
+      if (!q) return true;
+      const hay = [
+        d.design_id, d.source, "w" + d.wave, d.status,
+        d.error || "",
+        JSON.stringify(d.params || {})
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    // Sort
+    const col = state.sortCol;
+    const mul = state.sortDir === "asc" ? 1 : -1;
+    function colVal(d) {
+      if (col === "design_id") return d.design_id;
+      if (col === "wave") return Number(d.wave || 0);
+      if (col === "source") return d.source || "";
+      if (col === "status") return d.status || "";
+      if (col === "feasible") return d.feasible === true ? 0 : (d.feasible === false ? 1 : 2);
+      if (col === "pareto_rank") return d.pareto_rank == null ? 999999 : Number(d.pareto_rank);
+      if (col === "wall_time_s") return d.wall_time_s == null ? 999999 : Number(d.wall_time_s);
+      if (col === "has_preview") return d.has_preview ? 0 : 1;
+      if (col.startsWith("obj:")) {
+        const name = col.slice(4);
+        const v = d.objectives ? d.objectives[name] : null;
+        return v == null ? (mul > 0 ? Infinity : -Infinity) : Number(v);
+      }
+      return d.design_id;
+    }
+    rows.sort((a, b) => {
+      const va = colVal(a), vb = colVal(b);
+      if (typeof va === "string" || typeof vb === "string") {
+        return String(va).localeCompare(String(vb)) * mul;
+      }
+      if (va === vb) return String(a.design_id).localeCompare(String(b.design_id));
+      return (va < vb ? -1 : 1) * mul;
+    });
+
+    $("tableSummary").textContent = `Showing ${rows.length} of ${designs.length} design${designs.length === 1 ? "" : "s"}`;
+
+    const cols = [
+      { id: "design_id", label: "Design ID" },
+      { id: "wave", label: "Wave" },
+      { id: "source", label: "Source" },
+      { id: "status", label: "Status" },
+      { id: "feasible", label: "Feasible" },
+      { id: "pareto_rank", label: "Rank" }
+    ].concat(objSpecs.map(s => ({
+      id: "obj:" + s.name,
+      label: `${s.sense === "maximize" ? "↑" : "↓"} ${s.name}${s.units ? " (" + s.units + ")" : ""}`
+    }))).concat([
+      { id: "wall_time_s", label: "Wall (s)" },
+      { id: "has_preview", label: "2D Field" }
+    ]);
+
+    $("designsHead").innerHTML = "<tr>" + cols.map(c => {
+      const arrow = state.sortCol === c.id ? (state.sortDir === "asc" ? " ▲" : " ▼") : "";
+      return `<th data-sort="${esc(c.id)}">${esc(c.label)}${arrow}</th>`;
+    }).join("") + "</tr>";
+
+    $("designsHead").querySelectorAll("th").forEach(th => {
+      th.addEventListener("click", () => {
+        const id = th.getAttribute("data-sort");
+        if (state.sortCol === id) {
+          state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.sortCol = id;
+          state.sortDir = id.startsWith("obj:") ? "desc" : "asc";
+        }
+        renderTable();
+      });
+    });
+
+    if (!rows.length) {
+      $("designsBody").innerHTML = `<tr><td colspan="${cols.length}" style="text-align:center;padding:18px" class="muted">No designs match the current filter.</td></tr>`;
+      return;
+    }
+
+    $("designsBody").innerHTML = rows.map(d => {
+      const isSel = d.design_id === state.selectedDesignId;
+      const feasTxt = d.feasible === true ? '<span style="color:var(--ok)">✓ Yes</span>'
+        : (d.feasible === false ? '<span style="color:var(--warn)">✗ No</span>' : '<span class="muted">—</span>');
+      const rankTxt = d.pareto_rank == null ? "—" : (d.pareto_rank === 0 && d.feasible ? '<b style="color:var(--teal)">R0</b>' : "R" + d.pareto_rank);
+      const objCells = objSpecs.map(s => `<td>${fmtNum(d.objectives ? d.objectives[s.name] : null)}</td>`).join("");
+      const prevTxt = d.has_preview ? '<span style="color:var(--teal)">Ready</span>' : '<span class="muted">—</span>';
+      return `<tr data-did="${esc(d.design_id)}" class="${isSel ? "selected" : ""}">
+        <td class="mono"><b>${esc(d.design_id)}</b></td>
+        <td>W${d.wave}</td>
+        <td>${esc(d.source)}</td>
+        <td>${statusBadgeHtml(d.status, d.feasible, d.pareto_rank)}</td>
+        <td>${feasTxt}</td>
+        <td>${rankTxt}</td>
+        ${objCells}
+        <td>${d.wall_time_s != null ? fmtNum(d.wall_time_s, 1) : "—"}</td>
+        <td>${prevTxt}</td>
+      </tr>`;
+    }).join("");
+
+    $("designsBody").querySelectorAll("tr[data-did]").forEach(tr => {
+      tr.addEventListener("click", () => selectDesign(tr.getAttribute("data-did")));
+    });
+  }
+
+  function highlightSelectedRow() {
+    $("designsBody").querySelectorAll("tr[data-did]").forEach(tr => {
+      tr.classList.toggle("selected", tr.getAttribute("data-did") === state.selectedDesignId);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Surrogate Handoff Banner
+  // ---------------------------------------------------------------------------
+  function renderHandoff(snap) {
+    const cid = snap.campaign_id || "campaign";
+    const eps = Number((snap.counts && snap.counts.surrogate_episodes) || 0);
+    $("handoffBadge").textContent = `${eps} episode${eps === 1 ? "" : "s"} ready`;
+
+    const isGcs = snap.source === "gcs" && snap.gcs_uri;
+    const localBase = (snap.sync_meta && snap.sync_meta.local_path && snap.source === "local")
+      ? snap.sync_meta.local_path
+      : `out/mdo/${cid}`;
+    const episodesDir = `${localBase}/episodes`;
+    const outJson = `${localBase}/shootout.json`;
+    const outMd = `${localBase}/shootout.md`;
+
+    const cmds = [];
+    if (isGcs) {
+      cmds.push({
+        label: "1. Fetch canonical .npz episodes from GCS",
+        cmd: `gcloud storage rsync -r ${snap.gcs_uri}/episodes ${episodesDir}`
+      });
+    }
+    cmds.push({
+      label: isGcs ? "2. Run U-FNO-2D vs. Transolver neural surrogate shootout" : "Run U-FNO-2D vs. Transolver neural surrogate shootout",
+      cmd: `python surrogate-models/scripts/run_shootout.py --dataset ${episodesDir} --epochs 60 --device cuda --output-json ${outJson} --output-md ${outMd}`
+    });
+
+    $("handoffCommands").innerHTML = cmds.map((item, idx) => `
+      <div>
+        <div class="muted" style="font-size:11.5px;margin-bottom:3px">${esc(item.label)}</div>
+        <div class="cmd-row">
+          <code id="handoffCmd${idx}">${esc(item.cmd)}</code>
+          <button class="copy-btn" data-copy="handoffCmd${idx}" type="button">Copy</button>
+        </div>
+      </div>
+    `).join("");
+
+    $("handoffCommands").querySelectorAll(".copy-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const el = $(btn.getAttribute("data-copy"));
+        if (!el) return;
+        const text = el.textContent || "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => {
+            btn.textContent = "Copied!";
+            setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+          }).catch(() => fallbackCopy(text, btn));
+        } else {
+          fallbackCopy(text, btn);
+        }
+      });
+    });
+  }
+
+  function fallbackCopy(text, btn) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); btn.textContent = "Copied!"; } catch (_) {}
+    document.body.removeChild(ta);
+    setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event Wiring
+  // ---------------------------------------------------------------------------
+  $("campaignSelect").addEventListener("change", () => {
+    state.activeCampaignKey = $("campaignSelect").value;
+    state.selectedDesignId = null;
+    state.xObj = null;
+    state.yObj = null;
+    loadCampaignsAndSnapshot(false);
+  });
+
+  $("refreshBtn").addEventListener("click", async () => {
+    if (isStandalone) return;
+    const q = state.activeCampaignKey ? "?campaign=" + encodeURIComponent(state.activeCampaignKey) : "";
+    try { await fetch("/api/refresh" + q, { method: "POST" }); } catch (_) {}
+    await loadCampaignsAndSnapshot(true);
+  });
+
+  function updateAutoRefreshTimer() {
+    if (state.refreshTimer) {
+      clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    const btn = $("autoRefreshBtn");
+    btn.classList.toggle("on", state.autoRefresh);
+    btn.textContent = state.autoRefresh ? "Auto 10s: ON" : "Auto 10s: OFF";
+    if (state.autoRefresh && !isStandalone) {
+      state.refreshTimer = setInterval(() => loadCampaignsAndSnapshot(false), 10000);
+    }
+  }
+  $("autoRefreshBtn").addEventListener("click", () => {
+    state.autoRefresh = !state.autoRefresh;
+    updateAutoRefreshTimer();
+  });
+
+  $("themeBtn").addEventListener("click", () => {
+    const root = document.documentElement;
+    const isLight = root.getAttribute("data-theme") === "light";
+    root.setAttribute("data-theme", isLight ? "dark" : "light");
+    $("themeBtn").textContent = isLight ? "Light theme" : "Dark theme";
+    $("themeBtn").setAttribute("aria-pressed", String(!isLight));
+  });
+
+  $("xObjSelect").addEventListener("change", () => { state.xObj = $("xObjSelect").value; renderPareto(); });
+  $("yObjSelect").addEventListener("change", () => { state.yObj = $("yObjSelect").value; renderPareto(); });
+  $("swapAxesBtn").addEventListener("click", () => {
+    const tmp = state.xObj; state.xObj = state.yObj; state.yObj = tmp;
+    syncObjectiveSelectors();
+    renderPareto();
+  });
+  $("showInfeasChk").addEventListener("change", e => { state.showInfeasible = e.target.checked; renderPareto(); });
+  $("showStepChk").addEventListener("change", e => { state.showParetoStep = e.target.checked; renderPareto(); });
+  $("searchInput").addEventListener("input", e => { state.search = e.target.value; renderTable(); });
+
+  $("fieldTabs").querySelectorAll(".tab-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      state.activeField = btn.getAttribute("data-field");
+      syncFieldTabButtons();
+      if (state.selectedDesignId) {
+        const preview = await fetchDesignPreview(state.selectedDesignId);
+        if (preview) drawFieldCanvas(preview);
+      }
+    });
+  });
+
+  $("cmapSelect").addEventListener("change", async () => {
+    state.activeCmap = $("cmapSelect").value;
+    if (state.selectedDesignId) {
+      const preview = await fetchDesignPreview(state.selectedDesignId);
+      if (preview) drawFieldCanvas(preview);
+    } else {
+      updateColorbar(null, null);
+    }
+  });
+
+  $("fieldCanvas").addEventListener("mousemove", ev => {
+    const grid = state.currentGrid;
+    if (!grid || !grid.length) return;
+    const rect = $("fieldCanvas").getBoundingClientRect();
+    const nr = grid.length, nz = grid[0].length;
+    const fx = Math.max(0, Math.min(0.9999, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    const fy = Math.max(0, Math.min(0.9999, (ev.clientY - rect.top) / Math.max(1, rect.height)));
+    const zi = Math.floor(fx * nz);
+    const ri = nr - 1 - Math.floor(fy * nr);
+    const val = grid[ri] && grid[ri][zi];
+    const meta = FIELD_META[state.activeField] || { units: "" };
+    $("fieldHoverReadout").textContent = `r[${ri}], z[${zi}] = ${fmtNum(val)} ${meta.units}`;
+  });
+
+  // Boot
+  updateColorbar(null, null);
+  updateAutoRefreshTimer();
+  loadCampaignsAndSnapshot(false);
+})();
+</script>
+</body>
+</html>
