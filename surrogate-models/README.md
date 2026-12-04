@@ -2,7 +2,7 @@
 
 Modular, apples-to-apples neural surrogate laboratory for **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Code*). Each surrogate architecture lives in its own folder so candidate operators can be benchmarked head-to-head on identical plasma datasets, physics-aware losses, physical-unit metrics, latency, and VRAM before selecting a production architecture.
 
-Core GraPHIC (`modern/src/cft_revival/`) stays pure Python + Warp/CUDA with zero PyTorch dependency; everything PyTorch-based lives cleanly here.
+Core GraPHIC (`modern/src/cft_revival/`) stays free of any PyTorch dependency—powered by custom hand-written CUDA C++ (`.cu`) hot-path kernels (`TileSmem2DEngine`, fused super-particle, ECsim-MG, DSMC) with NVIDIA Warp as the Python GPU memory/stream/CUDA-graph host layer and CPU/auxiliary fallback. Everything PyTorch-based lives cleanly here.
 
 ## Folder Structure
 

@@ -10,7 +10,7 @@ This repository contains **GraPHIC** (*Graph-Captured Plasma Hybrid-Implicit Cod
 - `HOW_TO_USE.md` — Complete human + agent setup, CLI, and Python API handbook
 - `modern/pyproject.toml` — Pure-Python `setuptools` package (`graphic-pic`)
 - `modern/src/graphic/__init__.py` — Public namespace (`import graphic; from graphic.pic2d import ...`) aliasing `cft_revival.pic2d`
-- `modern/src/cft_revival/pic2d/` — Core solvers (NVIDIA Warp + optional `.cu` CUDA super-kernels)
+- `modern/src/cft_revival/pic2d/` — Core solvers (custom hand-written `.cu` CUDA C++ hot-path kernels + NVIDIA Warp host/CUDA-graph runtime and CPU/auxiliary fallback)
 - `modern/src/cft_revival/orbit_mc/` — Bicubic magnetic-flux (`PsiBicubicField`) and SHA-256 provenance utilities
 - `modern/spec/pic2d/` — SHA-256-pinned LXCat/Phelps/Miller cross-section tables and benchmark specs
 - `modern/scripts/bench_paper_*.py` — 13 turnkey CLI benchmark runners (all support `--quick`, `--device cuda|cpu`, `--output-json`)

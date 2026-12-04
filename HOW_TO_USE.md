@@ -16,7 +16,7 @@ This guide is written for **both humans and AI agents** so you can install, veri
 | **Python** | 3.10 – 3.12 | 3.10+ |
 | **GPU** | NVIDIA CUDA GPU (RTX 3090/4090/5090, L4, A100, H100; CUDA 12+) | None required (`--device cpu` uses compiled LLVM Warp kernels) |
 | **Core Packages** | `numpy>=1.24,<3`, `warp-lang>=1.14,<2` | `numpy>=1.24,<3`, `warp-lang>=1.14,<2` |
-| **Optional** | `matplotlib`, `scipy` (figures), `pytest` (tests), `nvcc` (optional native CUDA `.cu` super-kernels) | `pytest>=8` |
+| **Optional** | `matplotlib`, `scipy` (figures), `pytest` (tests), `nvcc` (compiles custom native CUDA C++ `.cu` hot-path kernels: `TileSmem2DEngine`, super-particle, ECsim-MG, DSMC) | `pytest>=8` |
 
 ---
 
@@ -24,7 +24,7 @@ This guide is written for **both humans and AI agents** so you can install, veri
 
 ### Option 1: One-Line `pip install` from PyPI (Recommended — No Clone Needed)
 
-GraPHIC is published on PyPI as a lightweight (~1.2 MB) universal pure-Python wheel bundling all SHA-256-pinned cross sections and optional CUDA `.cu` sources:
+GraPHIC is published on PyPI as a lightweight (~1.2 MB) universal pure-Python wheel bundling all SHA-256-pinned cross sections and custom CUDA C++ `.cu` kernel sources:
 
 ```bash
 pip install graphic-pic
